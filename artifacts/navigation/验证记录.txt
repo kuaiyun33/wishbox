@@ -1,0 +1,24 @@
+随心百宝：页面切换与设置页验收
+
+原生性能测试
+- 同一台 macOS 机器、真 Tauri/WebKit 窗口和真原生 IPC；通过测试专用 app 标识隔离配置。
+- 每轮点击侧栏切换 22 次。舍弃首对冷路由，统计后 20 次从点击到第二个 requestAnimationFrame 的时间（含帧等待）。
+- 原版：中位数 509.0 ms，P95 529.3 ms；读取设置 23 次、读取录屏权限 12 次。
+- 缩小 SVG 的对照：中位数 553.5 ms；不能消除卡顿，因此不纳入修复。
+- 仅把 SMAppService 登录项状态读取移到后台：中位数 33.0 ms。后台单次实际读回仍约 0.6–1.0 秒，不再卡住绘制。
+- 最终版：中位数 33.0 ms，P95 34.2 ms；启动各读一次设置和权限，切页不重读。窗口重新获焦会刷新。
+- 原始记录见 measurements 下的 JSON；数值仅代表该机该测试场景。
+
+功能及构建
+- 在原生测试窗口确认设置页标记区域已移除，6 个开关保留；修改「关窗后隐藏 Dock 图标」期间切走再切回，第二个开关仍锁定，第一项正常保存并恢复原值。
+- npm run build：通过。node --experimental-test-module-mocks --test tests/settings-store.test.mjs：2 项通过。
+- cargo fmt --manifest-path src-tauri/Cargo.toml -- --check：通过。本地 Rust 测试 66 项通过，1 项在线翻译测试按默认设置跳过。
+- npm run tauri -- build --bundles app：生成 arm64 发布包；本地签名校验通过，启动冒烟确认主窗口可见。未实际注册或注销系统登录项。
+- 设置页、性能两项独立复检均 PASS。
+
+校验与回退
+- 旧包未覆盖。旧可执行文件 SHA256：21b7ead0ef6e16a72a05f987dc7c71950cd31676253ab7090cec9519b0fe494d
+- 新可执行文件 SHA256：107877083bbaa28aefca21431c8130a326b0cc7bc7f818c9d166310886c0a981
+- 源码差异见 navigation.patch，文件校验见 source-sha256.json。
+- 在 wishbox 项目根目录先运行 git apply --check -R artifacts/navigation/navigation.patch；仅检查通过后，再以 git apply -R artifacts/navigation/navigation.patch 回退。
+- 在额外副本实际反向应用，12 个文件逐项校验通过；同文件内的并行权限提示变更未回退。

@@ -1,0 +1,122 @@
+/* 测量值见规格 §6.3 S1–S3 */
+@snap-mask: rgba(11, 11, 16, var(--snap-mask-alpha, 0.6));
+@snap-red: #e85848;
+
+.snap-selection {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  user-select: none;
+}
+
+.snap-selection--idle {
+  /* 注：光标素材对应关系是【推断】（MANIFEST「选区光标(推断)」），40×40 px 按 20pt 显示 */
+  cursor: -webkit-image-set(url("/snaptrans/png/mouse_crosshair__rep2.png") 2x) 10 10, crosshair;
+}
+
+.snap-selection__frame {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.snap-selection__mask {
+  position: absolute;
+  inset: 0;
+  background: @snap-mask;
+  pointer-events: none;
+}
+
+/* 鼠标下的窗口不变暗（S1【推断】）；有没有边框等 U16，这里只挖空不加边框 */
+.snap-selection__window {
+  position: absolute;
+  box-shadow: 0 0 0 100000px @snap-mask;
+  pointer-events: none;
+}
+
+.snap-selection__box {
+  position: absolute;
+  box-sizing: border-box;
+  /* 注：1pt 红框画在选区外侧，选区内保持原图亮度 */
+  outline: 1px solid @snap-red;
+  box-shadow: 0 0 0 100000px @snap-mask;
+}
+
+/*
+ * S4：2px 红框的内侧 1px 也被压暗，(232,88,72) → (165,65,56)（§6.3 S4、§13.1 U14）。
+ * outline 不能分两色，加载态改用两层 box-shadow 画：内侧 0.5pt 压暗色、外侧 0.5pt 原红色，遮罩仍在最外层
+ */
+.snap-selection__box--loading {
+  outline: none;
+  box-shadow:
+    0 0 0 0.5px rgb(165, 65, 56),
+    0 0 0 1px @snap-red,
+    0 0 0 100000px @snap-mask;
+}
+
+.snap-selection__box--movable {
+  cursor: move;
+}
+
+.snap-selection__handle {
+  position: absolute;
+  box-sizing: border-box;
+  width: 15px;
+  height: 15px;
+  margin: -7.5px 0 0 -7.5px;
+  background: #fae6e5;
+  border: 1px solid @snap-red;
+  border-radius: 50%;
+  box-shadow: 0 0 2px 1px rgb(81, 81, 84);
+}
+
+.snap-selection__handle--nw {
+  top: 0;
+  left: 0;
+  cursor: nwse-resize;
+}
+
+.snap-selection__handle--n {
+  top: 0;
+  left: 50%;
+  cursor: ns-resize;
+}
+
+.snap-selection__handle--ne {
+  top: 0;
+  left: 100%;
+  cursor: nesw-resize;
+}
+
+.snap-selection__handle--e {
+  top: 50%;
+  left: 100%;
+  cursor: ew-resize;
+}
+
+.snap-selection__handle--se {
+  top: 100%;
+  left: 100%;
+  cursor: nwse-resize;
+}
+
+.snap-selection__handle--s {
+  top: 100%;
+  left: 50%;
+  cursor: ns-resize;
+}
+
+.snap-selection__handle--sw {
+  top: 100%;
+  left: 0;
+  cursor: nesw-resize;
+}
+
+.snap-selection__handle--w {
+  top: 50%;
+  left: 0;
+  cursor: ew-resize;
+}

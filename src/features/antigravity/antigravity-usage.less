@@ -1,0 +1,1228 @@
+/* Antigravity 会话用量仪表盘样式（重设计精简通透版）
+ *
+ * 严格使用 --app-* 双主题变量，强对齐、少边框噪声、克制留白、等宽数字。
+ */
+
+.agu-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* ---------- 顶部极简单行筛选栏 ---------- */
+
+.agu-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.agu-toolbar__left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agu-toolbar__right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agu-seg,
+.agu-seg-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--app-fill);
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-md);
+
+  button {
+    height: 26px;
+    padding: 0 10px;
+    color: var(--app-text-2);
+    font-size: var(--app-font-xs);
+    font-weight: 500;
+    background: transparent;
+    border: 0;
+    border-radius: var(--app-radius-sm);
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+
+    &:hover {
+      color: var(--app-text);
+    }
+
+    &.is-active {
+      color: var(--app-text);
+      font-weight: 600;
+      background: var(--app-surface-raised);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+  }
+}
+
+.agu-seg-sm button {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.agu-date-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--app-font-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--app-accent-text);
+  background: var(--app-accent-soft);
+  border-radius: var(--app-radius-pill);
+
+  button {
+    display: inline-flex;
+    padding: 0;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+  }
+}
+
+.agu-filter-select {
+  width: 156px;
+
+  &.is-sm {
+    width: 108px;
+  }
+}
+
+/* ---------- 4 等分核心 KPI 卡 ---------- */
+
+.agu-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.agu-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 14px 16px;
+  background: var(--app-surface);
+  border-radius: var(--app-radius-lg);
+  box-shadow: var(--app-shadow-card);
+}
+
+.agu-k-label {
+  font-size: var(--app-font-xs);
+  color: var(--app-text-3);
+}
+
+.agu-k-val-line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agu-k-val {
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--app-text);
+}
+
+.agu-save-pill {
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--app-success);
+  background: color-mix(in srgb, var(--app-success) 14%, transparent);
+  border-radius: var(--app-radius-pill);
+}
+
+.agu-k-sub {
+  font-size: 11px;
+  color: var(--app-text-3);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 通用面板容器 ---------- */
+
+.agu-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--app-surface);
+  border-radius: var(--app-radius-lg);
+  box-shadow: var(--app-shadow-card);
+}
+
+.agu-panel__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.agu-panel__title-wrap {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+
+  h3 {
+    margin: 0;
+    font-size: var(--app-font-md);
+    font-weight: 600;
+    color: var(--app-text);
+  }
+}
+
+.agu-panel__hint,
+.agu-panel__count {
+  font-size: 11px;
+  color: var(--app-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.agu-panel__controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agu-inline-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--app-text-3);
+
+  span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+}
+
+/* ---------- Token 构成条卡片 ---------- */
+
+.agu-comp-panel {
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.agu-comp-bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  background: var(--app-fill-strong);
+  border-radius: var(--app-radius-pill);
+  gap: 2px;
+
+  > div {
+    height: 100%;
+    transition: width 0.35s ease;
+  }
+
+  .is-input {
+    background: #4e79c7;
+  }
+
+  .is-thinking {
+    background: #9368d8;
+  }
+
+  .is-output {
+    background: var(--app-success);
+  }
+
+  .is-cache {
+    background: var(--app-warning);
+  }
+}
+
+.agu-comp-legend {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.agu-comp-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-size: var(--app-font-md);
+    font-weight: 600;
+    color: var(--app-text);
+  }
+
+  em {
+    font-style: normal;
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+}
+
+.agu-comp-item__name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+  white-space: nowrap;
+}
+
+.agu-est-note {
+  padding-top: 8px;
+  border-top: 1px solid var(--app-divider);
+  font-size: 11px;
+  color: var(--app-text-3);
+}
+
+/* ---------- 趋势图 ---------- */
+
+.agu-trend-canvas {
+  width: 100%;
+  height: 248px;
+}
+
+.agu-empty-box {
+  display: grid;
+  place-items: center;
+  min-height: 120px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-3);
+}
+
+/* ---------- 对称 50/50 分布双栏 ---------- */
+
+.agu-split-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.agu-model-split {
+  display: grid;
+  grid-template-columns: 154px minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+}
+
+.agu-donut-wrap {
+  position: relative;
+  width: 154px;
+  height: 154px;
+}
+
+.agu-donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+
+  strong {
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.1;
+    font-variant-numeric: tabular-nums;
+    color: var(--app-text);
+  }
+
+  span {
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+}
+
+.agu-rank-list,
+.agu-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.agu-rank-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-sm);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+
+  &:hover {
+    background: var(--app-hover);
+  }
+
+  &.is-selected {
+    background: var(--app-accent-soft);
+    border-color: color-mix(in srgb, var(--app-accent) 32%, transparent);
+  }
+}
+
+.agu-rank-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.agu-rank-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agu-rank-name {
+  font-size: var(--app-font-xs);
+  font-weight: 500;
+  color: var(--app-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agu-rank-sub {
+  font-size: 11px;
+  color: var(--app-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.agu-rank-val {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-size: var(--app-font-xs);
+    font-weight: 600;
+    color: var(--app-text);
+  }
+
+  span {
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+}
+
+.agu-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-sm);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+
+  &:hover {
+    background: var(--app-hover);
+  }
+
+  &.is-selected {
+    background: var(--app-accent-soft);
+    border-color: color-mix(in srgb, var(--app-accent) 32%, transparent);
+  }
+}
+
+.agu-bar-row__top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.agu-bar-row__meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-size: var(--app-font-xs);
+    font-weight: 600;
+    color: var(--app-text);
+  }
+
+  em {
+    font-style: normal;
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+}
+
+.agu-bar-row__track {
+  height: 4px;
+  overflow: hidden;
+  background: var(--app-fill-strong);
+  border-radius: var(--app-radius-pill);
+
+  > div {
+    height: 100%;
+    background: var(--app-accent);
+    border-radius: var(--app-radius-pill);
+  }
+}
+
+/* ---------- 活跃热力图（左网格 + 右摘要） ---------- */
+
+.agu-heat-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--app-text-3);
+}
+
+.agu-heat-swatch,
+.agu-heat-cell {
+  display: block;
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+}
+
+.agu-heat-cell {
+  cursor: pointer;
+  transition: transform 0.12s ease;
+
+  &:hover {
+    transform: scale(1.2);
+  }
+
+  &.is-pad {
+    visibility: hidden;
+    cursor: default;
+  }
+
+  &.is-selected {
+    outline: 2px solid var(--app-accent);
+    outline-offset: 1px;
+  }
+}
+
+.is-lv0 {
+  background: var(--app-fill-strong);
+}
+
+.is-lv1 {
+  background: #c8d2e2;
+}
+
+.is-lv2 {
+  background: #9aaac4;
+}
+
+.is-lv3 {
+  background: #6f82a3;
+}
+
+.is-lv4 {
+  background: #485b7c;
+}
+
+:root[data-appearance="dark"] body:not(.app-bare) .is-lv0 {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+:root[data-appearance="dark"] body:not(.app-bare) .is-lv1 {
+  background: #0d3d25;
+}
+
+:root[data-appearance="dark"] body:not(.app-bare) .is-lv2 {
+  background: #126c3f;
+}
+
+:root[data-appearance="dark"] body:not(.app-bare) .is-lv3 {
+  background: #10a65b;
+}
+
+:root[data-appearance="dark"] body:not(.app-bare) .is-lv4 {
+  background: #10e97b;
+}
+
+.agu-heat-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 220px;
+  gap: 18px;
+  align-items: center;
+}
+
+.agu-heat-scroll {
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.agu-heat-grid {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.agu-heat-weekdays {
+  display: grid;
+  grid-template-rows: repeat(7, 12px);
+  gap: 3px;
+  font-size: 10px;
+  line-height: 12px;
+  color: var(--app-text-3);
+}
+
+.agu-heat-weeks {
+  display: flex;
+  gap: 3px;
+}
+
+.agu-heat-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agu-heat-month {
+  height: 14px;
+  font-size: 10px;
+  color: var(--app-text-3);
+  white-space: nowrap;
+}
+
+.agu-heat-cells {
+  display: grid;
+  grid-template-rows: repeat(7, 12px);
+  gap: 3px;
+}
+
+.agu-heat-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.agu-heat-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 10px;
+  text-align: left;
+  background: var(--app-fill);
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-md);
+
+  span {
+    font-size: 10px;
+    color: var(--app-text-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  strong {
+    font-size: var(--app-font-sm);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--app-text);
+  }
+
+  &.is-clickable {
+    cursor: pointer;
+
+    &:hover {
+      border-color: var(--app-accent);
+    }
+  }
+}
+
+/* ---------- 精炼 6 列会话表 ---------- */
+
+.agu-search {
+  width: 220px;
+}
+
+.agu-table-scroll {
+  overflow-x: auto;
+
+  &.is-tall {
+    max-height: 360px;
+    overflow: auto;
+  }
+}
+
+.agu-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--app-font-xs);
+  font-variant-numeric: tabular-nums;
+
+  th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 8px 10px;
+    text-align: left;
+    font-weight: 600;
+    color: var(--app-text-3);
+    background: var(--app-surface);
+    border-bottom: 1px solid var(--app-border);
+    white-space: nowrap;
+
+    &.is-sortable {
+      cursor: pointer;
+      user-select: none;
+
+      &:hover {
+        color: var(--app-text);
+      }
+    }
+  }
+
+  td {
+    padding: 10px;
+    color: var(--app-text);
+    border-bottom: 1px solid var(--app-divider);
+    vertical-align: middle;
+  }
+
+  th.is-num,
+  td.is-num {
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  &.is-interactive tbody tr {
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+
+    &:hover {
+      background: var(--app-hover);
+    }
+  }
+
+  td.is-strong {
+    font-weight: 600;
+  }
+
+  td.is-thinking,
+  span.is-thinking {
+    color: #9368d8;
+  }
+
+  td.is-output,
+  span.is-output {
+    color: var(--app-success);
+  }
+
+  td.is-muted {
+    color: var(--app-text-3);
+  }
+}
+
+:root[data-appearance="dark"] body:not(.app-bare) .agu-table td.is-thinking,
+:root[data-appearance="dark"] body:not(.app-bare) .agu-mix-nums .is-thinking {
+  color: #c29dff;
+}
+
+.agu-conv-cell {
+  min-width: 220px;
+  max-width: 340px;
+}
+
+.agu-conv-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agu-kind-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+
+  &.is-main {
+    background: var(--app-accent);
+  }
+
+  &.is-swarm {
+    background: #9368d8;
+  }
+
+  &.is-subagent {
+    background: var(--app-warning);
+  }
+}
+
+.agu-conv-title {
+  font-weight: 500;
+  color: var(--app-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agu-mini-badge {
+  flex: none;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--app-text-2);
+  background: var(--app-fill-strong);
+  border-radius: 4px;
+}
+
+.agu-conv-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--app-text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agu-mix-cell {
+  min-width: 175px;
+}
+
+.agu-mini-mix {
+  display: flex;
+  height: 5px;
+  gap: 1px;
+  overflow: hidden;
+  background: var(--app-fill-strong);
+  border-radius: var(--app-radius-pill);
+  margin-bottom: 4px;
+
+  .is-input {
+    background: #4e79c7;
+  }
+
+  .is-thinking {
+    background: #9368d8;
+  }
+
+  .is-output {
+    background: var(--app-success);
+  }
+
+  .is-cache {
+    background: var(--app-warning);
+  }
+}
+
+.agu-mix-nums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 10px;
+  color: var(--app-text-3);
+}
+
+.agu-table-foot {
+  padding-top: var(--app-space-1);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 用量设置抽屉与单会话审计抽屉 ---------- */
+
+.agu-settings-drawer,
+.agu-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.agu-settings-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+
+  code {
+    max-width: 300px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+}
+
+.agu-scan-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.agu-scan-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  background: var(--app-surface);
+  border-radius: var(--app-radius-sm);
+
+  span {
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+
+  strong {
+    font-size: var(--app-font-xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--app-text);
+  }
+}
+
+.agu-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--app-fill);
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-lg);
+}
+
+.agu-detail-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.agu-detail-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--app-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.agu-detail-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agu-detail-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+}
+
+.agu-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  color: var(--app-text-2);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-xs);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--app-text);
+  }
+}
+
+.agu-lineage {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+
+  button {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0;
+    color: var(--app-accent-text);
+    font-weight: 500;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+}
+
+.agu-children {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--app-divider);
+}
+
+.agu-children__label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--app-text-2);
+}
+
+.agu-children__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agu-child-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  font-size: 11px;
+  color: var(--app-text);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-sm);
+  cursor: pointer;
+
+  em {
+    font-style: normal;
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--app-text-2);
+  }
+
+  strong {
+    font-variant-numeric: tabular-nums;
+  }
+
+  &:hover {
+    border-color: var(--app-accent);
+  }
+}
+
+.agu-detail-summary-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agu-detail-big {
+  display: block;
+  margin-top: 2px;
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--app-text);
+}
+
+.agu-detail-cost {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--app-text);
+  }
+
+  em {
+    font-style: normal;
+    font-size: 11px;
+    color: var(--app-success);
+  }
+}
+
+.agu-detail-breakdown {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+
+  > div {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+
+    span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--app-text-3);
+    }
+
+    strong {
+      font-size: var(--app-font-md);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--app-text);
+    }
+  }
+}
+
+.agu-detail-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+
+  h4 {
+    margin: 0;
+    font-size: var(--app-font-sm);
+    font-weight: 600;
+    color: var(--app-text);
+  }
+}
+
+.agu-ctx-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agu-ctx-row__top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.agu-audit-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-3);
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    color: var(--app-text);
+    margin-left: 3px;
+  }
+}
+
+.agu-chip-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.agu-chip-line__label {
+  font-size: 11px;
+  color: var(--app-text-3);
+}
+
+.agu-chip-tag {
+  padding: 2px 7px;
+  font-size: 11px;
+  color: var(--app-text-2);
+  background: var(--app-surface);
+  border-radius: var(--app-radius-xs);
+}
+
+.agu-ellipsis-cell {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agu-est-tag {
+  margin-left: 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  color: var(--app-warning);
+  background: color-mix(in srgb, var(--app-warning) 15%, transparent);
+  border-radius: 3px;
+}
+
+@media (max-width: 960px) {
+  .agu-kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .agu-comp-legend {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .agu-split-row,
+  .agu-heat-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 680px) {
+  .agu-model-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .agu-donut-wrap {
+    margin: 0 auto;
+  }
+}

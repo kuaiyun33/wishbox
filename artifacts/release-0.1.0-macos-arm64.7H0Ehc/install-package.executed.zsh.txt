@@ -1,0 +1,35 @@
+#!/bin/zsh
+set -euo pipefail
+release=${0:A:h}
+package="$release/随心百宝.app"
+installed="/Applications/随心百宝.app"
+archive="$release/旧安装备份"
+plist="$installed/Contents/Info.plist"
+[[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist") == app.wishbox.desktop ]]
+"$release/verify-window" --quit
+mkdir -p "$archive"
+ditto "$installed" "$archive/随心百宝.app.disabled"
+diff -qr "$installed" "$archive/随心百宝.app.disabled"
+(cd "$archive"; shasum -a 256 '随心百宝.app.disabled/Contents/MacOS/wishbox' > SHA256SUMS; shasum -a 256 -c SHA256SUMS)
+stage=$(mktemp -d /Applications/.wishbox-install.XXXXXX)
+stage_new="$stage/随心百宝.app"
+stage_old="$stage/previous.app"
+updated=0
+cleanup() {
+  if (( updated == 0 )) && [[ -d "$stage_old" ]]; then
+    if [[ -d "$installed" ]]; then mv "$installed" "$stage/rejected.app" || return; fi
+    mv "$stage_old" "$installed" || return
+  fi
+  rm -rf -- "$stage"
+}
+trap cleanup EXIT
+ditto "$package" "$stage_new"
+codesign --verify --deep --strict --verbose=2 "$stage_new"
+mv "$installed" "$stage_old"
+mv "$stage_new" "$installed"
+codesign --verify --deep --strict --verbose=2 "$installed"
+diff -qr "$package" "$installed"
+shasum -a 256 "$installed/Contents/MacOS/wishbox"
+updated=1
+open -a "$installed"
+"$release/verify-window" || { open -a "$installed"; "$release/verify-window"; }

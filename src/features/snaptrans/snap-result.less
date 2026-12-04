@@ -1,0 +1,26 @@
+.snap-result {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.snap-result__image {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.snap-result__error {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: calc(100% - 16px);
+  padding: 6px 12px;
+  color: #fff;
+  font-size: var(--vui-font-size-s);
+  line-height: 18px;
+  text-align: center;
+  background: rgba(41, 43, 46, 0.9);
+  border-radius: 6px;
+  transform: translate(-50%, -50%);
+}

@@ -1,0 +1,760 @@
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -437,6 +437,14 @@
+           };
+         case "accounts_get_store":
+           return structuredClone(accountStore);
++        case "accounts_load_codex_config_files":
++          return {
++            codexHome: "/fictional/codex",
++            authJson: { path: "/fictional/codex/auth.json", exists: true, content: "{}" },
++            configToml: { path: "/fictional/codex/config.toml", exists: true, content: "# fixture" },
++          };
++        case "accounts_save_auto_settings":
++          return null;
+         case "accounts_scan_codex_home":
+           return {
+             codexHome: "/fictional/codex",
+@@ -746,6 +754,25 @@
+     await resize(1040);
+   }
+   const drawer = '[role="dialog"]';
++  const drawerFooter = drawer + " .vui-drawer-footer";
++  const drawerBody = drawer + " .vui-drawer-body";
++  async function assertDrawerFooter(expected) {
++    const actual = await ev(`(() => {
++      const footer = document.querySelector(${JSON.stringify(drawerFooter)});
++      if (!footer) return null;
++      const buttons = [...footer.querySelectorAll("button")];
++      const box = footer.getBoundingClientRect();
++      const [first] = buttons;
++      const start = box.left + parseFloat(getComputedStyle(footer).paddingLeft);
++      return {
++        buttons: buttons.map(button => button.textContent.trim()),
++        left: !!first && Math.abs(first.getBoundingClientRect().left - start) < 1,
++        pinned: footer.previousElementSibling?.classList.contains("vui-drawer-body") &&
++          Math.abs(box.bottom - footer.parentElement.getBoundingClientRect().bottom) < 1,
++      };
++    })()`);
++    assert.deepEqual(actual, { buttons: expected, left: true, pinned: true });
++  }
+   const key = (key, code) =>
+     cmd("Input.dispatchKeyEvent", {
+       type: "keyDown",
+@@ -799,6 +826,45 @@
+   });
+   const origin = "http://127.0.0.1:" + server.address().port;
+   await cmd("Page.navigate", { url: origin + "/#/accounts" });
++  try {
++    await waitFor('document.querySelector("main")?.innerText.includes("合成 Codex 账号")');
++    await resize(840, 560);
++    await ev(`document.querySelector('main button[aria-label="账号设置"]').click()`);
++    await waitFor(`!!document.querySelector('[role="dialog"][aria-label="Codex 账号设置"]')`);
++    await mode("dark");
++    await ev(`(() => {
++      const body = document.querySelector(${JSON.stringify(drawerBody)});
++      body.scrollTop = body.scrollHeight;
++    })()`);
++    await captureTheme("codex-settings-drawer");
++    await assertDrawerFooter(["保存自动设置", "立即保活其他账号", "同步当前 Token", "打开日志目录"]);
++    assert.equal(await ev(`(() => {
++      const body = document.querySelector(${JSON.stringify(drawerBody)});
++      const footer = document.querySelector(${JSON.stringify(drawerFooter)});
++      const before = footer.getBoundingClientRect().top;
++      body.scrollTop = 0;
++      const start = footer.getBoundingClientRect().top;
++      body.scrollTop = body.scrollHeight;
++      return body.scrollTop > 0 && before === start && start === footer.getBoundingClientRect().top;
++    })()`), true);
++    assert.ok(await ev(`document.querySelector(${JSON.stringify(drawerBody)}).textContent.includes("测试代理")`));
++    await resize(360, 560);
++    await waitFor("innerWidth === 360");
++    await assertDrawerFooter(["保存自动设置", "立即保活其他账号", "同步当前 Token", "打开日志目录"]);
++    const narrowActions = await readActionGeometry(drawerFooter + " button", ".vui-drawer-footer");
++    assert.ok(new Set(narrowActions.map(action => action.y)).size > 1);
++    assert.ok(narrowActions.every(action => action.contained && action.lines === 1));
++    await clickText(drawerFooter + " button", "保存自动设置");
++    await waitFor('__fixture.calls.some(([cmd]) => cmd === "accounts_save_auto_settings")');
++    console.log("Codex settings footer stays left-aligned and pinned while scrolling PASS");
++  } catch (e) {
++    failures.push("Codex settings footer: " + e.message);
++  } finally {
++    await mode("light");
++    await key("Escape", "Escape");
++    await waitFor('!document.querySelector("[role=dialog]")');
++    await resize(1040);
++  }
+   try {
+     await waitFor(
+       'document.querySelector("main")?.innerText.includes("合成 Codex 账号")',
+@@ -855,10 +921,20 @@
+       '__fixture.calls.some(([cmd,args]) => cmd === "accounts_switch_profile" && args.force === true && args.profileId === "fixture-codex")',
+     );
+     await waitFor(`!document.querySelector(${JSON.stringify(switchModal)})`);
+-    await ev(
+-      "document.querySelector('main button[aria-label=\"Codex 配置\"]').click()",
+-    );
++    const configOpener = 'document.querySelector(\'main button[aria-label="Codex 配置"]\')';
++    const enter = async () => {
++      const event = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
++      await cmd("Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...event });
++      await cmd("Input.dispatchKeyEvent", { type: "keyUp", ...event });
++    };
++    await waitFor(`(() => {
++      const trigger = ${configOpener};
++      trigger.focus();
++      return document.activeElement === trigger;
++    })()`);
++    await enter();
+     await waitFor('!!document.querySelector(".accounts-config")');
++    assert.equal(await ev(`!!document.querySelector(${JSON.stringify(drawerFooter)})`), false);
+     await clickText(".accounts-config button", "恢复最近备份");
+     const restoreModal = '.vui-modal[aria-label="恢复最近凭据备份"]';
+     await waitFor(`!!document.querySelector(${JSON.stringify(restoreModal)})`);
+@@ -879,8 +955,23 @@
+       ),
+       false,
+     );
++    await clickText(drawerBody + " button", "读取配置");
++    await waitFor('!!document.querySelector(".accounts-config .cm-editor")');
++    await assertDrawerFooter(["保存配置", "格式化"]);
++    await clickText(drawerFooter + " button", "保存配置");
++    const saveConfigModal = '.vui-modal[aria-label="保存 Codex 配置"]';
++    await waitFor(`!!document.querySelector(${JSON.stringify(saveConfigModal)})`);
++    await clickText(saveConfigModal + " button", "取消");
++    await waitFor(`!document.querySelector(${JSON.stringify(saveConfigModal)})`);
++    assert.equal(await ev('__fixture.calls.some(([cmd]) => cmd === "accounts_save_codex_config_file")'), false);
+     await key("Escape", "Escape");
+     await waitFor('!document.querySelector(".accounts-config")');
++    assert.equal(await ev(`document.activeElement === ${configOpener}`), true);
++    await enter();
++    await waitFor('document.querySelector(".accounts-config")?.innerText.includes("点击读取后编辑")');
++    assert.equal(await ev(`!!document.querySelector(${JSON.stringify(drawerFooter)})`), false);
++    await key("Escape", "Escape");
++    await waitFor('!document.querySelector(".accounts-config")');
+     console.log(
+       "VueUI confirmation, queued notice and nested drawer cancellation PASS",
+     );
+@@ -978,6 +1069,7 @@
+     );
+     await clickText("main button", "添加账号");
+     await waitFor("!!document.querySelector(" + JSON.stringify(drawer) + ")");
++    await assertDrawerFooter(["开始 OAuth 登录", "仅获取授权链接"]);
+     await assertVueUiFieldFocus(drawer + " input.vui-input");
+     const globalOutline = await ev(`[...document.styleSheets].some(sheet =>
+       [...sheet.cssRules].some(rule =>
+@@ -995,14 +1087,18 @@
+     );
+     await clickText(drawer + " .vui-tabs__item", "Token / JSON");
+     await waitFor('document.body.innerText.includes("选择 JSON 文件")');
++    await assertDrawerFooter(["导入账号"]);
++    await clickText(drawer + " .vui-tabs__item", "导入账号");
++    await assertDrawerFooter(["导入当前登录", "导入 CodexSwitcher 账号"]);
+     await clickText(drawer + " .vui-tabs__item", "API Key");
+     await waitFor(
+       "!!document.querySelector('input[placeholder=\"模型名称\"]')",
+     );
++    await assertDrawerFooter(["添加 API 账号"]);
+     await assertVueUiFieldFocus(drawer + " input[type=password]");
+     await input('input[placeholder="模型名称"]', "review-model");
+     await input(drawer + " input[type=password]", "fixture-not-a-real-api-key");
+-    await clickText(drawer + " button", "添加 API 账号");
++    await clickText(drawerFooter + " button", "添加 API 账号");
+     await waitFor(
+       "__fixture.calls.some(([c,a])=>c==='accounts_add_api_profile'&&a.model==='review-model')",
+     );
+@@ -1015,8 +1111,10 @@
+       "document.querySelector('main button[aria-label=\"编辑账号\"]').click()",
+     );
+     await waitFor("!!document.querySelector('[role=dialog] form')");
++    await assertDrawerFooter(["保存", "取消"]);
++    assert.equal(await ev(`document.querySelector(${JSON.stringify(drawerFooter + " button")}).form === document.querySelector(${JSON.stringify(drawerBody + " form")})`), true);
+     await input(drawer + " form input", "已编辑的合成 Codex 账号");
+-    await clickText(drawer + " button", "保存");
++    await clickText(drawerFooter + " button", "保存");
+     await waitFor(
+       "__fixture.calls.some(([c,a])=>c==='accounts_update_profile_details'&&a.alias==='已编辑的合成 Codex 账号')",
+     );
+@@ -1047,8 +1145,18 @@
+     await waitFor(
+       'document.querySelector("[role=dialog]")?.innerText.includes("合成操作记录")',
+     );
++    assert.equal(await ev(`!!document.querySelector(${JSON.stringify(drawerFooter)})`), false);
+     await key("Escape", "Escape");
+     await waitFor('!document.querySelector("[role=dialog]")');
++    await ev(`document.querySelector('main button[aria-label="更多账号操作"]').click()`);
++    await clickText(dropdownItems, "导入与导出");
++    await waitFor(`!!document.querySelector('[role="dialog"][aria-label="账号导入与导出"]')`);
++    await assertDrawerFooter(["导出所选账号"]);
++    await clickText(drawer + " .vui-tabs__item", "导入账号包");
++    await assertDrawerFooter(["确认导入"]);
++    assert.equal(await ev(`document.querySelector(${JSON.stringify(drawerFooter + " button")}).disabled`), true);
++    await key("Escape", "Escape");
++    await waitFor('!document.querySelector("[role=dialog]")');
+     console.log("Codex events drawer and update event PASS");
+     await ev(
+       "__fixture.setCodexCount(13); __fixture.fire('accounts-updated',null)",
+@@ -1124,9 +1232,10 @@
+     await waitFor("!!document.querySelector(" + JSON.stringify(drawer) + ")");
+     const readDrawerActions = () =>
+       readActionGeometry(
+-        drawer + " .ag-drawer-section button.vui-button",
+-        ".ag-drawer-section",
++        drawerFooter + " button.vui-button",
++        ".vui-drawer-footer",
+       );
++    await assertDrawerFooter(["打开浏览器授权", "仅生成授权链接"]);
+     const oauthActions = await readDrawerActions();
+     assert.equal(oauthActions.length, 2);
+     for (const action of oauthActions) {
+@@ -1144,6 +1253,7 @@
+       "!!document.querySelector(" + JSON.stringify(drawer + " textarea") + ")",
+     );
+     await assertVueUiFieldFocus(drawer + " textarea");
++    await assertDrawerFooter(["校验并导入账号"]);
+     const [bulkAction] = await readDrawerActions();
+     assert.ok(
+       bulkAction.width < bulkAction.areaWidth - 16,
+@@ -1162,6 +1272,7 @@
+     await waitFor(
+       'document.body.innerText.includes("从 Cockpit Tools 只读同步")',
+     );
++    assert.equal(await ev(`!!document.querySelector(${JSON.stringify(drawerFooter)})`), false);
+     const readMigrationActions = () =>
+       readActionGeometry(
+         drawer + " .ag-migrate-card button.vui-button",
+@@ -1200,13 +1311,13 @@
+     await waitFor(
+       "__fixture.calls.some(([c])=>c==='antigravity_oauth_configured')",
+     );
+-    console.log(
+-      "AG settings labels",
+-      await ev(
+-        `[...document.querySelectorAll('${drawer} button')].map(n=>[n.innerText,n.ariaLabel])`,
+-      ),
+-    );
+-    await clickText(drawer + " button", "保存设置");
++    await assertDrawerFooter(["保存设置"]);
++    assert.equal(await ev(`(() => {
++      const body = document.querySelector(${JSON.stringify(drawerBody)});
++      const labels = [...body.querySelectorAll("button")].map(button => button.textContent.trim());
++      return labels.includes("保存 OAuth 客户端") && labels.includes("立即探测全部配额");
++    })()`), true);
++    await clickText(drawerFooter + " button", "保存设置");
+     await waitFor(
+       "__fixture.calls.some(([c])=>c==='antigravity_save_settings')",
+     );
+@@ -1247,6 +1358,8 @@
+         JSON.stringify(drawer) +
+         ")",
+     );
++    assert.equal(await ev(`!!document.querySelector(${JSON.stringify(drawerFooter)})`), false);
++    assert.ok(await ev(`document.querySelector(${JSON.stringify(drawerBody)}).textContent.includes("切换目录")`));
+     console.log(
+       "AG add drawer tabs, settings save, usage dashboard/settings PASS",
+     );
+@@ -1256,6 +1369,11 @@
+     await waitFor(
+       'document.querySelector("main")?.innerText.includes("合成 AG 账号")',
+     );
++    await ev(`document.querySelector('main button[aria-label="编辑账号"]').click()`);
++    await waitFor(`!!document.querySelector('[role="dialog"][aria-label="编辑账号信息"]')`);
++    await assertDrawerFooter(["保存", "取消"]);
++    await clickText(drawerFooter + " button", "取消");
++    await waitFor('!document.querySelector("[role=dialog]")');
+     const readsBefore = await ev(
+       "__fixture.calls.filter(([c])=>c==='antigravity_accounts_snapshot').length",
+     );
+@@ -1448,8 +1566,14 @@
+       const toggle = sidebar.querySelector(".wishbox-sidebar__toggle");
+       const center = (box) => [box.left + box.width / 2, box.top + box.height / 2];
+       const [side, button, icon] = [sidebar, toggle, toggle.querySelector("svg")].map(element => element.getBoundingClientRect());
++      const theme = sidebar.querySelector(".wishbox-theme");
++      const themeSwitch = theme.querySelector('[role="switch"]');
++      const track = themeSwitch.querySelector(".vui-switch__track").getBoundingClientRect();
++      const row = theme.getBoundingClientRect();
+       return { boundary: center(button)[0] - side.right, middle: center(button)[1] - center(side)[1],
+-        iconX: center(icon)[0] - center(button)[0], iconY: center(icon)[1] - center(button)[1] };
++        iconX: center(icon)[0] - center(button)[0], iconY: center(icon)[1] - center(button)[1],
++        switchSize: themeSwitch.dataset.size, switchWidth: track.width, switchHeight: track.height,
++        switchFits: track.left >= row.left && track.right <= row.right && track.top >= row.top && track.bottom <= row.bottom };
+     })()`;
+     const measurements = [];
+     const selector = ".wishbox-sidebar__toggle";
+@@ -1469,6 +1593,13 @@
+       JSON.stringify(measurements),
+     );
+     console.log("Sidebar toggle stays centered in expanded and collapsed layouts PASS", measurements);
++    assert.ok(
++      measurements.every(({ switchSize, switchWidth, switchHeight, switchFits }) =>
++        switchSize === "medium" && switchWidth === 34 && switchHeight === 20 && switchFits,
++      ),
++      "Sidebar theme switch must use the standard 34×20 track and fit in both sidebar layouts",
++    );
++    console.log("Sidebar theme switch uses standard size in expanded and collapsed layouts PASS");
+   } catch (e) {
+     failures.push("Sidebar toggle: " + e.message);
+   } finally {
+--- a/src/features/shared/account-controls.ts
++++ b/src/features/shared/account-controls.ts
+@@ -60,6 +60,7 @@
+     return () => h(VuiDrawer, {
+       open: props.visible,
+       width: props.width,
++      footerAlign: "left",
+       maskClosable: props.maskClosable && props.escToClose,
+       "aria-label": props.title,
+       onClose: close,
+@@ -77,9 +78,9 @@
+           : h("div", { class: "vui-drawer-header" }, props.title),
+         h(VuiDrawerBody, null, slots.default),
+         props.footer || slots.footer
+-          ? h(VuiDrawerFooter, null, slots.footer ?? (() => [
+-              h(VuiButton, { onClick: close }, () => props.cancelText),
++          ? h(VuiDrawerFooter, { class: "account-drawer-footer" }, slots.footer ?? (() => [
+               h(VuiButton, { type: "primary", loading: props.okLoading, onClick: () => emit("ok") }, () => props.okText),
++              h(VuiButton, { onClick: close }, () => props.cancelText),
+             ]))
+           : null,
+       ],
+--- a/src/features/shared/account-layout.css
++++ b/src/features/shared/account-layout.css
+@@ -12,6 +12,10 @@
+   gap: var(--app-space-2);
+ }
+ 
++.account-drawer-footer {
++  column-gap: var(--app-space-2);
++}
++
+ /* VueUI 将传入的宽度应用到内层轨道；外层也必须跟随卡片宽度。 */
+ .vui-progress--line:has(> .account-quota-progress-frame) {
+   inline-size: 100%;
+--- a/src/features/accounts/AccountAddDrawer.vue
++++ b/src/features/accounts/AccountAddDrawer.vue
+@@ -52,7 +52,7 @@
+ </script>
+ 
+ <template>
+-  <Drawer v-model:visible="visible" :title="controller.reauthProfile ? '重新授权账号' : '添加账号'" :footer="false" :width="'min(660px, 100vw)'" unmount-on-close :mask-closable="false" :closable="login.state !== 'exchanging'" :esc-to-close="login.state !== 'exchanging'">
++  <Drawer v-model:visible="visible" :title="controller.reauthProfile ? '重新授权账号' : '添加账号'" :width="'min(660px, 100vw)'" unmount-on-close :mask-closable="false" :closable="login.state !== 'exchanging'" :esc-to-close="login.state !== 'exchanging'">
+     <Tabs v-model:active-name="tab">
+       <TabPane value="oauth" label="OAuth 登录" :disabled="login.state === 'exchanging'" /><TabPane value="json" label="Token / JSON" :disabled="login.state === 'exchanging'" /><TabPane value="api" label="API Key" :disabled="login.state === 'exchanging'" /><TabPane value="import" label="导入账号" :disabled="login.state === 'exchanging'" />
+     </Tabs>
+@@ -65,9 +65,7 @@
+         <template v-if="login.session">
+           <FormItem label="授权链接" class="accounts-block"><Input :value="login.session.authUrl" read-only /><Space><Button @click="login.copyUrl">复制</Button><Button @click="login.openUrl">重新打开</Button></Space></FormItem>
+           <FormItem label="手动回调"><div class="accounts-inline"><Input v-model:value="login.callback" placeholder="无法自动返回时粘贴完整回调地址" /><Button :disabled="!login.callback.trim() || login.state === 'exchanging'" @click="login.submitCallback">提交回调</Button></div></FormItem>
+-          <Space><Button v-if="login.state === 'error'" type="primary" @click="login.complete()">重试交换</Button><Button :disabled="login.state === 'exchanging'" @click="login.cancel">取消授权</Button></Space>
+         </template>
+-        <Space v-else><Button type="primary" :loading="login.state === 'starting'" @click="login.start()">开始 OAuth 登录</Button><Button :disabled="login.state === 'starting'" @click="login.start(false)">仅获取授权链接</Button></Space>
+         <Collapse class="accounts-block"><CollapseItem title="CLI 登录回退" value="cli"><p class="accounts-muted">原生授权不可用时，通过官方 CLI 登录，完成后导入当前账号</p><Space><Button :disabled="controller.busy" @click="startCli">打开 CLI 登录</Button><Button :disabled="controller.busy" @click="add('import')">登录完成，导入当前账号</Button></Space></CollapseItem></Collapse>
+       </template>
+       <template v-else-if="tab === 'json'">
+@@ -78,19 +76,34 @@
+           <span class="accounts-muted">{{ jsonImport.fileName || '也可以直接粘贴下方 JSON' }}</span>
+         </div>
+         <FormItem label="账号 JSON"><CodeEditor v-model="jsonImport.text" language="json" label="账号 JSON" /></FormItem>
+-        <Button type="primary" :disabled="!jsonImport.text.trim() || controller.busy || jsonImport.reading" :loading="controller.busy" @click="jsonImport.importJson">导入账号</Button>
+       </template>
+       <template v-else-if="tab === 'api'">
+         <div class="accounts-preset"><strong>OpenCode Zen 预设</strong><div class="accounts-inline"><Select v-model:value="zenModel" :options="OPENCODE_ZEN_FREE_MODELS.map(m => ({ value: m.id, label: m.name }))" /><Button @click="Object.assign(api, { model: zenModel, apiKey: 'public', alias: `OpenCode Zen / ${zenModel}`, baseUrl: OPENCODE_ZEN_BASE_URL, wireApi: 'chat_completions' })">应用预设</Button></div></div>
+         <FormItem label="模型" required><Input v-model:value="api.model" placeholder="模型名称" /></FormItem><FormItem label="API Key" required><InputPassword v-model:value="api.apiKey" auto-complete="off" :show-generate="false" :max-length="4096" /></FormItem><FormItem label="账号别名"><Input v-model:value="api.alias" placeholder="留空时使用模型名" /></FormItem>
+         <Collapse><CollapseItem title="高级设置" value="advanced"><FormItem label="Provider ID"><Input v-model:value="api.providerId" placeholder="留空自动生成" /></FormItem><FormItem label="Base URL"><Input v-model:value="api.baseUrl" placeholder="https://api.openai.com/v1" /></FormItem><FormItem label="协议"><Select v-model:value="api.wireApi" :options="protocols" /></FormItem></CollapseItem></Collapse>
+-        <Button type="primary" :disabled="!api.model.trim() || !api.apiKey.trim() || controller.busy" @click="add('api')">添加 API 账号</Button>
+       </template>
+       <template v-else>
+         <p class="accounts-muted">导入当前 Codex 登录，或读取原 CodexSwitcher 已保存的账号。原软件数据保持不变。</p>
+         <FormItem label="Codex 目录"><div class="accounts-inline"><Input :value="controller.store?.settings.codexHome || '~/.codex'" read-only /><Button @click="selectHome">选择目录</Button></div></FormItem>
+-        <Space wrap><Button type="primary" :disabled="controller.busy" @click="add('import')">导入当前登录</Button><Button :disabled="controller.busy" @click="add('switcher')">导入 CodexSwitcher 账号</Button></Space>
+       </template>
+     </Form>
++    <template #footer>
++      <template v-if="tab === 'oauth'">
++        <template v-if="login.session">
++          <Button v-if="login.state === 'error'" type="primary" @click="login.complete()">重试交换</Button>
++          <Button :disabled="login.state === 'exchanging'" @click="login.cancel">取消授权</Button>
++        </template>
++        <template v-else>
++          <Button type="primary" :loading="login.state === 'starting'" @click="login.start()">开始 OAuth 登录</Button>
++          <Button :disabled="login.state === 'starting'" @click="login.start(false)">仅获取授权链接</Button>
++        </template>
++      </template>
++      <Button v-else-if="tab === 'json'" type="primary" :disabled="!jsonImport.text.trim() || controller.busy || jsonImport.reading" :loading="controller.busy" @click="jsonImport.importJson">导入账号</Button>
++      <Button v-else-if="tab === 'api'" type="primary" :disabled="!api.model.trim() || !api.apiKey.trim() || controller.busy" @click="add('api')">添加 API 账号</Button>
++      <template v-else>
++        <Button type="primary" :disabled="controller.busy" @click="add('import')">导入当前登录</Button>
++        <Button :disabled="controller.busy" @click="add('switcher')">导入 CodexSwitcher 账号</Button>
++      </template>
++    </template>
+   </Drawer>
+ </template>
+--- a/src/features/accounts/AccountConfig.vue
++++ b/src/features/accounts/AccountConfig.vue
+@@ -1,52 +1,70 @@
+ <script setup lang="ts">
+ import { VuiButton as Button, VuiSpace as Space, VuiTabs as Tabs, VuiTabPanel as TabPane } from "vueui";
+-import { Alert } from "../shared/account-controls";
++import { Alert, Drawer } from "../shared/account-controls";
+ import { invoke } from "@tauri-apps/api/core";
+ import { confirmAction } from "../../components/app-dialog-state";
+-import { defineAsyncComponent, reactive, shallowRef, ref, onScopeDispose } from "vue";
++import { defineAsyncComponent, reactive, shallowRef, watch } from "vue";
+ import type { AccountsController } from "./useAccounts";
+ import type { CodexConfigFiles } from "../../types/accounts";
+ 
+ 
+ const CodeEditor = defineAsyncComponent(() => import("../../components/CodeEditor.vue"));
+ const props = defineProps<{ controller: AccountsController }>();
+-const config = shallowRef<CodexConfigFiles | null>(null);
+-const tab = ref("auth.json");
+-/** 配置内容仅保留在抽屉内存，关闭时清除 */
+-const drafts = reactive<Record<string, string>>({ "auth.json": "", "config.toml": "" });
++type ConfigFile = "auth.json" | "config.toml";
+ 
+-function assign(files: CodexConfigFiles): void {
+-  config.value = files;
+-  drafts["auth.json"] = files.authJson.content;
+-  drafts["config.toml"] = files.configToml.content;
++function createDraft() {
++  return reactive({
++    config: null as CodexConfigFiles | null,
++    tab: "auth.json" as ConfigFile,
++    files: { "auth.json": "", "config.toml": "" },
++  });
+ }
+ 
++/** 每次打开使用独立草稿，迟到的读写结果不得进入下一次编辑 */
++const draft = shallowRef(createDraft());
++watch(() => props.controller.configVisible, (visible) => {
++  if (!visible) draft.value = createDraft();
++}, { flush: "sync" });
++
++function assign(current: typeof draft.value, files: CodexConfigFiles): void {
++  if (current !== draft.value) return;
++  current.config = files;
++  current.files["auth.json"] = files.authJson.content;
++  current.files["config.toml"] = files.configToml.content;
++}
++
+ async function load(): Promise<void> {
++  const current = draft.value;
+   await props.controller.execute(async () => {
+-    assign(await invoke<CodexConfigFiles>("accounts_load_codex_config_files", { codexHome: props.controller.store?.settings.codexHome || null }));
++    assign(current, await invoke<CodexConfigFiles>("accounts_load_codex_config_files", { codexHome: props.controller.store?.settings.codexHome || null }));
+   });
+ }
+ 
+ async function format(): Promise<void> {
++  const current = draft.value;
++  const fileName = current.tab;
+   await props.controller.execute(async () => {
+-    drafts[tab.value] = await invoke<string>("accounts_format_codex_config_file", { fileName: tab.value, content: drafts[tab.value] });
++    const content = await invoke<string>("accounts_format_codex_config_file", { fileName, content: current.files[fileName] });
++    if (current === draft.value) current.files[fileName] = content;
+   }, "格式已整理");
+ }
+ 
+ async function save(): Promise<void> {
+-  const fileName = tab.value;
++  const current = draft.value;
++  const fileName = current.tab;
+   if (!await confirmAction({
+     title: "保存 Codex 配置",
+     content: `将保存 ${fileName} 到当前 Codex 目录。写入前保留回滚副本，正在运行的客户端可能需要重新启动。`,
+     okText: "保存配置",
+   })) return;
+   await props.controller.execute(async () => {
+-    assign(await invoke<CodexConfigFiles>("accounts_save_codex_config_file", { codexHome: props.controller.store?.settings.codexHome || null, fileName, content: drafts[fileName] }));
++    assign(current, await invoke<CodexConfigFiles>("accounts_save_codex_config_file", { codexHome: props.controller.store?.settings.codexHome || null, fileName, content: current.files[fileName] }));
+     await props.controller.reload();
+   }, "配置已保存");
+ }
+ 
+ async function restore(): Promise<void> {
++  const current = draft.value;
+   if (!await confirmAction({
+     title: "恢复最近凭据备份",
+     content: "恢复最近一次 auth.json 备份，将改变 Codex 当前登录凭据；账号库保持不变。",
+@@ -55,27 +73,28 @@
+   await props.controller.execute(async () => {
+     await invoke("accounts_restore_backup", { codexHome: props.controller.store?.settings.codexHome || null, backupPath: null });
+     await props.controller.reload();
+-    config.value = null;
+-    drafts["auth.json"] = "";
+-    drafts["config.toml"] = "";
++    if (current === draft.value) draft.value = createDraft();
+   }, "最近凭据备份已恢复");
+ }
+-
+-onScopeDispose(() => { drafts["auth.json"] = ""; drafts["config.toml"] = ""; });
+ </script>
+ 
+ <template>
+-  <div class="accounts-config">
+-    <div class="accounts-config__toolbar"><span class="accounts-muted">{{ config?.codexHome || controller.store?.settings.codexHome || '~/.codex' }}</span><Space wrap><Button :disabled="controller.busy" @click="load">读取配置</Button><Button :disabled="controller.busy" @click="restore">恢复最近备份</Button></Space></div>
+-    <Alert v-if="!config" type="info">点击读取后编辑当前设备的 auth.json 和 config.toml</Alert>
+-    <template v-else>
+-      <Tabs v-model:active-name="tab"><TabPane value="auth.json" label="auth.json" /><TabPane value="config.toml" label="config.toml" /></Tabs>
+-      <section class="accounts-config__file">
+-        <div class="accounts-config__file-head"><strong>{{ tab }}</strong><span>{{ tab === 'auth.json' ? 'JSON' : 'TOML' }}</span></div>
+-        <p class="accounts-config__path">{{ tab === 'auth.json' ? config.authJson.path : config.configToml.path }}</p>
+-        <CodeEditor :key="tab" v-model="drafts[tab]" :language="tab === 'auth.json' ? 'json' : 'toml'" :label="`${tab} 配置内容`" />
+-      </section>
+-      <Space wrap class="accounts-dialog-actions"><Button :disabled="controller.busy" @click="format">格式化</Button><Button type="primary" :disabled="controller.busy" @click="save">保存配置</Button></Space>
++  <Drawer v-model:visible="controller.configVisible" title="Codex 配置" :width="'min(640px, 100vw)'" :footer="false" unmount-on-close>
++    <div class="accounts-config">
++      <div class="accounts-config__toolbar"><span class="accounts-muted">{{ draft.config?.codexHome || controller.store?.settings.codexHome || '~/.codex' }}</span><Space wrap><Button :disabled="controller.busy" @click="load">读取配置</Button><Button :disabled="controller.busy" @click="restore">恢复最近备份</Button></Space></div>
++      <Alert v-if="!draft.config" type="info">点击读取后编辑当前设备的 auth.json 和 config.toml</Alert>
++      <template v-else>
++        <Tabs v-model:active-name="draft.tab"><TabPane value="auth.json" label="auth.json" /><TabPane value="config.toml" label="config.toml" /></Tabs>
++        <section class="accounts-config__file">
++          <div class="accounts-config__file-head"><strong>{{ draft.tab }}</strong><span>{{ draft.tab === 'auth.json' ? 'JSON' : 'TOML' }}</span></div>
++          <p class="accounts-config__path">{{ draft.tab === 'auth.json' ? draft.config.authJson.path : draft.config.configToml.path }}</p>
++          <CodeEditor :key="draft.tab" v-model="draft.files[draft.tab]" :language="draft.tab === 'auth.json' ? 'json' : 'toml'" :label="`${draft.tab} 配置内容`" />
++        </section>
++      </template>
++    </div>
++    <template v-if="draft.config" #footer>
++      <Button type="primary" :disabled="controller.busy" @click="save">保存配置</Button>
++      <Button :disabled="controller.busy" @click="format">格式化</Button>
+     </template>
+-  </div>
++  </Drawer>
+ </template>
+--- a/src/features/accounts/AccountEditDrawer.vue
++++ b/src/features/accounts/AccountEditDrawer.vue
+@@ -1,13 +1,14 @@
+ <script setup lang="ts">
+-import { VuiButton as Button, VuiCheckbox as Checkbox, VuiAccordion as Collapse, VuiAccordionItem as CollapseItem, VuiForm as Form, VuiFormItem as FormItem, VuiInput as Input, VuiInputNumber as InputNumber, VuiInputPassword as InputPassword, VuiSelect as Select, VuiSpace as Space, VuiTextarea as Textarea } from "vueui";
++import { VuiButton as Button, VuiCheckbox as Checkbox, VuiAccordion as Collapse, VuiAccordionItem as CollapseItem, VuiForm as Form, VuiFormItem as FormItem, VuiInput as Input, VuiInputNumber as InputNumber, VuiInputPassword as InputPassword, VuiSelect as Select, VuiTextarea as Textarea } from "vueui";
+ import { Drawer } from "../shared/account-controls";
+ import { invoke } from "@tauri-apps/api/core";
+-import { reactive } from "vue";
++import { reactive, useId } from "vue";
+ import type { AccountProfileView } from "../../types/accounts";
+ import type { AccountsController } from "./useAccounts";
+ import { OPENCODE_ZEN_BASE_URL, OPENCODE_ZEN_FREE_MODELS } from "./presets";
+ 
+ const props = defineProps<{ profile: AccountProfileView; controller: AccountsController }>();
++const formId = useId();
+ const draft = reactive({
+   profileId: props.profile.id, alias: props.profile.alias, note: props.profile.note,
+   hourlyLimit: props.profile.quotaRule.hourlyLimit ?? undefined, dailyLimit: props.profile.quotaRule.dailyLimit ?? undefined,
+@@ -27,8 +28,8 @@
+ </script>
+ 
+ <template>
+-  <Drawer :visible="true" title="编辑账号" :width="'min(640px, 100vw)'" unmount-on-close :footer="false" :mask-closable="false" @cancel="controller.editProfile = null">
+-    <Form layout="vertical" :model="draft" @submit-success="save">
++  <Drawer :visible="true" title="编辑账号" :width="'min(640px, 100vw)'" unmount-on-close :mask-closable="false" @cancel="controller.editProfile = null">
++    <Form :id="formId" layout="vertical" :model="draft" @submit-success="save">
+       <FormItem label="账号别名" required><Input v-model:value="draft.alias" /></FormItem>
+       <template v-if="profile.apiConfig">
+         <FormItem label="OpenCode Zen 模型"><Select placeholder="选择预设，或在下方手动输入" :options="OPENCODE_ZEN_FREE_MODELS.map(m => ({ value: m.id, label: m.name }))" @change="value => Object.assign(draft, { model: value, baseUrl: OPENCODE_ZEN_BASE_URL, wireApi: 'chat_completions' })" /></FormItem>
+@@ -44,7 +45,10 @@
+         <FormItem label="优先级"><InputNumber v-model:value="draft.priority" /></FormItem>
+       </div>
+       <FormItem><Checkbox v-model:checked="draft.enabled" value="on">启用账号</Checkbox></FormItem>
+-      <Space class="accounts-dialog-actions"><Button @click="controller.editProfile = null">取消</Button><Button type="primary" html-type="submit" :loading="controller.busy" :disabled="!draft.alias.trim() || (!!profile.apiConfig && !draft.model?.trim())">保存</Button></Space>
+     </Form>
++    <template #footer>
++      <Button type="primary" html-type="submit" :form="formId" :loading="controller.busy" :disabled="!draft.alias.trim() || (!!profile.apiConfig && !draft.model?.trim())">保存</Button>
++      <Button @click="controller.editProfile = null">取消</Button>
++    </template>
+   </Drawer>
+ </template>
+--- a/src/features/accounts/AccountSettings.vue
++++ b/src/features/accounts/AccountSettings.vue
+@@ -62,7 +62,7 @@
+ </script>
+ 
+ <template>
+-  <Drawer v-model:visible="visible" title="Codex 账号设置" :footer="false" :mask-closable="false" :width="'min(660px, 100vw)'" unmount-on-close>
++  <Drawer v-model:visible="visible" title="Codex 账号设置" :mask-closable="false" :width="'min(660px, 100vw)'" unmount-on-close>
+     <Form layout="vertical" :model="draft">
+       <FormItem label="Codex 目录"><Input v-model:value="draft.codexHome" /><Space><Button :disabled="controller.busy" @click="scan">扫描</Button><Button :disabled="controller.busy" @click="controller.execute(() => invoke('accounts_open_codex_home', { codexHome: draft.codexHome || null }))">打开目录</Button></Space></FormItem>
+       <Space v-if="controller.scan" class="accounts-block"><Tag :color="controller.scan.exists ? 'green' : 'orange'">{{ controller.scan.exists ? '目录已找到' : '目录不存在' }}</Tag><Tag :color="controller.scan.hasAuth ? 'green' : 'gray'">{{ controller.scan.hasAuth ? '已检测到登录凭据' : '没有登录凭据' }}</Tag></Space>
+@@ -74,7 +74,12 @@
+         <FormItem label="提前刷新阈值（秒）"><InputNumber v-model:value="draft.tokenRefreshThresholdSecs" :min="0" /></FormItem>
+       </div>
+       <p class="accounts-muted">当前账号由 Codex 管理 Token；后台保活仅处理其他账号，避免重复刷新</p>
+-      <Space wrap><Button type="primary" :disabled="controller.busy" @click="saveAuto">保存自动设置</Button><Button :disabled="controller.busy" @click="keepalive">立即保活其他账号</Button><Button :disabled="controller.busy" @click="syncCurrent">同步当前 Token</Button><Button @click="controller.execute(() => invoke('accounts_open_logs_directory'))">打开日志目录</Button></Space>
+     </Form>
++    <template #footer>
++      <Button type="primary" :disabled="controller.busy" @click="saveAuto">保存自动设置</Button>
++      <Button :disabled="controller.busy" @click="keepalive">立即保活其他账号</Button>
++      <Button :disabled="controller.busy" @click="syncCurrent">同步当前 Token</Button>
++      <Button @click="controller.execute(() => invoke('accounts_open_logs_directory'))">打开日志目录</Button>
++    </template>
+   </Drawer>
+ </template>
+--- a/src/features/accounts/AccountTransfer.vue
++++ b/src/features/accounts/AccountTransfer.vue
+@@ -61,15 +61,17 @@
+         <CheckboxGroup v-model:value="selectedIds" class="accounts-export-list"><Checkbox v-for="profile in controller.store?.profiles" :key="profile.id" :value="profile.id">{{ profile.alias }}</Checkbox></CheckboxGroup>
+         <Space><Button size="small" @click="selectedIds = controller.store?.profiles.map(p => p.id) || []">全选</Button><Button size="small" @click="selectedIds = []">清空选择</Button></Space>
+         <div class="accounts-block"><Checkbox v-model:checked="conversations" value="on">包含会话与历史记录</Checkbox></div>
+-        <Button type="primary" :disabled="controller.busy || !selectedIds.length || (!!password && password.length < 8)" @click="exportBundle">导出所选账号</Button>
+       </template>
+       <template v-else>
+         <div class="accounts-inline accounts-block"><Input :value="path" read-only placeholder="选择 zip 或 zip.enc 账号包" /><Button @click="chooseBundle">选择文件</Button><Button :disabled="!path || controller.busy" @click="previewBundle">预览</Button></div>
+         <Alert v-if="!preview" type="info">先预览内容，再确认导入</Alert>
+         <Descriptions v-else :grid="2"><DescriptionsItem label="账号数量">{{ preview.profileCount }}</DescriptionsItem><DescriptionsItem label="配置文件">{{ preview.files.length }}</DescriptionsItem><DescriptionsItem label="导出时间">{{ preview.exportedAt }}</DescriptionsItem><DescriptionsItem label="来源平台">{{ preview.platform }}</DescriptionsItem></Descriptions>
+         <div class="accounts-block"><Checkbox v-model:checked="restoreConversations" value="on">恢复包内的会话与历史记录</Checkbox></div>
+-        <Button type="primary" :disabled="!preview || controller.busy" @click="importBundle">确认导入</Button>
+       </template>
+     </template>
++    <template v-if="!eventsOnly" #footer>
++      <Button v-if="tab === 'export'" type="primary" :disabled="controller.busy || !selectedIds.length || (!!password && password.length < 8)" @click="exportBundle">导出所选账号</Button>
++      <Button v-else type="primary" :disabled="!preview || controller.busy" @click="importBundle">确认导入</Button>
++    </template>
+   </Drawer>
+ </template>
+--- a/src/features/accounts/AccountsView.vue
++++ b/src/features/accounts/AccountsView.vue
+@@ -1,6 +1,6 @@
+ <script setup lang="ts">
+ import { VuiButton as Button, VuiEmpty as Empty, VuiInput as Input, VuiSelect as Select, VuiTooltip as Tooltip } from "vueui";
+-import { Alert, Drawer, Dropdown, Doption, Pagination, Skeleton, SkeletonLine } from "../shared/account-controls";
++import { Alert, Dropdown, Doption, Pagination, Skeleton, SkeletonLine } from "../shared/account-controls";
+ import { Search } from "@lucide/vue";
+ import { reactive } from "vue";
+ import { statusOptions, useAccounts } from "./useAccounts";
+@@ -53,7 +53,7 @@
+         </div>
+       </div>
+     </footer>
+-    <Drawer v-model:visible="controller.configVisible" title="Codex 配置" :width="'min(640px, 100vw)'" :footer="false" unmount-on-close><AccountConfig v-if="controller.configVisible" :controller="controller" /></Drawer>
++    <AccountConfig :controller="controller" />
+     <AccountAddDrawer v-if="controller.addVisible" v-model:visible="controller.addVisible" :controller="controller" />
+     <AccountEditDrawer v-if="controller.editProfile" :profile="controller.editProfile" :controller="controller" />
+     <AccountSettings v-if="controller.settingsVisible" v-model:visible="controller.settingsVisible" :controller="controller" />
+--- a/src/features/accounts/accounts.less
++++ b/src/features/accounts/accounts.less
+@@ -57,7 +57,6 @@
+ .accounts-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--app-space-4); .vui-input-number { width: 100%; } }
+ .accounts-preset { display: flex; flex-direction: column; gap: var(--app-space-2); padding: var(--app-space-3); background: var(--app-fill); border-radius: var(--app-radius-md); margin-bottom: var(--app-space-4); }
+ .accounts-block { margin-top: var(--app-space-4); margin-bottom: var(--app-space-3); }
+-.accounts-dialog-actions { display: flex; justify-content: flex-end; width: 100%; }
+ .accounts-config__toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--app-space-2); }
+ .accounts-config__file { min-width: 0; }
+ .accounts-config__file-head { display: flex; align-items: center; justify-content: space-between; gap: var(--app-space-2); font-size: var(--app-font-sm); span { color: var(--app-text-3); font-size: var(--app-font-xs); } }
+--- a/src/features/antigravity/AntigravityAddDrawer.vue
++++ b/src/features/antigravity/AntigravityAddDrawer.vue
+@@ -235,25 +235,7 @@
+               {{ oauthError }}
+             </Alert>
+ 
+-            <Space v-if="!oauthSession" wrap class="ag-drawer-actions">
+-              <Button
+-                type="primary"
+-                :loading="oauthLoading"
+-                @click="handleStartOAuth(true)"
+-              >
+-                <template #icon-before><LogIn :size="16" /></template>
+-                打开浏览器授权
+-              </Button>
+-              <Button
+-                variant="soft" tone="neutral"
+-                :loading="oauthLoading"
+-                @click="handleStartOAuth(false)"
+-              >
+-                仅生成授权链接
+-              </Button>
+-            </Space>
+-
+-            <div v-else class="ag-oauth-pending">
++            <div v-if="oauthSession" class="ag-oauth-pending">
+               <div class="ag-oauth-pending__head">
+                 <CheckCircle2 :size="18" class="is-accent" />
+                 <div>
+@@ -271,9 +253,6 @@
+                   <template #icon-before><Copy :size="13" /></template>
+                   复制授权链接
+                 </Button>
+-                <Button variant="text" tone="neutral" size="small" @click="resetOAuth">
+-                  取消
+-                </Button>
+               </Space>
+ 
+               <div class="ag-oauth-fallback">
+@@ -308,14 +287,6 @@
+               style="width: 100%; min-width: 0"
+               placeholder='示例：&#10;1//0gxxxxxxxxxxxx&#10;或 JSON 数组：[{"refresh_token":"1//0g...","notes":"主力号","tags":["Pro"]}]'
+             />
+-            <Button
+-              type="primary"
+-              :loading="bulkLoading"
+-              @click="handleBulkImport"
+-            >
+-              <template #icon-before><KeyRound :size="15" /></template>
+-              校验并导入账号
+-            </Button>
+           </div>
+         </TabPane>
+ 
+@@ -367,5 +338,19 @@
+         </TabPane>
+       </Tabs>
+     </div>
++    <template v-if="activeTab !== 'migrate'" #footer>
++      <Button v-if="activeTab === 'token'" type="primary" :loading="bulkLoading" @click="handleBulkImport">
++        <template #icon-before><KeyRound :size="15" /></template>
++        校验并导入账号
++      </Button>
++      <Button v-else-if="oauthSession" @click="resetOAuth">取消授权</Button>
++      <template v-else>
++        <Button type="primary" :loading="oauthLoading" @click="handleStartOAuth(true)">
++          <template #icon-before><LogIn :size="16" /></template>
++          打开浏览器授权
++        </Button>
++        <Button variant="soft" tone="neutral" :loading="oauthLoading" @click="handleStartOAuth(false)">仅生成授权链接</Button>
++      </template>
++    </template>
+   </Drawer>
+ </template>
+--- a/src/features/antigravity/AntigravitySettingsDrawer.vue
++++ b/src/features/antigravity/AntigravitySettingsDrawer.vue
+@@ -124,7 +124,6 @@
+     v-model:visible="visible"
+     title="Antigravity 账号设置"
+     :width="'min(560px, 95vw)'"
+-    :footer="false"
+     :mask-closable="false"
+     unmount-on-close
+   >
+@@ -230,13 +229,6 @@
+           <p v-if="store.dataDir" class="ag-settings-path">{{ store.dataDir }}</p>
+           <Space wrap>
+             <Button
+-              type="primary"
+-              :loading="store.savingSettings"
+-              @click="handleSave"
+-            >
+-              保存设置
+-            </Button>
+-            <Button
+               variant="soft" tone="neutral"
+               :loading="store.refreshingAll"
+               @click="handleProbeNow"
+@@ -256,5 +248,8 @@
+         </div>
+       </Form>
+     </div>
++    <template #footer>
++      <Button type="primary" :loading="store.savingSettings" @click="handleSave">保存设置</Button>
++    </template>
+   </Drawer>
+ </template>
+--- a/src/layouts/AppShell.vue
++++ b/src/layouts/AppShell.vue
+@@ -51,7 +51,7 @@
+             <Sun v-else :size="16" aria-hidden="true" />
+             <span>深色模式</span>
+           </template>
+-          <VuiSwitch :checked="theme.dark" size="small" aria-label="深色模式" title="深色模式" @change="theme.setDark" />
++          <VuiSwitch :checked="theme.dark" aria-label="深色模式" title="深色模式" @change="theme.setDark" />
+         </div>
+       </div>
+     </aside>

@@ -1,0 +1,28 @@
+.overlay-view {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: #000;
+}
+
+/* 对照模式下方译文块：白底、直角、无描边、无阴影（§6.3 S7、§13.1 U24） */
+.overlay-view__contrast {
+  position: absolute;
+  box-sizing: border-box;
+  background: #fff;
+}
+
+.overlay-view__fatal {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  padding: 10px 16px;
+  color: #fff;
+  font-size: var(--vui-font-size-m);
+  background: #292b2e;
+  border-radius: 6px;
+  transform: translate(-50%, -50%);
+}
+
+.overlay-view__ocr { position: absolute; inset: 0; pointer-events: none; }
+.overlay-view__ocr > span { position: absolute; border: 1px solid rgb(110 155 255 / 70%); border-radius: 2px; }

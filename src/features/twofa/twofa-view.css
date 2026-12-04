@@ -1,0 +1,27 @@
+.twofa-entry,
+.twofa-result {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+}
+.twofa-entry__field { flex: 1; min-width: 0; }
+.twofa-entry > :last-child { flex-shrink: 0; }
+
+.twofa-result { justify-content: space-between; min-height: 72px; }
+.twofa-result__code {
+  font-size: var(--vui-font-size-5xl);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--vui-letter-spacing-loose);
+  white-space: nowrap;
+  user-select: text;
+}
+
+.twofa-qr { display: grid; justify-items: center; gap: 8px; }
+.twofa-qr img { max-width: 100%; height: auto; }
+.twofa-qr p { margin: 0; color: var(--app-muted); font-size: var(--vui-font-size-s); }
+
+@media (max-width: 490px) {
+  .twofa-entry { flex-wrap: wrap; justify-content: flex-end; }
+  .twofa-entry__field { flex-basis: 100%; }
+}

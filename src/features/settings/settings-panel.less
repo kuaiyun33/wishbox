@@ -1,0 +1,23 @@
+.settings-panel {
+  display: grid;
+  gap: 10px;
+  container: screenshot-settings / inline-size;
+}
+
+.settings-panel__groups {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px 16px;
+}
+
+/* 遮罩预览和滑条需要足够的横向空间。 */
+.settings-panel__overlay {
+  grid-column: 1 / -1;
+}
+
+@container screenshot-settings (width < 620px) {
+  .settings-panel__groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

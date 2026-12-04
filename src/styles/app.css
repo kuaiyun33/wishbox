@@ -1,0 +1,96 @@
+/* 自绘界面和 VueUI 共用同一套字族、字号及字重。 */
+:root {
+  font-family: var(--vui-font-family-en), var(--vui-font-family-cn);
+  font-size: var(--vui-font-size-m);
+  font-weight: var(--vui-font-weight-regular);
+  line-height: var(--vui-line-height-base);
+}
+:where(button, input, select, textarea) { font: inherit; }
+/* 取消 VueUI 预设的最小宽度，普通按钮随内容，图标按钮保留方形点击区。 */
+:root .vui-button { min-width: 0; }
+html, body, #app { height: 100%; margin: 0; }
+html, body { overflow: hidden; }
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  /* 外壳沿用 VueUI 的中性色语义变量，不另设明暗灰阶。 */
+  --app-bg: var(--vui-color-bg-page);
+  --app-sidebar: var(--vui-color-bg-subtle);
+  --app-surface: var(--vui-color-bg-base);
+  --app-surface-raised: var(--vui-color-bg-overlay);
+  --app-fill: var(--vui-color-fill-deep);
+  --app-fill-strong: var(--vui-color-fill-deepest);
+  --app-hover: var(--vui-color-bg-overlay-hover);
+  --app-border: var(--vui-color-border-structure);
+  --app-divider: var(--vui-color-border-shallow);
+  --app-shell-divider: var(--app-border);
+  --app-text: var(--vui-color-text-base);
+  --app-text-2: var(--vui-color-text-secondary);
+  --app-text-3: var(--vui-color-text-secondary);
+  --app-muted: var(--app-text-3);
+  --app-accent: var(--vui-color-brand-default);
+  --app-accent-text: var(--vui-color-link-default);
+  --app-nav-active-text: var(--app-accent-text);
+  --app-nav-active-bg: var(--app-accent-soft);
+  --app-accent-hover: var(--vui-color-brand-hover);
+  --app-accent-soft: var(--vui-color-brand-shallower);
+  --app-on-accent: var(--vui-color-text-inverse);
+  --app-success: #087c65;
+  --app-warning: #95550b;
+  --app-danger: #a5343e;
+  --app-shadow-card: var(--vui-shadow-100);
+  --app-radius-xs: var(--vui-radius-s);
+  --app-radius-sm: var(--vui-radius-s);
+  --app-radius-md: var(--vui-radius-m);
+  --app-radius-lg: var(--vui-radius-l);
+  --app-space-1: 4px;
+  --app-space-2: 8px;
+  --app-space-3: 12px;
+  --app-space-4: 16px;
+  --app-space-5: 20px;
+  --app-space-6: 24px;
+  --app-list-row-height: 42px;
+  --app-hotkey-row-height: 42px;
+  --app-keycap-size: 24px;
+  --app-select-width: 148px;
+  --app-overlay-mask-rgb: 11, 11, 16;
+  background: var(--app-bg);
+  color: var(--app-text);
+}
+:root[data-appearance="dark"] {
+  /* 容器边缘与内部细线使用同一中性色，不改控件和焦点的颜色。 */
+  --vui-color-border-structure: color-mix(in srgb, var(--vui-color-text-base) 8%, transparent);
+  --vui-color-border-shallow: color-mix(in srgb, var(--vui-color-text-base) 5%, transparent);
+}
+:root[data-appearance="dark"] body {
+  --app-shell-divider: transparent;
+  --app-nav-active-text: var(--app-text);
+  --app-nav-active-bg: var(--app-fill-strong);
+  --app-success: #62d2b2;
+  --app-warning: #f3be7a;
+  --app-danger: #faa2a9;
+}
+body.app-bare { overflow: hidden; }
+
+.wishbox-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.wishbox-hotkey-menu-icon { display: inline-flex; align-items: center; }
+
+
+/* 两个工具页共享页首结构，页面只需要提供标题与操作。 */
+.tool-page {
+  width: min(100%, 980px);
+  margin-inline: auto;
+  display: grid;
+  gap: 16px;
+}
+.tool-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  min-height: 42px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--app-border);
+}
+.tool-header h1 { margin: 0; color: var(--app-text); font-size: var(--vui-font-size-3xl); font-weight: var(--vui-font-weight-medium); line-height: var(--vui-line-height-shorter); }
+.tool-header__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }

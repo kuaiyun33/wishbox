@@ -1,0 +1,169 @@
+--- a/README.md
++++ b/README.md
+@@ -35,4 +35,4 @@
+ 
+ ## UI 组件来源
+ 
+-`vendor/sukeyun-vueui-0.1.0-62a3bdf6.tgz` 是团队 `cloud-en/vueui` 的本地构建快照（包含组件、样式、图标和许可证）。应用通过本地 `vueui` 别名引用整个包，安装时不需要访问私有 npm 源。构建与恢复方法见 [VueUI 更新记录](docs/vueui-update.md)。
++`vendor/sukeyun-vueui-0.1.0-f03168c4.tgz` 是团队 `cloud-en/vueui` 的本地构建快照（包含组件、样式、图标和许可证）。应用通过本地 `vueui` 别名引用整个包，安装时不需要访问私有 npm 源。构建与恢复方法见 [VueUI 更新记录](docs/vueui-update.md)。
+--- a/docs/vueui-update.md
++++ b/docs/vueui-update.md
+@@ -1,30 +1,27 @@
+ # VueUI 更新记录
+ 
+-- 来源：团队 `cloud-en/vueui` 本机当前工作树。复制源码和共享的加载动效样式，在隔离目录重编，不修改组件项目。
+-- 版本：`@sukeyun/vueui@0.1.0`。上游版本号未变，使用内容摘要标识本次构建。
+-- 包：`vendor/sukeyun-vueui-0.1.0-62a3bdf6.tgz`
+-- SHA-256：`62a3bdf62fec071f71c176fc7e31da0bbb63d4dea8836ddd0501ae3a4ee5f1cb`
+-- 应用不再指定灰阶；亮色和深色均使用 VueUI 默认 Zinc。主界面的背景、文字、边框和滚动条颜色使用 VueUI 自带的语义变量。仅指定模式，不修改组件库源码。
++- 来源：团队 `cloud-en/vueui`，提交 `b98aee0eb8bea939db49af6042735ea4805ded9f`。从该提交提取源码，在独立目录构建，未修改组件库工作树。
++- 包：`@sukeyun/vueui@0.1.0`，应用锁定 `vendor/sukeyun-vueui-0.1.0-f03168c4.tgz`。
++- SHA-256：`f03168c401ea0d3ef11de740b66f72070cf4e6c47779dc5e1639ae3d291d310f`。上游版本号未变，以内容摘要区分构建。
+ 
+ ## 验证
+ 
+-- 组件库的 `npm run build:lib`、`npm run check:lib` 通过。
+-- 随心百宝的 `npm run build`、`npm test`（7 项）和 `npm run test:account-ui` 通过。亮 → 暗 → 亮测试确认无自定义灰阶，外壳和滚动条使用 VueUI 默认颜色。
+-- 全局移除了应用层额外的焦点外框；Codex 别名、API Key 和 Antigravity 多行输入框的键盘焦点由 VueUI 绘制。加入界面回归断言，确保组件自身焦点边框可见、无额外外圈。
++- VueUI：`build:lib`、`check:lib` 通过。
++- 随心百宝：构建、单测和界面回归通过。Codex 卡片在 840、1040、1400 px 宽度下验证 100%、2%、4% 进度的轨道与填充均留在卡片内，且没有横向溢出。
++- 额度条继续复用 VueUI 进度组件。额度布局指定轨道与外层宽度随容器，不改组件库默认尺寸以及其他场景的环形进度。
+ 
+-## 恢复旧版
++## 恢复上一个组件包
+ 
+-在随心百宝项目根目录运行：
++在随心百宝项目根目录执行：
+ 
+ ```sh
+-backup=artifacts/vueui-backup-20261204-62a3bdf6
+-(cd "$backup" && shasum -a 256 -c SHA256SUMS)
+-cp "$backup/package.json" "$backup/package-lock.json" "$backup/README.md" ./
+-cp "$backup/vendor/sukeyun-vueui-0.1.0-16dc1890.tgz" vendor/
+-# 两个包版本号相同，清掉已安装的组件副本，避免 npm 复用它。
+-rm -rf node_modules/vueui
+-npm install --no-audit --no-fund
++backup=artifacts/vueui-refresh-b98aee0e.7ORuGA
++(cd "$backup/before" && shasum -a 256 -c ../source-before.sha256)
++cp "$backup/before/package.json" "$backup/before/package-lock.json" "$backup/before/README.md" ./
++cp "$backup/before/docs/vueui-update.md" docs/
++cp "$backup/before/vendor/sukeyun-vueui-0.1.0-62a3bdf6.tgz" vendor/
++npm ci --no-audit --no-fund
+ npm run build
+ ```
+ 
+-恢复仅切换组件包，不影响页面功能和默认中性色配置。
++此操作只回退组件依赖，保留额度进度条修复。已安装的桌面应用不受影响。
+--- a/package.json
++++ b/package.json
+@@ -31,7 +31,7 @@
+     "vue": "3.5.44",
+     "vue-echarts": "^8.3.2",
+     "vue-router": "5.4.0",
+-    "vueui": "file:vendor/sukeyun-vueui-0.1.0-62a3bdf6.tgz"
++    "vueui": "file:vendor/sukeyun-vueui-0.1.0-f03168c4.tgz"
+   },
+   "devDependencies": {
+     "@tauri-apps/cli": "2.12.3",
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -27,7 +27,7 @@
+         "vue": "3.5.44",
+         "vue-echarts": "^8.3.2",
+         "vue-router": "5.4.0",
+-        "vueui": "file:vendor/sukeyun-vueui-0.1.0-62a3bdf6.tgz"
++        "vueui": "file:vendor/sukeyun-vueui-0.1.0-f03168c4.tgz"
+       },
+       "devDependencies": {
+         "@tauri-apps/cli": "2.12.3",
+@@ -2697,8 +2697,8 @@
+     "node_modules/vueui": {
+       "name": "@sukeyun/vueui",
+       "version": "0.1.0",
+-      "resolved": "file:vendor/sukeyun-vueui-0.1.0-62a3bdf6.tgz",
+-      "integrity": "sha512-NBsYhWAmtCtH40NT0Y+WTWSLGLLyrbuamglRlqTopgLDX9T1rz6MvUeWUcwaVeHsGKUkGP1gWeI8F9kYO3TvPQ==",
++      "resolved": "file:vendor/sukeyun-vueui-0.1.0-f03168c4.tgz",
++      "integrity": "sha512-zZJDlYUNUpVeMIrblscTBXrCwdWQ3BA8oHO4GxIPMmPLeKj8JgFzt1TM6snprZSMSjc533H2mtbMA6+pshWclQ==",
+       "dependencies": {
+         "@floating-ui/dom": "1.8.0",
+         "@floating-ui/utils": "0.2.12",
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -348,7 +348,14 @@
+           id: "fixture-reset",
+           alias: "合成重置券账号",
+           apiConfig: null,
+-          usage: { ...profile.usage, availableResetCount: 1 },
++          usage: {
++            ...profile.usage,
++            availableResetCount: 1,
++            detectedLimits: [100, 2, 4].map((remainingPercent) => ({
++              window: "1周", used: null, limit: null, remaining: null,
++              usedPercent: null, remainingPercent, resetAt: day, label: null,
++            })),
++          },
+           usageResetSafety: {
+             thresholdPercent: 10,
+             lowestRemainingPercent: remaining,
+@@ -860,6 +867,31 @@
+     assert.equal(await ev(resetCalls), 0);
+     await ev("__fixture.setResetAllowance(10)");
+     await waitFor(`!!${resetButton} && !${resetButton}.hasAttribute("aria-disabled")`);
++    for (const width of [840, 1040, 1400]) {
++      await resize(width);
++      const bars = await ev(`(() => {
++        const card = ${resetButton}.closest(".accounts-card");
++        const main = card.closest("main");
++        return {
++          overflow: main.scrollWidth - main.clientWidth,
++          limits: [...card.querySelectorAll(".accounts-limit")].map(limit => {
++            const row = limit.getBoundingClientRect();
++            const track = limit.querySelector(".vui-progress__track").getBoundingClientRect();
++            const fill = limit.querySelector(".vui-progress__bar").getBoundingClientRect();
++            return {
++              fit: Math.abs(row.left - track.left) < 1 && Math.abs(row.right - track.right) < 1,
++              percent: Math.round(fill.width / track.width * 100),
++            };
++          }),
++        };
++      })()`);
++      assert.deepEqual(bars, {
++        overflow: 0,
++        limits: [100, 2, 4].map(percent => ({ fit: true, percent })),
++      }, `quota track and fill must fit the card at ${width}px`);
++    }
++    await resize(1040);
++    console.log("Codex quota tracks fit within cards at 840/1040/1400px PASS");
+     await ev(`(() => {
+       const reset = ${resetButton};
+       const probe = reset.closest(".accounts-card").querySelector('button[aria-label="探测额度"]');
+--- a/src/features/shared/account-controls.ts
++++ b/src/features/shared/account-controls.ts
+@@ -221,6 +221,8 @@
+   props: { percent: Number, color: String, size: { type: String as PropType<"small" | "normal">, default: "small" }, showText: Boolean },
+   setup(props) {
+     return () => h(VuiProgress, {
++      class: "account-quota-progress-frame",
++      width: "100%",
+       value: Math.min(100, Math.max(0, (props.percent ?? 0) * 100)),
+       progressColor: props.color, size: props.size, showLabel: props.showText,
+     });
+--- a/src/features/shared/account-layout.css
++++ b/src/features/shared/account-layout.css
+@@ -12,7 +12,16 @@
+   gap: var(--app-space-2);
+ }
+ 
++/* VueUI 将传入的宽度应用到内层轨道；外层也必须跟随卡片宽度。 */
++.vui-progress--line:has(> .account-quota-progress-frame) {
++  inline-size: 100%;
++}
+ 
++.account-quota-progress-frame {
++  min-inline-size: 0;
++}
++
++
+ /* 左侧说明可换行，右侧控件保留自身布局，不让全宽分页器占走整行。 */
+ .account-list-footer {
+   display: grid;

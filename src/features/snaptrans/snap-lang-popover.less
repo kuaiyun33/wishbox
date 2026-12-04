@@ -1,0 +1,83 @@
+/*
+ * S8 语言下拉（§6.3 S8、§13.1 U12、§13.3 C10）：可见面板 116×160pt，含底部 17pt 白条；背景 (42,43,46)；圆角约 2pt；
+ * 四周 1pt 半透明暗描边约 rgba(33,33,33,0.76)，没有浅色顶边；面板主体顶距工具栏底边 3pt。
+ * 水平位置在 snap-toolbar.less 里按触发按钮写死（U51）
+ */
+.snap-lang-popover {
+  position: absolute;
+  top: calc(100% + 3px);
+  z-index: 3;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 116px;
+  height: 160px;
+  overflow: hidden;
+  background: rgb(42, 43, 46);
+  border-radius: 2px;
+  /*
+   * 描边画在面板外面一圈 1pt（实测环在可见面板外侧）。外阴影左右对称、向下更远（左右约 16pt、下方约 21pt 恢复），
+   * blur / offset 参数【未核实】（U52），下面的阴影是按这两个范围凑的占位值
+   */
+  box-shadow:
+    0 0 0 1px rgba(33, 33, 33, 0.76),
+    0 5px 14px rgba(0, 0, 0, 0.4);
+}
+
+.snap-lang-popover--up {
+  top: auto;
+  bottom: calc(100% + 3px);
+}
+
+/*
+ * 列表区 = 160 − 17（白条）= 143pt。行高 31、行距约 40（间隔 9），4 项共 151 > 143，第 4 项被截断，
+ * 和官方截图里「第 4 项被截断」一致；可滚动。上留白 14.5 沿用上一版【推算】
+ */
+.snap-lang-popover__list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 9px;
+  min-height: 0;
+  padding-top: 14.5px;
+  overflow-y: auto;
+}
+
+/*
+ * 底部白条 17pt（§6.3 S8「底部白条」、§13.1 U12（菜单 / 描边 / 白条））：上下各 3pt 纯白，中间 11pt 高的 (243,243,243) 圆角条，
+ * 左右各留 3pt。圆角条两端逐行收窄，圆角半径按条高一半取 5.5【推算】；白条作用【未核实】（U53）
+ */
+.snap-lang-popover__footer {
+  flex: none;
+  box-sizing: border-box;
+  height: 17px;
+  padding: 3px;
+  background: #fff;
+}
+
+.snap-lang-popover__footer-bar {
+  height: 11px;
+  background: rgb(243, 243, 243);
+  border-radius: 5.5px;
+}
+
+.snap-lang-popover__row {
+  flex: none;
+  height: 31px;
+  padding: 0 14px;
+  color: #fff;
+  font: inherit;
+  font-size: var(--vui-font-size-s);
+  text-align: left;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+
+.snap-lang-popover__row:hover {
+  background: rgb(50, 51, 54);
+}
+
+.snap-lang-popover__row--active {
+  color: #ea3323;
+}

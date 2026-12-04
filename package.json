@@ -1,0 +1,45 @@
+{
+  "name": "wishbox",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "test": "node --experimental-test-module-mocks --test tests/*.test.ts tests/*.test.mjs",
+    "test:account-ui": "node scripts/check-account-ui.mjs"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/legacy-modes": "^6.5.5",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.15",
+    "@lezer/highlight": "^1.2.5",
+    "@lucide/vue": "1.57.0",
+    "@noble/hashes": "2.2.0",
+    "@tauri-apps/api": "2.12.4",
+    "@tauri-apps/plugin-dialog": "^2.8.3",
+    "echarts": "^6.1.0",
+    "less": "4.9.1",
+    "lottie-web": "5.13.0",
+    "pinia": "4.1.0",
+    "qrcode": "1.5.4",
+    "vue": "3.5.44",
+    "vue-echarts": "^8.3.2",
+    "vue-router": "5.4.0",
+    "vueui": "file:vendor/sukeyun-vueui-0.1.0-f03168c4.tgz"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.3",
+    "@types/node": "26.6.6",
+    "@types/qrcode": "1.5.6",
+    "@vitejs/plugin-vue": "6.0.10",
+    "typescript": "6.0.3",
+    "vite": "8.3.4",
+    "vue-tsc": "3.3.13"
+  }
+}

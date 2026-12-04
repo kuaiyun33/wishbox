@@ -1,0 +1,113 @@
+--- a/src/features/snaptrans/SnaptransView.vue
++++ b/src/features/snaptrans/SnaptransView.vue
+@@ -22,28 +22,14 @@
+     <SettingsPanel v-if="desktop" :id="snaptransSettingsAnchor">
+       <template #hotkeyActions>
+         <VuiButton
+-          variant="text"
+-          tone="neutral"
+-          shape="circle"
++          icon-before="v-refresh-cw"
+           size="small"
+           :loading="checking"
+-          aria-label="重新读取权限和设置"
+-          title="重新读取"
++          title="重新读取权限和设置"
+           @click="refresh"
+         >
+-          <RefreshCw :size="15" aria-hidden="true" />
++          刷新
+         </VuiButton>
+-        <VuiButton
+-          type="primary"
+-          size="small"
+-          :loading="starting"
+-          :title="granted === true ? translationNotice : undefined"
+-          :aria-description="granted === true ? translationNotice : undefined"
+-          @click="start"
+-        >
+-          <template #icon-before><ScanLine :size="15" aria-hidden="true" /></template>
+-          {{ granted === false ? '申请权限' : '开始截图' }}
+-        </VuiButton>
+       </template>
+     </SettingsPanel>
+     <VuiAlert v-else type="info" message="截图翻译需在 macOS 桌面端使用。" flex :closable="false" />
+--- a/src/features/snaptrans/SnaptransView.ts
++++ b/src/features/snaptrans/SnaptransView.ts
+@@ -1,4 +1,3 @@
+-import { RefreshCw, ScanLine } from "@lucide/vue";
+ import { computed, defineComponent, onMounted, ref, watch } from "vue";
+ import { useRoute } from "vue-router";
+ import { VuiAlert, VuiButton } from "vueui";
+@@ -8,17 +7,15 @@
+ import { snaptransSettingsAnchor } from "./settings-anchor";
+ 
+ export default defineComponent({
+-  components: { RefreshCw, ScanLine, SettingsPanel, VuiAlert, VuiButton },
++  components: { SettingsPanel, VuiAlert, VuiButton },
+   setup() {
+     const route = useRoute();
+     const store = useSnaptransStore();
+     const settings = useSettingsStore();
+     const desktop = "__TAURI_INTERNALS__" in window;
+     const checking = ref(false);
+-    const starting = ref(false);
+     const error = ref("");
+     const granted = computed(() => store.permission?.granted);
+-    const translationNotice = "MyMemory 只接收需要翻译的文字，不接收截图。";
+ 
+     /** 手动重新读取系统权限和应用设置 */
+     async function refresh(): Promise<void> {
+@@ -34,19 +31,6 @@
+       }
+     }
+ 
+-    /** 开始截图；首次点击会通过系统请求授权。 */
+-    async function start(): Promise<void> {
+-      starting.value = true;
+-      error.value = "";
+-      try {
+-        await store.start();
+-      } catch (cause) {
+-        error.value = toMessage(cause, "开始截图翻译失败");
+-      } finally {
+-        starting.value = false;
+-      }
+-    }
+-
+     async function openSystemSettings(): Promise<void> {
+       try {
+         await store.openScreenSettings();
+@@ -66,6 +50,6 @@
+     watch(() => route.hash, focusSettings, { flush: "post" });
+     onMounted(() => focusSettings(route.hash));
+ 
+-    return { checking, desktop, error, granted, openSystemSettings, refresh, snaptransSettingsAnchor, start, starting, translationNotice };
++    return { checking, desktop, error, granted, openSystemSettings, refresh, snaptransSettingsAnchor };
+   },
+ });
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -1206,6 +1206,22 @@
+   try {
+     await cmd("Page.navigate", { url: origin + "/#/snaptrans" });
+     await waitFor('!!document.querySelector(".snaptrans-hotkey .vui-dropdown-menu")');
++    const captureActions = ".capture-page .settings-group__actions button";
++    assert.deepEqual(await ev(`[...document.querySelectorAll(${JSON.stringify(captureActions)})]
++      .map(button => button.textContent.trim())`), ["刷新"]);
++    await waitFor(`(() => {
++      const button = document.querySelector(${JSON.stringify(captureActions)});
++      return button.querySelector(".vui-icon--v-refresh-cw") &&
++        button.offsetWidth > button.offsetHeight && parseFloat(getComputedStyle(button).borderTopWidth) > 0;
++    })()`);
++    assert.ok(await ev('document.querySelector(".snaptrans-hotkey")?.textContent.includes("开始截图")'));
++    const refreshCalls = (name) => `__fixture.calls.filter(([cmd]) => cmd === ${JSON.stringify(name)}).length`;
++    const permissionReads = await ev(refreshCalls("snaptrans_permission"));
++    const settingsReads = await ev(refreshCalls("settings_load"));
++    await clickText(captureActions, "刷新");
++    await waitFor(`${refreshCalls("snaptrans_permission")} > ${permissionReads} &&
++      ${refreshCalls("settings_load")} > ${settingsReads}`);
++    console.log("Capture toolbar keeps only a labeled refresh button and re-reads settings and permission PASS");
+     await ev('document.querySelector(".snaptrans-hotkey .wishbox-hotkey-menu-icon").click()');
+     await assertMenuIcons(dropdownItems, [
+       ["修改快捷键", "#v-keyboard"],

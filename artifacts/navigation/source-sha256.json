@@ -1,0 +1,62 @@
+{
+  "src/features/settings/GeneralSettingsView.vue": {
+    "original_sha256": "4a08afdf983c7e5d624e6c1c1e296734bb7fd0efe37591bf61ca2636ad33f83b",
+    "new_sha256": "af7b840a84c078f77df57534b9932b44013d64128bd94e4a6e824ba3c59403e1",
+    "rollback_sha256": "4a08afdf983c7e5d624e6c1c1e296734bb7fd0efe37591bf61ca2636ad33f83b"
+  },
+  "src/features/settings/GeneralSettingsView.ts": {
+    "original_sha256": "aa13bbd7b2af07223d29057f44ab9f133e547ce8d34f1e5baa4fd30c249cab94",
+    "new_sha256": "f7a980317246496f15db8e6fd5c859128fafba11cffa8461256672cce69f6d61",
+    "rollback_sha256": "aa13bbd7b2af07223d29057f44ab9f133e547ce8d34f1e5baa4fd30c249cab94"
+  },
+  "src/features/settings/SettingsGroup.vue": {
+    "original_sha256": "df25fdbefec54122c2b8e387feb8022162bc5d3cfae8ee96a6c5b7e695e0c087",
+    "new_sha256": "c4ccdd26b0302413fe77c378946128d7ce93a957e72ab68ab4ac89d691ac2441",
+    "rollback_sha256": "df25fdbefec54122c2b8e387feb8022162bc5d3cfae8ee96a6c5b7e695e0c087"
+  },
+  "src/features/settings/SettingsPanel.vue": {
+    "original_sha256": "7b7660c0960c0797736b4f53baca15aabfdd5bf8eead3155fd2500530c09b2e1",
+    "new_sha256": "4fc0d8503d3e951b11a05164bee45f2225bf6d49aa23baedbbb91dc1b3db72f9",
+    "rollback_sha256": "7b7660c0960c0797736b4f53baca15aabfdd5bf8eead3155fd2500530c09b2e1"
+  },
+  "src/layouts/AppShell.ts": {
+    "original_sha256": "83e6c286007432af48f0bc17bd2850c5bfe81a954c3bbf8827d76871d8912a00",
+    "new_sha256": "ff3c5022faff912cdf3c0cf7b9c282684942e7e78b8bbba9d8f634cd55cdbfb8",
+    "rollback_sha256": "83e6c286007432af48f0bc17bd2850c5bfe81a954c3bbf8827d76871d8912a00"
+  },
+  "src/features/snaptrans/SnaptransView.ts": {
+    "original_sha256": "211201b2f3266cc8bb52f47f75e9c813ce711d800953ecb7306cedfee1ef8af1",
+    "new_sha256": "d5663c6ce80c341c31338887f349a315bb5ccea975a66e204621effe97a19721",
+    "rollback_sha256": "211201b2f3266cc8bb52f47f75e9c813ce711d800953ecb7306cedfee1ef8af1"
+  },
+  "src/features/snaptrans/SnaptransView.vue": {
+    "original_sha256": "b997e22181f81a4e19cbd6a7e30cff7147f914b6f6edc55b4be95769f356a649",
+    "new_sha256": "ea37b5c5f95162d523cc8df1f624581ac723b906909947dd3519862317b7b7e4",
+    "rollback_sha256": "ec3efcb93e4f80b42862c19cf76364edd4311634f37065261dea15964cf4526a"
+  },
+  "src/stores/settings.ts": {
+    "original_sha256": "ae23ab00a0e7d7a2521534938d2368e5925c147732a970b8816c2825c03bb235",
+    "new_sha256": "12fcf4bb78a4c96214d655e9ac566f1fe5fb91e91c089ab9a1436efb30731cf7",
+    "rollback_sha256": "ae23ab00a0e7d7a2521534938d2368e5925c147732a970b8816c2825c03bb235"
+  },
+  "src/composables/useAfterPaint.ts": {
+    "original_sha256": "48b2ff0eef1d9e5aa43cd81da243aceb438823908daf9e6e25f127c58c823e74",
+    "new_sha256": null,
+    "rollback_sha256": "48b2ff0eef1d9e5aa43cd81da243aceb438823908daf9e6e25f127c58c823e74"
+  },
+  "src-tauri/src/settings/mod.rs": {
+    "original_sha256": "927cb86bfbbf03fd2c821246bb40debc51c8410c6ae32221839833d0349668ae",
+    "new_sha256": "2f707c92dc4832066c5ab2967561eeaf1e3365c462dc15c5590b66a4c7725a66",
+    "rollback_sha256": "927cb86bfbbf03fd2c821246bb40debc51c8410c6ae32221839833d0349668ae"
+  },
+  "src-tauri/src/settings/login_item.rs": {
+    "original_sha256": "a6d8ff2371db278074ac206bc4c4484a21ea51aee959f2a09947012466a1b55e",
+    "new_sha256": "b00427a7926e122bc8b59ccdbaf871c926ab09a1c53a424433d86fe0baaeae8e",
+    "rollback_sha256": "a6d8ff2371db278074ac206bc4c4484a21ea51aee959f2a09947012466a1b55e"
+  },
+  "tests/settings-store.test.mjs": {
+    "original_sha256": null,
+    "new_sha256": "844b84f8bde5fe0a8019477a92b0139b54931cafa75d7adbfbd1a6bac05142c9",
+    "rollback_sha256": null
+  }
+}

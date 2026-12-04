@@ -1,0 +1,105 @@
+.wishbox-shell {
+  display: grid;
+  grid-template-columns: 198px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+}
+.wishbox-shell--folded { grid-template-columns: 62px minmax(0, 1fr); }
+.wishbox-windowbar {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  height: 40px;
+  background: var(--app-sidebar);
+  border-bottom: 1px solid var(--app-shell-divider);
+}
+.wishbox-sidebar {
+  grid-area: 2 / 1;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 10px 11px;
+  background: var(--app-sidebar);
+  border-right: 1px solid var(--app-shell-divider);
+}
+.wishbox-sidebar__header { display: flex; align-items: center; min-height: 38px; margin-bottom: 13px; padding-left: 4px; }
+/* 水平中心贴住分隔线；纵向基于侧栏高度计算，并限制在工具入口附近。 */
+.wishbox-sidebar .wishbox-sidebar__toggle {
+  --vui-button-height: 22px;
+  position: absolute;
+  z-index: 2;
+  inset-block-start: clamp(72px, 13%, 108px);
+  right: -1px;
+  transform: translate(50%, -50%);
+  background: var(--app-surface-raised);
+  border: 1px solid var(--app-border);
+  box-shadow: 0 1px 3px rgb(20 30 55 / 12%);
+}
+/* 保留小圆外观，额外留出点击空间。 */
+.wishbox-sidebar__toggle::after {
+  position: absolute;
+  inset: -5px;
+  border-radius: inherit;
+  content: "";
+}
+
+.wishbox-sidebar .wishbox-sidebar__toggle:hover {
+  color: var(--app-accent-text);
+  border-color: var(--app-accent);
+  background: var(--app-surface-raised);
+}
+.wishbox-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* 只为标志轮廓着色，不绘制底板。 */
+.wishbox-brand__icon {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  color: var(--app-accent-text);
+  background-color: currentColor;
+  -webkit-mask: url("../../assets/wishbox-mark.svg") center / contain no-repeat;
+  mask: url("../../assets/wishbox-mark.svg") center / contain no-repeat;
+}
+.wishbox-brand__name { font-weight: var(--vui-font-weight-medium); white-space: nowrap; }
+.wishbox-nav { display: grid; gap: 14px; min-height: 0; overflow: auto; }
+.wishbox-nav__pending { display: grid; gap: 2px; margin: 0; padding-top: 10px; border-top: 1px solid var(--app-divider); }
+.wishbox-nav__heading { padding: 0 9px 4px; color: var(--app-muted); font-size: var(--vui-font-size-s); }
+.wishbox-nav__item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 37px;
+  padding: 0 9px;
+  border-radius: var(--app-radius-sm);
+  color: var(--app-text-2);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.wishbox-nav__item svg { flex-shrink: 0; }
+/* 图形盒和其他菜单图标一致，颜色沿用所在导航行。 */
+.wishbox-nav__glyph {
+  flex: none;
+  inline-size: 17px;
+  block-size: 17px;
+  background-color: currentColor;
+  -webkit-mask: var(--wishbox-nav-glyph) center / contain no-repeat;
+  mask: var(--wishbox-nav-glyph) center / contain no-repeat;
+}
+.wishbox-nav__item[href]:hover { background: var(--app-hover); color: var(--app-text); }
+.wishbox-nav__item.router-link-active { color: var(--app-nav-active-text); background: var(--app-nav-active-bg); }
+.wishbox-nav__item--pending { min-height: 33px; color: var(--app-muted); }
+.wishbox-sidebar__footer { margin-top: auto; padding-top: 9px; border-top: 1px solid var(--app-divider); }
+.wishbox-theme { display: flex; align-items: center; gap: 9px; min-height: 37px; padding: 0 9px; color: var(--app-text-2); white-space: nowrap; }
+.wishbox-theme > :last-child { margin-inline-start: auto; }
+.wishbox-shell--folded :is(.wishbox-theme, .wishbox-sidebar__header, .wishbox-nav__item) { justify-content: center; padding-inline: 0; }
+.wishbox-shell--folded .wishbox-theme > :last-child { margin: 0; }
+.wishbox-content {
+  grid-area: 2 / 2;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 24px clamp(18px, 2.4vw, 32px) 30px;
+  scrollbar-gutter: stable;
+}
+@media (max-width: 900px) {
+  .wishbox-shell:not(.wishbox-shell--folded) { grid-template-columns: 172px minmax(0, 1fr); }
+}

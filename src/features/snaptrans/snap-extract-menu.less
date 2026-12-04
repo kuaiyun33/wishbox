@@ -1,0 +1,56 @@
+/*
+ * S9 提取菜单（§6.3 S9、§13.1 U12、§13.3 C10）：可见菜单 110×152pt，背景 #313338，圆角约 2pt；
+ * 外圈 1pt 半透明暗描边约 rgba(33,33,33,0.76)，和语言下拉相同；面板主体顶距工具栏底边 3pt。
+ * 上下留白各 8pt、行高 34pt、行间没有间隔：4 × 34 + 2 × 8 = 152。水平位置在 snap-toolbar.less 里设
+ */
+.snap-extract-menu {
+  position: absolute;
+  top: calc(100% + 3px);
+  right: 0;
+  z-index: 3;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 110px;
+  height: 152px;
+  padding: 8px 0;
+  background: #313338;
+  border-radius: 2px;
+  /* 阴影左右衰减和语言下拉完全相同；blur / offset 参数【未核实】（U52），占位值和下拉保持一致 */
+  box-shadow:
+    0 0 0 1px rgba(33, 33, 33, 0.76),
+    0 5px 14px rgba(0, 0, 0, 0.4);
+}
+
+.snap-extract-menu--up {
+  top: auto;
+  bottom: calc(100% + 3px);
+}
+
+.snap-extract-menu__row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  /* 悬停底色左右各内缩 8pt（§6.3 S9）；图标仍距面板左缘 8 + 6 = 14，沿用上一版【推算】 */
+  margin: 0 8px;
+  padding: 0 6px;
+  color: #fff;
+  font: inherit;
+  font-size: var(--vui-font-size-s);
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+
+.snap-extract-menu__row:hover {
+  background: rgb(57, 59, 64);
+}
+
+.snap-extract-menu__icon {
+  width: 16px;
+  height: 16px;
+}
+
+.snap-extract-menu__row[data-preferred="true"] { font-weight: var(--vui-font-weight-medium); }

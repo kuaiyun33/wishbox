@@ -1,0 +1,264 @@
+/* 测量值见规格 §6.3 S5（c46257f；相对 pt 以工具栏左边缘 41 为基准，§13.3 C9），left 都是相对工具栏左缘的 pt【推算】 */
+.snap-toolbar {
+  position: absolute;
+  box-sizing: border-box;
+  width: 620px;
+  height: 54px;
+  color: #fff;
+  font-size: var(--vui-font-size-s);
+  background: #292b2e;
+  border-radius: 6px;
+  user-select: none;
+
+  button {
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+}
+
+.snap-toolbar__lang {
+  position: absolute;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  height: 24px;
+  white-space: nowrap;
+  transform: translateY(-50%);
+}
+
+.snap-toolbar__lang--source {
+  left: 23px;
+}
+
+.snap-toolbar__lang--target {
+  left: 129.5px;
+}
+
+span.snap-toolbar__lang,
+.snap-toolbar__lang:disabled {
+  color: rgb(98, 100, 105);
+}
+
+/*
+ * ▾ 用 down_arrow__rep2.png（32×32px，按 16pt 显示；§6.3 S5、§13.1 U20）。
+ * 素材墨迹从 px 9 开始（PIL 读 alpha 包围盒 x 9–23），即图内 4.5pt；实测源语言文字右缘 71、▾ 左缘 80，
+ * 所以图片左缘距文字 80 − 4.5 − 71 = 4.5pt【推算】
+ */
+.snap-toolbar__caret {
+  display: block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-left: 4.5px;
+}
+
+/*
+ * 下拉可见面板左缘（§6.3 S8「位置」、§13.1 U12（面板水平偏移））：源 = 源文字左缘 23 − 25 = −2；目标 = 目标文字左缘 129.5 − 69.5 = 60。
+ * 两者规律不同，按实测写死，定位规则【未核实】（U51）
+ */
+.snap-toolbar__lang-popover--source {
+  left: -2px;
+}
+
+.snap-toolbar__lang-popover--target {
+  left: 60px;
+}
+
+.snap-toolbar__swap {
+  position: absolute;
+  top: 50%;
+  /* 注：素材 40×40px（20pt），实测墨迹 103–114.5，按墨迹中心 108.75 放 */
+  left: 98.75px;
+  width: 20px;
+  height: 20px;
+  transform: translateY(-50%);
+
+  img {
+    display: block;
+    width: 20px;
+    height: 20px;
+  }
+}
+
+.snap-toolbar__swap:disabled {
+  opacity: 0.4;
+}
+
+.snap-toolbar__divider {
+  position: absolute;
+  top: 50%;
+  width: 1px;
+  height: 13px;
+  background: #383839;
+  transform: translateY(-50%);
+}
+
+.snap-toolbar__comparison {
+  position: absolute;
+  top: 50%;
+  left: 202px;
+  display: flex;
+  align-items: center;
+  height: 24px;
+  transform: translateY(-50%);
+}
+
+.snap-toolbar__comparison:disabled .snap-toolbar__comparison-text {
+  color: rgb(98, 100, 105);
+}
+
+.snap-toolbar__comparison-text {
+  width: 24.5px;
+  white-space: nowrap;
+}
+
+/*
+ * 轨道 231–256.5：距文字左缘 29。代码绘制【推断】（§6.3 S5、§13.1 U20）：
+ * 26×14pt，关 (64,66,69)、开 #EA3323；上下边缘 1px（0.5pt）略深：关 (59,61,64)、开 (215,52,39)
+ */
+.snap-toolbar__track {
+  position: relative;
+  box-sizing: border-box;
+  width: 26px;
+  height: 14px;
+  margin-left: 4.5px;
+  background: rgb(64, 66, 69);
+  border-radius: 7px;
+  box-shadow:
+    inset 0 0.5px 0 rgb(59, 61, 64),
+    inset 0 -0.5px 0 rgb(59, 61, 64);
+  transition: background 0.15s;
+}
+
+.snap-toolbar__track--on {
+  background: #ea3323;
+  box-shadow:
+    inset 0 0.5px 0 rgb(215, 52, 39),
+    inset 0 -0.5px 0 rgb(215, 52, 39);
+}
+
+/* 白色圆钮 12pt，内缩 1pt */
+.snap-toolbar__knob {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 12px;
+  height: 12px;
+  background: #fff;
+  border-radius: 50%;
+  transition: left 0.15s;
+}
+
+.snap-toolbar__track--on .snap-toolbar__knob {
+  left: 13px;
+}
+
+.snap-toolbar__icon {
+  position: absolute;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  transform: translate(-50%, -50%);
+
+  img {
+    display: block;
+  }
+}
+
+/*
+ * 主工具栏悬停提示（§6.3 S10「主工具栏的悬停提示」、§13.1 U31）：#373739、高 30pt、白字、圆角约 11pt、有外阴影；
+ * 在按钮正下方居中，顶边比工具栏底边高 3pt（U31：工具栏 px y 864–971，底边界 972；提示顶 px 966；产品调研 2026-10-17 按 C9 口径更正）。
+ * 按钮 28pt 高、在 54pt 工具栏里垂直居中，顶在 13，所以提示顶 = 54 − 3 − 13 = 38（相对按钮）。
+ * 左右内边距 12：按 12px 字推「切换原文译文」72+24=96、「退出截屏」48+24=72（实测 96 / 70）【推算】；字号【推断】；阴影参数没实测，是占位值
+ */
+.snap-toolbar__tip {
+  position: absolute;
+  top: 38px;
+  left: 50%;
+  z-index: 2;
+  display: none;
+  height: 30px;
+  padding: 0 12px;
+  color: #fff;
+  font-size: var(--vui-font-size-s);
+  line-height: 30px;
+  white-space: nowrap;
+  background: #373739;
+  border-radius: 11px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/* 工具栏下方放不下时提示改到按钮上方，镜像同样的距离【提案】 */
+.snap-toolbar__tip--up {
+  top: auto;
+  bottom: 38px;
+}
+
+.snap-toolbar__icon:hover .snap-toolbar__tip {
+  display: block;
+}
+
+.snap-toolbar__extract {
+  position: absolute;
+  top: 50%;
+  left: 500px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  width: 100px;
+  height: 24px;
+  padding: 0 12.5px !important;
+  color: #fff !important;
+  white-space: nowrap;
+  background: #e85848 !important;
+  border-radius: 6px;
+  transform: translateY(-50%);
+}
+
+/* 加载态：底色 (56,56,57)，图标换 disable / gray 素材，不再整体半透明（§6.3 S4、§13.1 U15） */
+.snap-toolbar__extract:disabled {
+  background: rgb(56, 56, 57) !important;
+}
+
+/*
+ * 按钮 500–600（§6.3 S5 相对 pt；最右距工具栏右边 20，§13.3 C9）。按钮内顺序是 图标 → ▾ → 文字（§13.1 U21，px：按钮 1082–1281，图标墨迹 1109–1134，▾ 1140–1148，文字 1162–1257）。
+ * 换成 pt 相对按钮左缘：图标墨迹 13.5–26，▾ 29–33，文字 40–87.5。
+ * 图标 16pt 盒（墨迹 12.5pt）从内边距 12.5 起；▾ 盒距图标盒 0.5；文字距 ▾ 盒 6.5【推算】
+ */
+.snap-toolbar__extract-icon {
+  /* 32×32px 素材按 16pt */
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.snap-toolbar__extract-caret {
+  /* 9×6px 素材按 4.5×3pt */
+  flex: none;
+  width: 4.5px;
+  height: 3px;
+  margin-left: 0.5px;
+}
+
+.snap-toolbar__extract-text {
+  margin-left: 6.5px;
+}
+
+/* 提取菜单水平居中在按钮下，左右各比按钮宽 5pt：500 − 5 = 495（§6.3 S9、§13.1 U12（面板水平偏移）） */
+.snap-toolbar__extract-menu {
+  right: auto;
+  left: 495px;
+}

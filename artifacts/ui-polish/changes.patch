@@ -1,0 +1,393 @@
+--- a/src/features/shared/account-controls.ts
++++ b/src/features/shared/account-controls.ts
+@@ -100,10 +100,14 @@
+     : undefined;
+ }
+ 
+-/** Declares a dropdown entry; the drawer view supplies its label slot. */
++/** 声明账号菜单项，文字和前置图标交由 VueUI 渲染。 */
+ export const Doption = defineComponent({
+   name: "AccountMenuOption",
+-  props: { value: { type: String, required: true } },
++  props: {
++    value: { type: String, required: true },
++    label: { type: String, required: true },
++    icon: String,
++  },
+   setup: () => () => null,
+ });
+ 
+@@ -116,10 +120,9 @@
+     const id = useId();
+     const contextMenu = useContextMenu({ id });
+     return () => {
+-      const options = new Map(flatten(slots.content?.())
++      const menus: DropdownMenuItem[] = flatten(slots.content?.())
+         .filter(node => node.type === Doption && typeof node.props?.value === "string")
+-        .map(node => [String(node.props?.value), node]));
+-      const menus: DropdownMenuItem[] = [...options.keys()].map(value => ({ value, label: value }));
++        .map(node => ({ value: node.props?.value, label: node.props?.label, icon: node.props?.icon }));
+       if (props.trigger === "contextMenu") {
+         return h("span", {
+           onContextmenu: (event: MouseEvent) => contextMenu.show({ event }),
+@@ -131,21 +134,14 @@
+         }, [
+           slots.default?.(),
+           h(VuiContextMenu, {
+-            id, menus: menus.map(({ value }) => ({ key: value, action: () => emit("select", value) })),
+-          }, {
+-            item: ({ item }: { item: { key: string } }) => {
+-              const option = options.get(item.key);
+-              return option ? nodeSlots(option)?.default?.() : undefined;
+-            },
++            id,
++            menus: menus.map(({ value, label, icon }) => ({ key: value, label, icon })),
++            onMenuClick: value => emit("select", value),
+           }),
+         ]);
+       }
+       return h(VuiDropdownMenu, { menus, onSelect: value => emit("select", value) }, {
+         label: slots.default,
+-        "menu-label": ({ menu }: { menu: DropdownMenuItem }) => {
+-          const node = options.get(menu.value);
+-          return node ? nodeSlots(node)?.default?.() : undefined;
+-        },
+       });
+     };
+   },
+--- a/src/features/accounts/AccountsView.vue
++++ b/src/features/accounts/AccountsView.vue
+@@ -30,7 +30,12 @@
+         <Input v-model:value="controller.search" placeholder="搜索账号" clearable aria-label="搜索账号、额度或状态"><template #prefix><Search :size="14" /></template></Input>
+         <Dropdown @select="value => value === 'probe' ? controller.probeAll() : value === 'select' ? controller.autoSelect() : value === 'transfer' ? controller.transferVisible = true : controller.eventsVisible = true">
+           <Button icon="v-ellipsis" aria-label="更多账号操作" />
+-          <template #content><Doption value="probe">探测全部额度</Doption><Doption value="select">自动选择可用账号</Doption><Doption value="transfer">导入与导出</Doption><Doption value="events">操作记录</Doption></template>
++          <template #content>
++            <Doption value="probe" label="探测全部额度" icon="v-refresh-cw" />
++            <Doption value="select" label="自动选择可用账号" icon="v-sparkles" />
++            <Doption value="transfer" label="导入与导出" icon="v-arrow-left-right" />
++            <Doption value="events" label="操作记录" icon="v-clipboard-list" />
++          </template>
+         </Dropdown>
+     </div>
+     <Alert v-if="controller.error" type="error" closable>{{ controller.error }}</Alert>
+--- a/src/features/antigravity/AntigravityAccountsTab.vue
++++ b/src/features/antigravity/AntigravityAccountsTab.vue
+@@ -1,15 +1,7 @@
+ <script setup lang="ts">
+ import { VuiButton as Button, VuiEmpty as Empty, VuiInput as Input, VuiSelect as Select } from "vueui";
+ import { Alert, Dropdown, Doption, Message, Pagination, Skeleton, SkeletonLine } from "../shared/account-controls";
+-import {
+-  Download,
+-  FolderSync,
+-  History,
+-  RefreshCw,
+-  Search,
+-  Sparkles,
+-  Upload,
+-} from "@lucide/vue";
++import { Search } from "@lucide/vue";
+ import { computed, ref, watch } from "vue";
+ import { confirmAction } from "../../components/app-dialog-state";
+ import { useAntigravityStore } from "../../stores/antigravity";
+@@ -304,30 +296,17 @@
+       <Dropdown @select="handleMoreAction">
+         <Button icon="v-ellipsis" aria-label="更多账号操作" />
+         <template #content>
+-          <Doption value="probe">
+-            <template #icon-before><RefreshCw :size="14" /></template>
+-            探测全部配额
+-          </Doption>
+-          <Doption value="autoSelect">
+-            <template #icon-before><Sparkles :size="14" /></template>
+-            自动选择最佳可用账号
+-          </Doption>
+-          <Doption v-if="store.importSources.cockpitToolsAvailable" value="cockpit">
+-            <template #icon-before><FolderSync :size="14" /></template>
+-            从 Cockpit Tools 同步（{{ store.importSources.cockpitToolsAccountCount }}）
+-          </Doption>
+-          <Doption value="local">
+-            <template #icon-before><Download :size="14" /></template>
+-            导入本机当前登录
+-          </Doption>
+-          <Doption value="export">
+-            <template #icon-before><Upload :size="14" /></template>
+-            导出全部账号 JSON
+-          </Doption>
+-          <Doption value="events">
+-            <template #icon-before><History :size="14" /></template>
+-            操作记录
+-          </Doption>
++          <Doption value="probe" label="探测全部配额" icon="v-refresh-cw" />
++          <Doption value="autoSelect" label="自动选择最佳可用账号" icon="v-sparkles" />
++          <Doption
++            v-if="store.importSources.cockpitToolsAvailable"
++            value="cockpit"
++            :label="`从 Cockpit Tools 同步（${store.importSources.cockpitToolsAccountCount}）`"
++            icon="v-folder-sync"
++          />
++          <Doption value="local" label="导入本机当前登录" icon="v-download" />
++          <Doption value="export" label="导出全部账号 JSON" icon="v-upload" />
++          <Doption value="events" label="操作记录" icon="v-clipboard-list" />
+         </template>
+       </Dropdown>
+     </div>
+--- a/src/features/antigravity/AntigravityAccountCard.vue
++++ b/src/features/antigravity/AntigravityAccountCard.vue
+@@ -227,8 +227,8 @@
+             />
+           </Tooltip>
+           <template #content>
+-            <Doption value="restart">切换并重启 Antigravity</Doption>
+-            <Doption value="silent">仅写入凭据（不重启）</Doption>
++            <Doption value="restart" label="切换并重启 Antigravity" icon="v-rotate-ccw" />
++            <Doption value="silent" label="仅写入凭据（不重启）" icon="v-save" />
+           </template>
+         </Dropdown>
+         <Tooltip content="删除账号">
+--- a/src/features/snaptrans/SnaptransHotkey.vue
++++ b/src/features/snaptrans/SnaptransHotkey.vue
+@@ -1,5 +1,5 @@
+ <script setup lang="ts">
+-import { VuiAlert, VuiDropdownMenu } from "vueui";
++import { VuiAlert, VuiDropdownMenu, type DropdownMenuItem } from "vueui";
+ import { Ellipsis } from "@lucide/vue";
+ import { computed, onBeforeUnmount, ref } from "vue";
+ import type { HotkeyStatus } from "../../types/snaptrans";
+@@ -135,10 +135,14 @@
+ }
+ 
+ /** 快捷键菜单支持录制、清空与恢复默认。 */
+-const menus = computed(() => [
+-  { value: "edit", label: recording.value ? "取消录制" : "修改快捷键" },
+-  { value: "clear", label: "清空", disabled: props.saving },
+-  { value: "reset", label: "恢复默认", disabled: props.saving },
++const menus = computed<DropdownMenuItem[]>(() => [
++  {
++    value: "edit",
++    label: recording.value ? "取消录制" : "修改快捷键",
++    icon: recording.value ? "v-x" : "v-keyboard",
++  },
++  { value: "clear", label: "清空", icon: "v-trash", disabled: props.saving },
++  { value: "reset", label: "恢复默认", icon: "v-rotate-ccw", disabled: props.saving },
+ ]);
+ 
+ function onMenu(value: string): void {
+--- a/src/features/snaptrans/snap-lang-popover.less
++++ b/src/features/snaptrans/snap-lang-popover.less
+@@ -41,11 +41,6 @@
+   min-height: 0;
+   padding-top: 14.5px;
+   overflow-y: auto;
+-  scrollbar-width: none;
+-
+-  &::-webkit-scrollbar {
+-    display: none;
+-  }
+ }
+ 
+ /*
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -9,6 +9,7 @@
+ import router from "./router";
+ import { useThemeStore } from "./stores/theme";
+ import "./styles/app.css";
++import "./styles/scrollbars.css";
+ 
+ const app = createApp(App);
+ const pinia = createPinia();
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -300,8 +300,13 @@
+       order: "desc",
+     },
+   };
++  const hotkeys = Object.fromEntries(
++    ["capture", "recapture", "clipboard", "toggleResult"].map((slot) => [
++      slot, { accelerator: null, registered: false, error: null },
++    ]),
++  );
+   const settings = {
+-    hotkeys: null,
++    hotkeys,
+     snaptrans: null,
+     warnings: [],
+     loginItem: { enabled: false, status: "notRegistered", error: null },
+@@ -569,6 +574,19 @@
+     ev(
+       `(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.value=${JSON.stringify(value)};e.dispatchEvent(new InputEvent('input',{bubbles:true}));})()`,
+     );
++  /** 检查文字、图标顺序及 SVG 符号是否实际加载。 */
++  async function assertMenuIcons(selector, expected) {
++    const items = `[...document.querySelectorAll(${JSON.stringify(selector)})]`;
++    await waitFor(`${items}.length === ${expected.length} && ${items}.every(item => {
++      const href = item.querySelector("svg use")?.getAttribute("xlink:href");
++      return href && document.getElementById(href.slice(1))?.localName === "symbol";
++    })`);
++    assert.deepEqual(await ev(`${items}.map(item => [
++      item.textContent.trim(),
++      item.querySelector("svg use").getAttribute("xlink:href"),
++    ])`), expected);
++  }
++  const dropdownItems = ".vui-dropdown-menu__panel:not(.vui-dropdown-menu__panel--leaving) .vui-dropdown-menu__item";
+   // An app-level outline must not double the VueUI field's own focus border.
+   async function assertVueUiFieldFocus(selector) {
+     await cmd("Input.dispatchKeyEvent", {
+@@ -815,10 +833,12 @@
+     await ev(
+       "document.querySelector('main button[aria-label=\"更多账号操作\"]').click()",
+     );
+-    await waitFor('!!document.querySelector(".vui-dropdown-menu__panel")');
+-    const texts = await ev("document.body.innerText");
+-    assert.match(texts, /探测全部额度/);
+-    assert.match(texts, /导入与导出/);
++    await assertMenuIcons(dropdownItems, [
++      ["探测全部额度", "#v-refresh-cw"],
++      ["自动选择可用账号", "#v-sparkles"],
++      ["导入与导出", "#v-arrow-left-right"],
++      ["操作记录", "#v-clipboard-list"],
++    ]);
+     console.log("Codex drawers, submitted API + edit, menu PASS");
+     const readsBefore = await ev(
+       "__fixture.calls.filter(([c])=>c==='accounts_get_store').length",
+@@ -862,6 +882,17 @@
+       'document.querySelector("main")?.innerText.includes("合成 AG 账号")',
+     );
+     console.log("AG route fixture PASS");
++    await ev('document.querySelector(\'main button[aria-label="更多账号操作"]\').click()');
++    await assertMenuIcons(dropdownItems, [
++      ["探测全部配额", "#v-refresh-cw"],
++      ["自动选择最佳可用账号", "#v-sparkles"],
++      ["从 Cockpit Tools 同步（1）", "#v-folder-sync"],
++      ["导入本机当前登录", "#v-download"],
++      ["导出全部账号 JSON", "#v-upload"],
++      ["操作记录", "#v-clipboard-list"],
++    ]);
++    await key("Escape", "Escape");
++    console.log("AG more-menu icons PASS");
+     for (const width of [1040, 840]) {
+       await resize(width);
+       await waitFor(`(() => {
+@@ -1036,9 +1067,16 @@
+       "__fixture.calls.filter(([c])=>c==='antigravity_accounts_snapshot').length>" +
+         readsBefore,
+     );
+-    await ev(
+-      "document.querySelector('button[aria-label=\"切换到此账号\"]').click()",
+-    );
++    await ev(`(() => {
++      const button = document.querySelector('button[aria-label="切换到此账号"]');
++      const { left, bottom } = button.getBoundingClientRect();
++      button.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left, clientY: bottom }));
++    })()`);
++    await assertMenuIcons(".vui-context-menu__item", [
++      ["切换并重启 Antigravity", "#v-rotate-ccw"],
++      ["仅写入凭据（不重启）", "#v-save"],
++    ]);
++    await clickText(".vui-context-menu__item", "仅写入凭据（不重启）");
+     await waitFor(
+       'document.body.innerText.includes("确认切换 Antigravity 账号？")',
+     );
+@@ -1164,6 +1202,57 @@
+     );
+   } catch (e) {
+     failures.push("Browser: " + e.message);
++  }
++  try {
++    await cmd("Page.navigate", { url: origin + "/#/snaptrans" });
++    await waitFor('!!document.querySelector(".snaptrans-hotkey .vui-dropdown-menu")');
++    await ev('document.querySelector(".snaptrans-hotkey .wishbox-hotkey-menu-icon").click()');
++    await assertMenuIcons(dropdownItems, [
++      ["修改快捷键", "#v-keyboard"],
++      ["清空", "#v-trash"],
++      ["恢复默认", "#v-rotate-ccw"],
++    ]);
++    await key("Escape", "Escape");
++    console.log("Capture hotkey menu icons PASS");
++
++    await cmd("Emulation.setDeviceMetricsOverride", {
++      width: 1040, height: 280, deviceScaleFactor: 1, mobile: false,
++    });
++    const readScrollbar = () => ev(`(() => {
++      const main = document.querySelector(".wishbox-content");
++      const bar = getComputedStyle(main, "::-webkit-scrollbar");
++      const thumb = getComputedStyle(main, "::-webkit-scrollbar-thumb");
++      const track = getComputedStyle(main, "::-webkit-scrollbar-track");
++      return { width: bar.width, height: bar.height, color: thumb.backgroundColor,
++        radius: thumb.borderTopLeftRadius, track: track.backgroundColor };
++    })()`);
++    const mode = async (appearance) => {
++      await ev(`(() => {
++        if (document.documentElement.dataset.appearance !== ${JSON.stringify(appearance)}) {
++          document.querySelector('[aria-label="深色模式"]').click();
++        }
++      })()`);
++      await waitFor(`document.documentElement.dataset.appearance === ${JSON.stringify(appearance)}`);
++    };
++    await mode("light");
++    await waitFor(`(() => {
++      const main = document.querySelector(".wishbox-content");
++      main.scrollTop = 48;
++      return main.scrollTop > 0;
++    })()`);
++    const light = await readScrollbar();
++    assert.equal(light.width, "10px");
++    assert.equal(light.height, "10px");
++    assert.equal(light.track, "rgba(0, 0, 0, 0)");
++    assert.equal(light.radius, "999px");
++    assert.notEqual(light.color, light.track);
++    await mode("dark");
++    const dark = await readScrollbar();
++    assert.deepEqual({ ...dark, color: light.color }, light);
++    assert.notEqual(dark.color, light.color);
++    console.log("Global slim native scrollbars, scrollability and light/dark colors PASS");
++  } catch (e) {
++    failures.push("Capture UI: " + e.message);
+   }
+   console.log(
+     JSON.stringify({
+--- /dev/null
++++ b/src/styles/scrollbars.css
+@@ -0,0 +1,41 @@
++/* 原生滚动条和 VueUI 浮层滑块共用颜色；截图工具的语言浮层固定为深色。 */
++:root {
++  --vui-color-fill-scrollbar: #7d889a;
++  --vui-color-fill-scrollbar-active: #52627a;
++}
++
++:root[data-appearance="dark"],
++.snap-lang-popover {
++  --vui-color-fill-scrollbar: #787e88;
++  --vui-color-fill-scrollbar-active: #a7afbc;
++}
++
++/* WKWebView：保留原生拖动和滚轮，仅绘制圆角滑块，不显示轨道。 */
++:where(*)::-webkit-scrollbar {
++  width: 10px;
++  height: 10px;
++}
++
++:where(*)::-webkit-scrollbar-thumb {
++  border: 2px solid transparent;
++  border-radius: 999px;
++  background: var(--vui-color-fill-scrollbar) padding-box;
++}
++
++:where(*)::-webkit-scrollbar-thumb:hover,
++:where(*)::-webkit-scrollbar-thumb:active {
++  background-color: var(--vui-color-fill-scrollbar-active);
++}
++
++:where(*)::-webkit-scrollbar-track,
++:where(*)::-webkit-scrollbar-corner {
++  background: transparent;
++}
++
++/* 没有 WebKit 伪元素的浏览器回退到标准滚动条属性。 */
++@supports not selector(::-webkit-scrollbar) {
++  :where(*) {
++    scrollbar-width: thin;
++    scrollbar-color: var(--vui-color-fill-scrollbar) transparent;
++  }
++}

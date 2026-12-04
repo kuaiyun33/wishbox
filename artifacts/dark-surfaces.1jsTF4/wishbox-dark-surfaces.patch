@@ -1,0 +1,188 @@
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -1,6 +1,6 @@
+ import assert from "node:assert/strict";
+ import { spawn } from "node:child_process";
+-import { mkdtemp, readFile, rm } from "node:fs/promises";
++import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+ import { createServer } from "node:http";
+ import { join, resolve, sep } from "node:path";
+ import { tmpdir } from "node:os";
+@@ -752,7 +752,40 @@
+       key,
+       code,
+       windowsVirtualKeyCode: key === "Escape" ? 27 : 0,
++    });
++  const mode = async (appearance) => {
++    await ev(`(() => {
++      if (document.documentElement.dataset.appearance !== ${JSON.stringify(appearance)}) {
++        document.querySelector('[aria-label="深色模式"]').click();
++      }
++    })()`);
++    await waitFor(`document.documentElement.dataset.appearance === ${JSON.stringify(appearance)}`);
++  };
++  const captureTheme = async (name) => {
++    const directory = process.env.WISHBOX_UI_SCREENSHOTS;
++    if (!directory) return;
++    await cmd("Runtime.evaluate", {
++      expression: `Promise.all([
++        document.fonts.ready,
++        ...document.querySelector('[aria-label="深色模式"]').getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {})),
++      ])`,
++      awaitPromise: true,
+     });
++    await mkdir(directory, { recursive: true });
++    // Suppress earlier fixture notifications only while taking the preview.
++    await ev(`(() => {
++      const style = document.createElement("style");
++      style.id = "fixture-preview-style";
++      style.textContent = ".vui-message-wrapper { visibility: hidden; }";
++      document.head.append(style);
++    })()`);
++    try {
++      const { data } = await cmd("Page.captureScreenshot", { format: "png" });
++      await writeFile(join(directory, name + ".png"), Buffer.from(data, "base64"));
++    } finally {
++      await ev('document.getElementById("fixture-preview-style")?.remove()');
++    }
++  };
+   await cmd("Runtime.enable");
+   await cmd("Page.enable");
+   await cmd("Emulation.setDeviceMetricsOverride", {
+@@ -1347,6 +1380,44 @@
+       normal: button.classList.contains("vui-button--normal"), variant: button.dataset.variant ?? null,
+     }))`);
+     assert.deepEqual(actionButtons, [{ normal: true, variant: null }]);
++    await mode("light");
++    await captureTheme("browser-light");
++    await mode("dark");
++    await captureTheme("browser-dark");
++    const edges = await ev(`(() => {
++      const canvas = document.createElement("canvas");
++      const ctx = canvas.getContext("2d");
++      function sample(background, foreground) {
++        ctx.clearRect(0, 0, 1, 1);
++        ctx.fillStyle = background;
++        ctx.fillRect(0, 0, 1, 1);
++        const before = ctx.getImageData(0, 0, 1, 1).data;
++        ctx.fillStyle = foreground;
++        ctx.fillRect(0, 0, 1, 1);
++        const after = ctx.getImageData(0, 0, 1, 1).data;
++        return Math.max(...[0, 1, 2].map(channel => Math.abs(before[channel] - after[channel])));
++      }
++      const panel = getComputedStyle(document.querySelector(".settings-group__list"));
++      const row = getComputedStyle(document.querySelector(".browser-item + .browser-item"));
++      const shell = getComputedStyle(document.querySelector(".wishbox-sidebar"));
++      const bar = getComputedStyle(document.querySelector(".wishbox-windowbar"));
++      const title = getComputedStyle(document.querySelector(".browser-current__name"));
++      return {
++        panel: sample(panel.backgroundColor, panel.borderTopColor),
++        row: sample(panel.backgroundColor, row.borderTopColor),
++        sidebar: sample(shell.backgroundColor, shell.borderRightColor),
++        titlebar: sample(bar.backgroundColor, bar.borderBottomColor),
++        text: sample(panel.backgroundColor, title.color),
++        surface: sample(getComputedStyle(document.body).backgroundColor, panel.backgroundColor),
++      };
++    })()`);
++    assert.ok(edges.panel > 0 && edges.panel <= 20, JSON.stringify(edges));
++    assert.ok(edges.row > 0 && edges.row < edges.panel, JSON.stringify(edges));
++    assert.equal(edges.sidebar, 0);
++    assert.equal(edges.titlebar, 0);
++    assert.ok(edges.text > 140 && edges.surface >= 8, JSON.stringify(edges));
++    console.log("Dark browser surface, outlines and chrome PASS", edges);
++    await mode("light");
+     await clickText(".browser-item button", "设为默认");
+     await waitFor(
+       'document.querySelector(".browser-current__name")?.textContent.trim() === "绑定不一致"',
+@@ -1368,6 +1439,17 @@
+     failures.push("Browser: " + e.message);
+   }
+   try {
++    await cmd("Page.navigate", { url: origin + "/#/twofa" });
++    await waitFor('!!document.querySelector(".twofa-entry input")');
++    await mode("dark");
++    await captureTheme("twofa-dark");
++    await assertVueUiFieldFocus(".twofa-entry input");
++    await mode("light");
++    console.log("Dark 2FA VueUI keyboard focus PASS");
++  } catch (e) {
++    failures.push("Dark 2FA UI: " + e.message);
++  }
++  try {
+     await cmd("Page.navigate", { url: origin + "/#/snaptrans" });
+     await waitFor(
+       '!!document.querySelector(".snaptrans-hotkey .vui-dropdown-menu")',
+@@ -1424,16 +1506,6 @@
+       return { width: bar.width, height: bar.height, color: thumb.backgroundColor,
+         radius: thumb.borderTopLeftRadius, track: track.backgroundColor };
+     })()`);
+-    const mode = async (appearance) => {
+-      await ev(`(() => {
+-        if (document.documentElement.dataset.appearance !== ${JSON.stringify(appearance)}) {
+-          document.querySelector('[aria-label="深色模式"]').click();
+-        }
+-      })()`);
+-      await waitFor(
+-        `document.documentElement.dataset.appearance === ${JSON.stringify(appearance)}`,
+-      );
+-    };
+     const readNeutral = () =>
+       ev(`(() => {
+       const html = document.documentElement;
+@@ -1443,7 +1515,8 @@
+         ["--app-bg", "--vui-color-bg-page"],
+         ["--app-sidebar", "--vui-color-bg-subtle"],
+         ["--app-surface", "--vui-color-bg-base"],
+-        ["--app-border", "--vui-color-border-base"],
++        ["--app-border", "--vui-color-border-structure"],
++        ["--app-divider", "--vui-color-border-shallow"],
+         ["--app-text", "--vui-color-text-base"],
+         ["--app-text-2", "--vui-color-text-secondary"],
+       ];
+--- a/src/styles/app.css
++++ b/src/styles/app.css
+@@ -20,8 +20,9 @@
+   --app-fill: var(--vui-color-fill-deep);
+   --app-fill-strong: var(--vui-color-fill-deepest);
+   --app-hover: var(--vui-color-bg-overlay-hover);
+-  --app-border: var(--vui-color-border-base);
++  --app-border: var(--vui-color-border-structure);
+   --app-divider: var(--vui-color-border-shallow);
++  --app-shell-divider: var(--app-border);
+   --app-text: var(--vui-color-text-base);
+   --app-text-2: var(--vui-color-text-secondary);
+   --app-text-3: var(--vui-color-text-secondary);
+@@ -55,7 +56,13 @@
+   background: var(--app-bg);
+   color: var(--app-text);
+ }
++:root[data-appearance="dark"] {
++  /* 容器边缘与内部细线使用同一中性色，不改控件和焦点的颜色。 */
++  --vui-color-border-structure: color-mix(in srgb, var(--vui-color-text-base) 8%, transparent);
++  --vui-color-border-shallow: color-mix(in srgb, var(--vui-color-text-base) 5%, transparent);
++}
+ :root[data-appearance="dark"] body {
++  --app-shell-divider: transparent;
+   --app-nav-active-text: var(--app-text);
+   --app-nav-active-bg: var(--app-fill-strong);
+   --app-success: #62d2b2;
+--- a/src/layouts/app-shell.css
++++ b/src/layouts/app-shell.css
+@@ -10,7 +10,7 @@
+   grid-row: 1;
+   height: 40px;
+   background: var(--app-sidebar);
+-  border-bottom: 1px solid var(--app-border);
++  border-bottom: 1px solid var(--app-shell-divider);
+ }
+ .wishbox-sidebar {
+   grid-area: 2 / 1;
+@@ -20,7 +20,7 @@
+   min-height: 0;
+   padding: 10px 11px;
+   background: var(--app-sidebar);
+-  border-right: 1px solid var(--app-border);
++  border-right: 1px solid var(--app-shell-divider);
+ }
+ .wishbox-sidebar__header { display: flex; align-items: center; min-height: 38px; margin-bottom: 13px; padding-left: 4px; }
+ /* 水平中心贴住分隔线；纵向基于侧栏高度计算，并限制在工具入口附近。 */

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "macOS": {
+      "signingIdentity": "5874DC7DE8261787CED3D77E2C8D68ADA8A44E5A"
+    }
+  }
+}

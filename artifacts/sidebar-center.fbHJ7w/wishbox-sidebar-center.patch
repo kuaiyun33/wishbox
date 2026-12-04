@@ -1,0 +1,90 @@
+--- a/src/layouts/app-shell.css
++++ b/src/layouts/app-shell.css
+@@ -23,12 +23,12 @@
+   border-right: 1px solid var(--app-shell-divider);
+ }
+ .wishbox-sidebar__header { display: flex; align-items: center; min-height: 38px; margin-bottom: 13px; padding-left: 4px; }
+-/* 水平中心贴住分隔线；纵向基于侧栏高度计算，并限制在工具入口附近。 */
++/* 按钮中心对齐侧栏与内容区交界线的中点 */
+ .wishbox-sidebar .wishbox-sidebar__toggle {
+   --vui-button-height: 22px;
+   position: absolute;
+   z-index: 2;
+-  inset-block-start: clamp(72px, 13%, 108px);
++  inset-block-start: 50%;
+   right: -1px;
+   transform: translate(50%, -50%);
+   background: var(--app-surface-raised);
+--- a/src/layouts/AppShell.vue
++++ b/src/layouts/AppShell.vue
+@@ -22,8 +22,10 @@
+         :title="folded ? '展开侧栏' : '收起侧栏'"
+         @click="toggleSidebar"
+       >
+-        <ChevronRight v-if="folded" :size="14" aria-hidden="true" />
+-        <ChevronLeft v-else :size="14" aria-hidden="true" />
++        <template #icon-before>
++          <ChevronRight v-if="folded" :size="14" aria-hidden="true" />
++          <ChevronLeft v-else :size="14" aria-hidden="true" />
++        </template>
+       </VuiButton>
+ 
+       <nav class="wishbox-nav" aria-label="工具">
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -700,10 +700,10 @@
+         belowInfo: info ? box.top >= info.bottom - 1 : null,
+       };
+     })`);
+-  const resize = (width) =>
++  const resize = (width, height = 720) =>
+     cmd("Emulation.setDeviceMetricsOverride", {
+       width,
+-      height: 720,
++      height,
+       deviceScaleFactor: 1,
+       mobile: false,
+     });
+@@ -1437,6 +1437,42 @@
+     );
+   } catch (e) {
+     failures.push("Browser: " + e.message);
++  }
++  try {
++    await cmd("Page.navigate", { url: origin + "/#/twofa" });
++    await waitFor('!!document.querySelector(".twofa-entry input")');
++    await mode("light");
++    await captureTheme("sidebar-light");
++    const geometry = `(() => {
++      const sidebar = document.querySelector(".wishbox-sidebar");
++      const toggle = sidebar.querySelector(".wishbox-sidebar__toggle");
++      const center = (box) => [box.left + box.width / 2, box.top + box.height / 2];
++      const [side, button, icon] = [sidebar, toggle, toggle.querySelector("svg")].map(element => element.getBoundingClientRect());
++      return { boundary: center(button)[0] - side.right, middle: center(button)[1] - center(side)[1],
++        iconX: center(icon)[0] - center(button)[0], iconY: center(icon)[1] - center(button)[1] };
++    })()`;
++    const measurements = [];
++    const selector = ".wishbox-sidebar__toggle";
++    for (const [width, height] of [[840, 560], [1040, 720], [1400, 900]]) {
++      await resize(width, height);
++      await waitFor(`innerWidth === ${width} && innerHeight === ${height}`);
++      for (const folded of [false, true]) {
++        await waitFor(`document.querySelector("${selector}").getAttribute("aria-expanded") === "${!folded}"`);
++        measurements.push({ width, height, folded, ...(await ev(geometry)) });
++        await ev(`document.querySelector("${selector}").click()`);
++      }
++    }
++    assert.ok(
++      measurements.every(({ boundary, middle, iconX, iconY }) =>
++        [boundary, middle, iconX, iconY].every(delta => Math.abs(delta) <= 1),
++      ),
++      JSON.stringify(measurements),
++    );
++    console.log("Sidebar toggle stays centered in expanded and collapsed layouts PASS", measurements);
++  } catch (e) {
++    failures.push("Sidebar toggle: " + e.message);
++  } finally {
++    await resize(1040);
+   }
+   try {
+     await cmd("Page.navigate", { url: origin + "/#/twofa" });

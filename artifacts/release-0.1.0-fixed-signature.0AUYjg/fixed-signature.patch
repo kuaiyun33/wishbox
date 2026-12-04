@@ -1,0 +1,24 @@
+--- a/README.md
++++ b/README.md
+@@ -29,6 +29,10 @@
+ 
+ 真实框选须在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中授权。若旧应用也在运行，先退出冲突应用或在截图偏好中修改快捷键。在线测试只发送仓库中的合成样图文字，不读取屏幕或剪贴板。浏览器预览不模拟系统权限。账号 UI 验证脚本使用独立 Chrome 配置和模拟 IPC，只加载本地构建，可用 `CHROME_BIN` 指定 Chrome 位置。审核范围与服务依赖的验证边界见 [验收记录](docs/acceptance.md)。
+ 
++### macOS 发布签名
++
++正式包沿用本机的 `ZiYong Local Signing` 证书，证书指纹固定在 `src-tauri/tauri.macos.conf.json`。打包前不要用 `APPLE_SIGNING_IDENTITY` 或临时签名覆盖此配置。若该证书不可用，停止发布，不覆盖已安装版本。安装前用 `codesign -d -r- <应用包>` 核对签名要求：Bundle ID 为 `app.wishbox.desktop`，且叶证书指纹与配置一致。
++
+ ## UI 组件来源
+ 
+ `vendor/sukeyun-vueui-0.1.0-62a3bdf6.tgz` 是团队 `cloud-en/vueui` 的本地构建快照（包含组件、样式、图标和许可证）。应用通过本地 `vueui` 别名引用整个包，安装时不需要访问私有 npm 源。构建与恢复方法见 [VueUI 更新记录](docs/vueui-update.md)。
+--- /dev/null
++++ b/src-tauri/tauri.macos.conf.json
+@@ -0,0 +1,8 @@
++{
++  "$schema": "https://schema.tauri.app/config/2",
++  "bundle": {
++    "macOS": {
++      "signingIdentity": "5874DC7DE8261787CED3D77E2C8D68ADA8A44E5A"
++    }
++  }
++}

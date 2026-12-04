@@ -1,0 +1,164 @@
+{
+    "v": "5.6.10",
+    "fr": 25,
+    "ip": 0,
+    "op": 25,
+    "w": 96,
+    "h": 96,
+    "nm": "合成 1",
+    "ddd": 0,
+    "assets": [
+        {
+            "id": "image_0",
+            "w": 96,
+            "h": 96,
+            "u": "",
+            "p": "data:image/png;base64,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",
+            "e": 1
+        },
+        {
+            "id": "comp_0",
+            "layers": [
+                {
+                    "ddd": 0,
+                    "ind": 2,
+                    "ty": 2,
+                    "nm": "Group 34552887.png",
+                    "cl": "png",
+                    "refId": "image_0",
+                    "sr": 1,
+                    "ks": {
+                        "o": {
+                            "a": 0,
+                            "k": 100,
+                            "ix": 11
+                        },
+                        "r": {
+                            "a": 1,
+                            "k": [
+                                {
+                                    "i": {
+                                        "x": [
+                                            0.833
+                                        ],
+                                        "y": [
+                                            0.833
+                                        ]
+                                    },
+                                    "o": {
+                                        "x": [
+                                            0.167
+                                        ],
+                                        "y": [
+                                            0.167
+                                        ]
+                                    },
+                                    "t": 0,
+                                    "s": [
+                                        0
+                                    ]
+                                },
+                                {
+                                    "t": 25,
+                                    "s": [
+                                        360
+                                    ]
+                                }
+                            ],
+                            "ix": 10
+                        },
+                        "p": {
+                            "a": 0,
+                            "k": [
+                                562,
+                                1218,
+                                0
+                            ],
+                            "ix": 2
+                        },
+                        "a": {
+                            "a": 0,
+                            "k": [
+                                48,
+                                48,
+                                0
+                            ],
+                            "ix": 1
+                        },
+                        "s": {
+                            "a": 0,
+                            "k": [
+                                100,
+                                100,
+                                100
+                            ],
+                            "ix": 6
+                        }
+                    },
+                    "ao": 0,
+                    "ip": 0,
+                    "op": 77,
+                    "st": 0,
+                    "bm": 0
+                }
+            ]
+        }
+    ],
+    "layers": [
+        {
+            "ddd": 0,
+            "ind": 1,
+            "ty": 0,
+            "nm": "预合成 1",
+            "refId": "comp_0",
+            "sr": 1,
+            "ks": {
+                "o": {
+                    "a": 0,
+                    "k": 100,
+                    "ix": 11
+                },
+                "r": {
+                    "a": 0,
+                    "k": 0,
+                    "ix": 10
+                },
+                "p": {
+                    "a": 0,
+                    "k": [
+                        48.5,
+                        48,
+                        0
+                    ],
+                    "ix": 2
+                },
+                "a": {
+                    "a": 0,
+                    "k": [
+                        562.5,
+                        1218,
+                        0
+                    ],
+                    "ix": 1
+                },
+                "s": {
+                    "a": 0,
+                    "k": [
+                        100,
+                        100,
+                        100
+                    ],
+                    "ix": 6
+                }
+            },
+            "ao": 0,
+            "w": 1125,
+            "h": 2436,
+            "ip": 0,
+            "op": 77,
+            "st": 0,
+            "bm": 0
+        }
+    ],
+    "markers": []
+}

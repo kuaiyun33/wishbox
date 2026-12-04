@@ -1,0 +1,19 @@
+.browser-current,
+.browser-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  padding: 12px;
+}
+.browser-current__icon { flex: none; width: 36px; height: 36px; object-fit: contain; }
+.browser-current__status { display: grid; gap: 4px; min-width: 0; }
+.browser-current__name { font-size: var(--vui-font-size-l); font-weight: var(--vui-font-weight-medium); overflow-wrap: anywhere; }
+.browser-current__bindings { display: flex; flex-wrap: wrap; gap: 4px; }
+.browser-item .settings-row__main { min-height: 50px; }
+.browser-item .browser-item__open { min-width: 0; height: auto; padding: 4px 2px; justify-content: flex-start; text-align: start; }
+.browser-item .browser-item__open .vui-button__body { display: grid; min-width: 0; gap: 1px; }
+.browser-item__icon { display: block; width: 28px; height: 28px; object-fit: contain; }
+.browser-item__name, .browser-item__id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-item__id { color: var(--app-muted); font-size: var(--vui-font-size-s); }
+.browser-item .settings-row__main > :last-child { flex-shrink: 0; white-space: nowrap; }

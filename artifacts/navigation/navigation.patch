@@ -1,0 +1,669 @@
+--- a/src/features/settings/GeneralSettingsView.vue
++++ b/src/features/settings/GeneralSettingsView.vue
+@@ -1,19 +1,11 @@
+ <template>
+-  <section class="tool-page" aria-labelledby="general-title">
+-    <header class="tool-header">
+-      <h1 id="general-title">通用设置</h1>
+-      <div v-if="desktop" class="tool-header__actions">
+-        <VuiButton :loading="loading" variant="text" tone="neutral" size="small" aria-label="重新读取通用设置" title="重新读取" @click="refresh">
+-          <RefreshCw :size="15" aria-hidden="true" />
+-        </VuiButton>
+-      </div>
+-    </header>
++  <section class="tool-page" aria-label="通用设置">
+     <VuiAlert v-if="!desktop" message="系统设置只能在 macOS 桌面应用中修改。" :closable="false" flex />
+     <VuiAlert v-if="error" type="danger" :message="error" :closable="false" flex />
+     <VuiAlert v-for="warning in snapshot?.warnings ?? []" :key="warning" type="warning" :message="warning" :closable="false" flex />
+     <VuiSkeleton v-if="loading && !snapshot" width="100%" height="125px" active />
+     <template v-if="snapshot">
+-      <SettingsGroup title="启动与桌面">
++      <SettingsGroup>
+         <SettingsRow label="开机启动">
+           <VuiSwitch :checked="snapshot.loginItem.enabled" :loading="pending === 'login'" :disabled="pending !== null" aria-label="开机启动" @change="save('login', $event)" />
+         </SettingsRow>
+--- a/src/features/settings/GeneralSettingsView.ts
++++ b/src/features/settings/GeneralSettingsView.ts
+@@ -1,8 +1,8 @@
+-import { RefreshCw } from "@lucide/vue";
+ import { storeToRefs } from "pinia";
+-import { defineComponent, onMounted, ref } from "vue";
++import { defineComponent } from "vue";
+ import { VuiAlert, VuiButton, VuiSkeleton, VuiSwitch } from "vueui";
+ import { toMessage, useSettingsStore } from "../../stores/settings";
++import type { GeneralSettingsAction } from "../../stores/settings";
+ import type { GeneralSettings } from "../../types/settings";
+ import { notify } from "../../utils/notify";
+ import SettingsGroup from "./SettingsGroup.vue";
+@@ -20,38 +20,20 @@
+ ] satisfies { key: SettingKey; label: string; dependsOnDock: boolean }[];
+ 
+ export default defineComponent({
+-  components: { RefreshCw, SettingsGroup, SettingsRow, VuiAlert, VuiButton, VuiSkeleton, VuiSwitch },
++  components: { SettingsGroup, SettingsRow, VuiAlert, VuiButton, VuiSkeleton, VuiSwitch },
+   setup() {
+     const store = useSettingsStore();
+-    const { snapshot, loading, error } = storeToRefs(store);
+-    const pending = ref<SettingKey | "login" | "open" | null>(null);
++    const { snapshot, loading, error, generalPending: pending } = storeToRefs(store);
+     const desktop = "__TAURI_INTERNALS__" in window;
+ 
+-    async function refresh(): Promise<void> {
+-      if (desktop) await store.load();
+-    }
+-
+-    /** 串行化通用设置写入，避免两次整份提交相互覆盖。 */
+-    async function save(key: SettingKey | "login" | "open", enabled = false): Promise<void> {
+-      if (!snapshot.value || pending.value) return;
+-      pending.value = key;
++    async function save(key: GeneralSettingsAction, enabled = false): Promise<void> {
+       try {
+-        if (key === "open") await store.openLoginItems();
+-        else if (key === "login") await store.setLaunchAtLogin(enabled);
+-        else await store.setGeneral({ ...snapshot.value.general, [key]: enabled });
++        await store.saveGeneral(key, enabled);
+       } catch (cause) {
+         notify.error(toMessage(cause, "无法修改系统设置"));
+-      } finally {
+-        pending.value = null;
+       }
+     }
+ 
+-    onMounted(() => {
+-      if (!desktop) return;
+-      void refresh();
+-      void store.listenChanges().catch((cause: unknown) => notify.warning(toMessage(cause, "无法监听设置变更")));
+-    });
+-
+-    return { desktop, error, loading, options, pending, refresh, save, snapshot };
++    return { desktop, error, loading, options, pending, save, snapshot };
+   },
+ });
+--- a/src/features/settings/SettingsGroup.vue
++++ b/src/features/settings/SettingsGroup.vue
+@@ -1,15 +1,14 @@
+ <script setup lang="ts">
+ import "./settings-group.less";
+ 
+-/** 带标题的设置分组，内容由各设置行组成。 */
+ defineProps<{
+-  title: string;
++  title?: string;
+ }>();
+ </script>
+ 
+ <template>
+   <section class="settings-group">
+-    <h2 class="settings-group__title">{{ title }}</h2>
++    <h2 v-if="title" class="settings-group__title">{{ title }}</h2>
+     <div class="settings-group__list">
+       <slot />
+     </div>
+--- a/src/features/settings/SettingsPanel.vue
++++ b/src/features/settings/SettingsPanel.vue
+@@ -2,7 +2,6 @@
+ import { VuiAlert } from "vueui";
+ import { notify } from "../../utils/notify";
+ import { computed, ref } from "vue";
+-import { useAfterPaint } from "../../composables/useAfterPaint";
+ import { toMessage, useSettingsStore } from "../../stores/settings";
+ import type { SnaptransSettings } from "../../types/settings";
+ import SettingsHotkeys from "./SettingsHotkeys.vue";
+@@ -15,23 +14,11 @@
+ 
+ /** 截图翻译设置及快捷键。系统权限提示由页面统一处理。 */
+ const store = useSettingsStore();
+-const listenError = ref<string | null>(null);
+ const pending = ref<keyof SnaptransSettings | null>(null);
+ const revision = ref(0);
+ 
+ const settings = computed(() => store.snapshot?.snaptrans ?? null);
+ const showLoading = computed(() => store.snapshot === null && !store.error);
+-async function refresh(): Promise<void> {
+-  await store.load();
+-}
+-
+-useAfterPaint(() => {
+-  void refresh();
+-  store.listenChanges().catch((cause: unknown) => {
+-    listenError.value = toMessage(cause, "无法监听设置变化");
+-  });
+-});
+-
+ /** 还没结束的写入次数 */
+ let writing = 0;
+ 
+@@ -67,7 +54,6 @@
+ <template>
+   <section class="settings-panel" aria-label="截图偏好">
+     <VuiAlert v-if="store.error" type="danger" :closable="false" flex :message="store.error" />
+-    <VuiAlert v-if="listenError" type="warning" :closable="false" flex :message="listenError" />
+     <VuiAlert v-for="warning in store.snapshot?.warnings ?? []" :key="warning" type="warning" :closable="false" flex :message="warning" />
+     <div v-if="store.hotkeys || settings" class="settings-panel__groups">
+       <SettingsHotkeys v-if="store.hotkeys" />
+--- a/src/layouts/AppShell.ts
++++ b/src/layouts/AppShell.ts
+@@ -1,10 +1,13 @@
+ import { ChevronLeft, ChevronRight, Moon, Settings2, Sun } from "@lucide/vue";
+-import { defineComponent, ref } from "vue";
++import { defineComponent, onBeforeUnmount, onMounted, ref } from "vue";
+ import { RouterLink, RouterView } from "vue-router";
+ import { VuiButton, VuiSwitch } from "vueui";
+ import { useSnaptransEvents } from "../composables/useSnaptransEvents";
+ import { tools } from "../features/registry";
++import { toMessage, useSettingsStore } from "../stores/settings";
++import { useSnaptransStore } from "../stores/snaptrans";
+ import { useThemeStore } from "../stores/theme";
++import { notify } from "../utils/notify";
+ 
+ const sidebarKey = "wishbox.sidebar.folded";
+ const availableTools = tools.filter((tool) => tool.path !== null);
+@@ -17,7 +20,27 @@
+     const folded = ref(localStorage.getItem(sidebarKey) === "true");
+     const desktop = "__TAURI_INTERNALS__" in window;
+ 
+-    if (desktop) useSnaptransEvents();
++    if (desktop) {
++      useSnaptransEvents();
++      const settings = useSettingsStore();
++      const snaptrans = useSnaptransStore();
++
++      /** 仅在主窗口挂载、回到应用时同步系统状态；路由切换复用读回 */
++      function refreshSystemState(): void {
++        void settings.listenChanges().catch((cause: unknown) => {
++          notify.warning(toMessage(cause, "无法监听设置变更"));
++        }).then(() => settings.load());
++        void snaptrans.checkPermission().catch((cause: unknown) => {
++          notify.warning(toMessage(cause, "读取录屏权限失败"));
++        });
++      }
++
++      onMounted(() => {
++        refreshSystemState();
++        window.addEventListener("focus", refreshSystemState);
++      });
++      onBeforeUnmount(() => window.removeEventListener("focus", refreshSystemState));
++    }
+ 
+     function toggleSidebar(): void {
+       folded.value = !folded.value;
+--- a/src/features/snaptrans/SnaptransView.ts
++++ b/src/features/snaptrans/SnaptransView.ts
+@@ -1,5 +1,5 @@
+ import { RefreshCw, ScanLine } from "@lucide/vue";
+-import { computed, defineComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
++import { computed, defineComponent, onMounted, ref, watch } from "vue";
+ import { useRoute } from "vue-router";
+ import { VuiAlert, VuiButton } from "vueui";
+ import { useSettingsStore } from "../../stores/settings";
+@@ -20,13 +20,13 @@
+     const granted = computed(() => store.permission?.granted);
+     const translationNotice = "MyMemory 只接收需要翻译的文字，不接收截图。";
+ 
+-    /** 刷新系统权限；手动刷新时一并读取应用设置。 */
+-    async function refresh(all = false): Promise<void> {
++    /** 手动重新读取系统权限和应用设置 */
++    async function refresh(): Promise<void> {
+       if (!desktop || checking.value) return;
+       checking.value = true;
+       error.value = "";
+       try {
+-        await Promise.all([store.checkPermission(), all ? settings.load() : undefined]);
++        await Promise.all([store.checkPermission(), settings.load()]);
+       } catch (cause) {
+         error.value = toMessage(cause, "读取录屏权限失败");
+       } finally {
+@@ -64,13 +64,7 @@
+     }
+ 
+     watch(() => route.hash, focusSettings, { flush: "post" });
+-    function readOnFocus(): void { void refresh(); }
+-    onMounted(() => {
+-      readOnFocus();
+-      focusSettings(route.hash);
+-      if (desktop) window.addEventListener("focus", readOnFocus);
+-    });
+-    onBeforeUnmount(() => window.removeEventListener("focus", readOnFocus));
++    onMounted(() => focusSettings(route.hash));
+ 
+     return { checking, desktop, error, granted, openSystemSettings, refresh, snaptransSettingsAnchor, start, starting, translationNotice };
+   },
+--- a/src/features/snaptrans/SnaptransView.vue
++++ b/src/features/snaptrans/SnaptransView.vue
+@@ -10,7 +10,7 @@
+         :loading="checking"
+         aria-label="重新读取权限和设置"
+         title="重新读取"
+-        @click="refresh(true)"
++        @click="refresh"
+       >
+         <RefreshCw :size="15" aria-hidden="true" />
+       </VuiButton>
+--- a/src/stores/settings.ts
++++ b/src/stores/settings.ts
+@@ -15,6 +15,9 @@
+ /** 后端改完设置后发的事件，payload 是 SettingsSnapshot（settings.md §5） */
+ const changedEvent = "settings://changed";
+ 
++/** 通用设置操作键；login 和 open 分别对应开机启动和系统登录项面板 */
++export type GeneralSettingsAction = keyof GeneralSettings | "login" | "open";
++
+ /**
+  * 错误转成可展示的中文消息
+  *
+@@ -42,10 +45,14 @@
+   const snapshot = ref<SettingsSnapshot | null>(null);
+   /** 4 个槽位的快捷键读回，截图翻译页的快捷键行也读这里，只有这一份；未加载时为空 */
+   const hotkeys = ref<HotkeyStatusSet | null>(null);
++  /** 当前在途的通用设置操作，离开页面后仍保留 */
++  const generalPending = ref<GeneralSettingsAction | null>(null);
+   /** 是否正在读取 */
+   const loading = ref(false);
+   const error = ref<string | null>(null);
+   let listening: Promise<void> | null = null;
++  /** 进行中的快照读取；窗口恢复焦点和手动刷新共用同一次请求 */
++  let reading: Promise<SettingsSnapshot | null> | null = null;
+   /** 截图翻译设置写入队列的队尾，空闲时为空 */
+   let writeTail: Promise<void> | null = null;
+   /** 收到 settings://changed 的次数，用来判断命令返回后事件是否已经先到 */
+@@ -54,6 +61,7 @@
+   function applySnapshot(next: SettingsSnapshot): void {
+     snapshot.value = next;
+     hotkeys.value = next.hotkeys;
++    error.value = null;
+   }
+ 
+   function applyHotkeys(next: HotkeyStatusSet): void {
+@@ -64,23 +72,32 @@
+   }
+ 
+   /**
+-   * 读全部设置（settings_load）
++   * 读取设置快照并合并并发读取
++   *
++   * 注：读取时收到原生更新则保留事件中的新值
+    *
+    * @returns 读回，失败时为空，错误写进 error
+    */
+-  async function load(): Promise<SettingsSnapshot | null> {
++  function load(): Promise<SettingsSnapshot | null> {
++    if (reading) return reading;
+     loading.value = true;
+     error.value = null;
+-    try {
+-      const next = await invoke<SettingsSnapshot>("settings_load");
+-      applySnapshot(next);
+-      return next;
+-    } catch (cause) {
+-      error.value = toMessage(cause, "读取设置失败");
+-      return null;
+-    } finally {
+-      loading.value = false;
+-    }
++    const seq = changedSeq;
++    reading = invoke<SettingsSnapshot>("settings_load")
++      .then((next) => {
++        if (seq === changedSeq) applySnapshot(next);
++        return snapshot.value;
++      })
++      .catch((cause: unknown) => {
++        if (seq !== changedSeq) return snapshot.value;
++        error.value = toMessage(cause, "读取设置失败");
++        return null;
++      })
++      .finally(() => {
++        reading = null;
++        loading.value = false;
++      });
++    return reading;
+   }
+ 
+   /**
+@@ -96,41 +113,34 @@
+   }
+ 
+   /**
+-   * 写通用设置（settings_set_general，参数名取自后端 52f1120 lib.rs L236–239 的 general）
+-   *
+-   * @param general 整份通用设置
+-   * @returns 读回
+-   */
+-  async function setGeneral(general: GeneralSettings): Promise<SettingsSnapshot> {
+-    const next = await invoke<SettingsSnapshot>("settings_set_general", { general });
+-    applySnapshot(next);
+-    return next;
+-  }
+-
+-  /**
+-   * 开机启动（settings_set_launch_at_login，参数名取自后端 52f1120 lib.rs L298–301 的 enabled），成败只看读回
+-   *
+-   * 注：后端返回前会发一次 settings://changed（52f1120 mod.rs L673–679）；事件若已先到，以事件里的快照为准，不再用返回值覆盖
+-   *
+-   * @param enabled 是否开机启动
+-   * @returns 登录项读回
+-   */
+-  async function setLaunchAtLogin(enabled: boolean): Promise<LoginItemStatus> {
++   * 执行单项通用设置操作
++   *
++   * 注：通用配置整份提交；切页不能重置写入锁
++   *
++   * @param key 设置字段或登录项操作
++   * @param enabled 是否启用；打开面板时忽略
++   * @returns void
++   */
++  async function saveGeneral(key: GeneralSettingsAction, enabled: boolean): Promise<void> {
++    if (!snapshot.value || generalPending.value !== null) return;
++    generalPending.value = key;
+     const seq = changedSeq;
+-    const next = await invoke<LoginItemStatus>("settings_set_launch_at_login", { enabled });
+-    if (seq === changedSeq && snapshot.value) {
+-      snapshot.value = { ...snapshot.value, loginItem: next };
++    try {
++      if (key === "open") {
++        await invoke<null>("settings_open_login_items");
++      } else if (key === "login") {
++        const loginItem = await invoke<LoginItemStatus>("settings_set_launch_at_login", { enabled });
++        if (seq === changedSeq && snapshot.value) {
++          snapshot.value = { ...snapshot.value, loginItem };
++        }
++      } else {
++        const general = { ...snapshot.value.general, [key]: enabled };
++        const next = await invoke<SettingsSnapshot>("settings_set_general", { general });
++        if (seq === changedSeq) applySnapshot(next);
++      }
++    } finally {
++      generalPending.value = null;
+     }
+-    return next;
+-  }
+-
+-  /**
+-   * 打开系统设置的登录项面板（settings_open_login_items，后端 52f1120 lib.rs L307）
+-   *
+-   * @returns void
+-   */
+-  async function openLoginItems(): Promise<void> {
+-    await invoke<null>("settings_open_login_items");
+   }
+ 
+   /**
+@@ -237,14 +247,13 @@
+   return {
+     snapshot,
+     hotkeys,
++    generalPending,
+     loading,
+     error,
+     load,
+     setSnaptrans,
+     patchSnaptrans,
+-    setGeneral,
+-    setLaunchAtLogin,
+-    openLoginItems,
++    saveGeneral,
+     setHotkey,
+     resetHotkey,
+     suspendHotkeys,
+--- a/src/composables/useAfterPaint.ts
++++ /dev/null
+@@ -1,19 +0,0 @@
+-import { nextTick, onMounted } from "vue";
+-
+-/**
+- * 等页面画出首帧后再执行
+- *
+- * 注：进入页面时不要让请求挡住首帧
+- *
+- * @param task 首帧之后的任务
+- * @returns void
+- */
+-export function useAfterPaint(task: () => void): void {
+-  onMounted(() => {
+-    void nextTick(() => {
+-      requestAnimationFrame(() => {
+-        task();
+-      });
+-    });
+-  });
+-}
+--- a/src-tauri/src/settings/mod.rs
++++ b/src-tauri/src/settings/mod.rs
+@@ -535,12 +535,16 @@
+     }
+ }
+ 
+-/// 拼快照：内存里的设置 + 4 个快捷键读回 + 主线程读回登录项和 activationPolicy
++/// 在工作线程读取登录项并组装设置快照
+ pub fn snapshot(app: &AppHandle) -> Result<SettingsSnapshot, String> {
+-    snapshot_with(app, Vec::new())
+-}
+-
+-fn snapshot_with(app: &AppHandle, extra: Vec<String>) -> Result<SettingsSnapshot, String> {
++    snapshot_with(app, login_item::read(), Vec::new())
++}
++
++fn snapshot_with(
++    app: &AppHandle,
++    login_item: LoginItemStatus,
++    extra: Vec<String>,
++) -> Result<SettingsSnapshot, String> {
+     let (general, mut warnings, launch, snaptrans, hotkeys) = {
+         let state = settings_state(app)?;
+         let (general, warnings) = {
+@@ -558,8 +562,7 @@
+         )
+     };
+     warnings.extend(extra);
+-    let (login_item, activation_policy) =
+-        main_thread::on_main(app, || (login_item::read(), dock::read()))?;
++    let activation_policy = main_thread::on_main(app, dock::read)?;
+     Ok(SettingsSnapshot {
+         general,
+         snaptrans,
+@@ -794,15 +797,15 @@
+             }
+         }
+     }
+-    let snapshot = snapshot_with(app, extra)?;
++    let snapshot = snapshot_with(app, login_item::read(), extra)?;
+     emit_changed(app, &snapshot);
+     Ok(snapshot)
+ }
+ 
+-/// 开机启动：登记或注销后只看读回
++/// 在工作线程登记或注销登录项，并复用同一次读回广播快照
+ pub fn set_launch_at_login(app: &AppHandle, enabled: bool) -> Result<LoginItemStatus, String> {
+-    let status = main_thread::on_main(app, move || login_item::set(enabled))?;
+-    if let Ok(snapshot) = snapshot(app) {
++    let status = login_item::set(enabled);
++    if let Ok(snapshot) = snapshot_with(app, status.clone(), Vec::new()) {
+         emit_changed(app, &snapshot);
+     }
+     Ok(status)
+--- a/src-tauri/src/settings/login_item.rs
++++ b/src-tauri/src/settings/login_item.rs
+@@ -21,12 +21,14 @@
+     }
+ }
+ 
+-/// 只读系统状态
++/// 读取系统状态；ServiceManagement 的同步系统调用不得阻塞 UI 主线程
+ #[cfg(target_os = "macos")]
+ pub(crate) fn read() -> LoginItemStatus {
+     use objc2_service_management::{SMAppService, SMAppServiceStatus as Status};
+-    // SAFETY: 无参类方法 / 只读属性，返回值由 objc2 管理引用计数
+-    let status = unsafe { SMAppService::mainAppService().status() };
++    let status = objc2::rc::autoreleasepool(|_| {
++        // SAFETY: 无参类方法和只读属性，服务对象不跨线程传递
++        unsafe { SMAppService::mainAppService().status() }
++    });
+     LoginItemStatus {
+         enabled: status == Status::Enabled,
+         status: name(status).to_string(),
+@@ -34,44 +36,44 @@
+     }
+ }
+ 
+-/// 登记或注销后再读 status，只看读回
+-///
+-/// 读回和请求一致就不算失败（已登记再登记、已注销再注销时系统会返回错误，规格 §5）
++/// 在工作线程登记或注销；读回和请求一致时忽略幂等操作的系统错误
+ #[cfg(target_os = "macos")]
+ pub(crate) fn set(enabled: bool) -> LoginItemStatus {
+     use objc2_service_management::{SMAppService, SMAppServiceStatus as Status};
+-    // SAFETY: 同上；register / unregister 的错误经 objc2 转成 Result
+-    let service = unsafe { SMAppService::mainAppService() };
+-    let result = unsafe {
+-        if enabled {
+-            service.registerAndReturnError()
+-        } else {
+-            service.unregisterAndReturnError()
++    objc2::rc::autoreleasepool(|_| {
++        // SAFETY: 服务对象不跨线程传递；NSError 由 objc2 转成 Result
++        let service = unsafe { SMAppService::mainAppService() };
++        let result = unsafe {
++            if enabled {
++                service.registerAndReturnError()
++            } else {
++                service.unregisterAndReturnError()
++            }
++        };
++        let status = unsafe { service.status() };
++        let mut out = LoginItemStatus {
++            enabled: status == Status::Enabled,
++            status: name(status).to_string(),
++            error: None,
++        };
++        if out.enabled != enabled {
++            let system = match &result {
++                Err(error) => format!(
++                    "{}（{} {}）",
++                    error.localizedDescription(),
++                    error.domain(),
++                    error.code()
++                ),
++                Ok(()) => "系统调用返回成功".to_string(),
++            };
++            out.error = Some(if enabled && status == Status::RequiresApproval {
++                format!("已登记，需要在系统设置中允许；{system}")
++            } else {
++                format!("{system}；读回状态 {}", out.status)
++            });
+         }
+-    };
+-    let status = unsafe { service.status() };
+-    let mut out = LoginItemStatus {
+-        enabled: status == Status::Enabled,
+-        status: name(status).to_string(),
+-        error: None,
+-    };
+-    if out.enabled != enabled {
+-        let system = match &result {
+-            Err(error) => format!(
+-                "{}（{} {}）",
+-                error.localizedDescription(),
+-                error.domain(),
+-                error.code()
+-            ),
+-            Ok(()) => "系统调用返回成功".to_string(),
+-        };
+-        out.error = Some(if enabled && status == Status::RequiresApproval {
+-            format!("已登记，需要在系统设置中允许；{system}")
+-        } else {
+-            format!("{system}；读回状态 {}", out.status)
+-        });
+-    }
+-    out
++        out
++    })
+ }
+ 
+ /// 打开系统设置的登录项面板
+--- /dev/null
++++ b/tests/settings-store.test.mjs
+@@ -0,0 +1,85 @@
++import assert from "node:assert/strict";
++import { mock, test } from "node:test";
++import { createPinia } from "pinia";
++
++let invoke;
++let publish;
++mock.module("@tauri-apps/api/core", {
++  exports: { invoke: (...args) => invoke(...args) },
++});
++mock.module("@tauri-apps/api/event", {
++  exports: {
++    listen: async (event, handler) => {
++      assert.equal(event, "settings://changed");
++      publish = (payload) => handler({ payload });
++      return () => {};
++    },
++  },
++});
++const { useSettingsStore } = await import("../src/stores/settings.ts");
++
++function snapshot(general = {}) {
++  return {
++    general: {
++      hideDock: false,
++      showMenuBarIcon: true,
++      hideDockOnClose: false,
++      hideDockOnLogin: false,
++      showHomeOnLaunch: true,
++      ...general,
++    },
++    hotkeys: {},
++    warnings: [],
++  };
++}
++
++test("合并并发读取，迟到的快照不覆盖原生更新", async () => {
++  const store = useSettingsStore(createPinia());
++  await store.listenChanges();
++  const response = Promise.withResolvers();
++  let requests = 0;
++  invoke = (command) => {
++    assert.equal(command, "settings_load");
++    requests += 1;
++    return response.promise;
++  };
++
++  const reads = [store.load(), store.load()];
++  assert.equal(requests, 1);
++  assert.equal(store.loading, true);
++  publish(snapshot({ hideDockOnClose: true }));
++  response.resolve(snapshot());
++
++  for (const result of await Promise.all(reads)) {
++    assert.equal(result.general.hideDockOnClose, true);
++  }
++  assert.equal(store.loading, false);
++});
++
++test("通用设置写入锁不随页面重建，下一次写入保留前一次改动", async () => {
++  const pinia = createPinia();
++  const firstPage = useSettingsStore(pinia);
++  invoke = async () => snapshot();
++  await firstPage.load();
++  const response = Promise.withResolvers();
++  const writes = [];
++  invoke = (command, { general }) => {
++    assert.equal(command, "settings_set_general");
++    writes.push(general);
++    return writes.length === 1 ? response.promise : Promise.resolve(snapshot(general));
++  };
++
++  const firstWrite = firstPage.saveGeneral("hideDockOnClose", true);
++  const reopenedPage = useSettingsStore(pinia);
++  assert.equal(reopenedPage.generalPending, "hideDockOnClose");
++  await reopenedPage.saveGeneral("hideDockOnLogin", true);
++  assert.equal(writes.length, 1);
++
++  response.resolve(snapshot(writes[0]));
++  await firstWrite;
++  assert.equal(reopenedPage.generalPending, null);
++  await reopenedPage.saveGeneral("hideDockOnLogin", true);
++  assert.equal(writes.length, 2);
++  assert.equal(writes[1].hideDockOnClose, true);
++  assert.equal(writes[1].hideDockOnLogin, true);
++});

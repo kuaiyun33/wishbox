@@ -1,0 +1,12 @@
+:root {
+  --app-dialog-layer: calc(var(--vui-z-global) + 1);
+}
+
+.app-dialog-message {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.app-dialog-acknowledgment {
+  margin-block-start: var(--app-space-3);
+}

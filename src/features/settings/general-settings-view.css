@@ -1,0 +1,6 @@
+.general-settings-note {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.general-settings-note > :last-child { flex-shrink: 0; }

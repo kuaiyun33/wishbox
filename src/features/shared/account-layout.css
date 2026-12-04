@@ -1,0 +1,76 @@
+.accounts-view, .ag-view, .vui-drawer-body {
+  --app-font-xs: var(--vui-font-size-xs);
+  --app-font-sm: var(--vui-font-size-sm);
+  --app-font-md: var(--vui-font-size-md);
+  --app-radius-pill: var(--vui-radius-s);
+}
+.account-view-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+}
+
+.account-drawer-footer {
+  column-gap: var(--app-space-2);
+}
+
+/* VueUI 将传入的宽度应用到内层轨道；外层也必须跟随卡片宽度。 */
+.vui-progress--line:has(> .account-quota-progress-frame) {
+  inline-size: 100%;
+}
+
+.account-quota-progress-frame {
+  min-inline-size: 0;
+}
+
+
+/* 左侧说明可换行，右侧控件保留自身布局，不让全宽分页器占走整行。 */
+.account-list-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(70%);
+  align-items: center;
+  gap: var(--app-space-2) var(--app-space-3);
+  color: var(--app-text-3);
+  font-size: var(--vui-font-size-s);
+}
+
+.account-list-footer__summary {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.account-list-footer__end {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--app-space-3);
+  min-inline-size: 0;
+}
+
+.account-list-footer__pagination {
+  flex: none;
+}
+
+.account-list-footer__text-action {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.account-list-footer__end .account-list-footer__text-action {
+  text-align: end;
+}
+
+.account-list-footer__text-action:hover {
+  color: var(--app-text-2);
+  text-decoration: underline;
+}

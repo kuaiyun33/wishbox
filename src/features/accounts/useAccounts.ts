@@ -1,0 +1,261 @@
+import { Message } from "../shared/account-controls";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { storeToRefs } from "pinia";
+import { computed, onMounted, onScopeDispose, shallowRef, ref, watch, type UnwrapNestedRefs } from "vue";
+import { useAccountsStore } from "../../stores/accounts";
+import { confirmAction } from "../../components/app-dialog-state";
+import { accountState, authSummariesMatch, formatSubscriptionValidity, isCooling, labels, profileNeedsReauthorization, profileScore, quotaSummary, subscriptionExpiryState, tokenState } from "./profile-format";
+import type { OAuthPendingSession, AccountProfileView, StoreView } from "../../types/accounts";
+
+/** 登录状态筛选 */
+export const statusOptions = [
+  { value: "all", label: "全部登录状态" }, { value: "available", label: "可用" },
+  { value: "relogin", label: "需要重新登录" }, { value: "disabled", label: "已禁用" },
+  { value: "cooling", label: "冷却中" }, { value: "expired", label: "已过期" }, { value: "error", label: "探测失败" },
+];
+
+/**
+ * 管理账号页的数据、筛选与受确认保护的操作
+ *
+ * @returns 页面控制器
+ */
+export function useAccounts() {
+  const accounts = useAccountsStore();
+  const { store, scan } = storeToRefs(accounts);
+  const now = ref(Date.now());
+  const busy = ref(false);
+  const loaded = ref(false);
+  const error = ref("");
+  const search = ref("");
+  const expiry = ref("all");
+  const status = ref("all");
+  const page = ref(1);
+  const pageSize = 12;
+  const addVisible = ref(false);
+  const editProfile = shallowRef<AccountProfileView | null>(null);
+  const reauthProfile = shallowRef<AccountProfileView | null>(null);
+  const settingsVisible = ref(false);
+  const configVisible = ref(false);
+  const transferVisible = ref(false);
+  const eventsVisible = ref(false);
+  const currentId = computed(() => {
+    const routing = store.value?.settings.routing;
+    if (routing?.appliedToCodex && routing.fixedProfileId) return routing.fixedProfileId;
+    const configured = store.value?.profiles.find(p => p.id === store.value?.settings.currentProfileId);
+    if (configured?.apiConfig) return configured.id;
+    const auth = scan.value?.currentAuth;
+    return (auth && store.value?.profiles.find(p => authSummariesMatch(p.summary, auth))?.id) || configured?.id;
+  });
+  const filtered = computed(() => {
+    // 冷却与凭据到期独立于网络探测；沿用原版三秒状态更新频率。
+    void now.value;
+    const query = search.value.trim().toLowerCase();
+    const usable = (p: AccountProfileView) => accountState(p) === labels.available && tokenState(p) !== labels.expired;
+    const expired = (p: AccountProfileView) => subscriptionExpiryState(p).expired || tokenState(p) === labels.expired;
+    return (store.value?.profiles || []).map((profile, index) => ({ profile, index }))
+      .sort((a, b) => Number(usable(b.profile) && !expired(b.profile)) - Number(usable(a.profile) && !expired(a.profile)) || Number(expired(a.profile)) - Number(expired(b.profile)) || a.index - b.index)
+      .map(item => item.profile).filter(p => {
+        if (expiry.value === "valid" && expired(p) || expiry.value === "expired" && !expired(p)) return false;
+        const state = accountState(p);
+        const token = tokenState(p);
+        const matches = status.value === "all" ||
+          status.value === "available" && usable(p) ||
+          status.value === "relogin" && (profileNeedsReauthorization(p) || token === labels.reloginRequired || token === labels.authInvalid) ||
+          status.value === "disabled" && !p.enabled || status.value === "cooling" && isCooling(p) ||
+          status.value === "expired" && expired(p) || status.value === "error" && (!!p.usage.lastError || token === labels.keepaliveFailed || state === labels.probeFailed);
+        if (!matches) return false;
+        return !query || [p.alias, p.note, p.summary.email, p.summary.accountId, p.summary.plan, p.summary.authMode,
+          state, token, formatSubscriptionValidity(p), quotaSummary(p), currentId.value === p.id ? "当前" : ""].some(value => String(value || "").toLowerCase().includes(query));
+      });
+  });
+  const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize));
+
+  async function reload(): Promise<void> {
+    await accounts.reload();
+    loaded.value = true;
+  }
+
+  async function execute<T>(operation: () => Promise<T>, success?: string): Promise<T | null> {
+    if (busy.value) return null;
+    busy.value = true;
+    error.value = "";
+    try {
+      const result = await operation();
+      if (success) Message.success(success);
+      return result;
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : String(cause);
+      Message.error({ content: error.value, duration: 5000 });
+      return null;
+    } finally {
+      busy.value = false;
+    }
+  }
+
+  async function refresh(): Promise<void> {
+    await execute(reload);
+  }
+
+  async function probe(profile: AccountProfileView): Promise<void> {
+    await execute(async () => {
+      const result = await invoke<{ status: string; message: string }>("accounts_probe_usage", { profileId: profile.id });
+      await reload();
+      if (result.status === "ok") Message.success("额度已更新");
+      else Message.warning(result.message);
+    });
+  }
+
+  async function probeAll(): Promise<void> {
+    await execute(async () => {
+      let failed = 0;
+      for (const profile of store.value?.profiles.filter(p => p.enabled && !p.apiConfig && !isCooling(p) && !profileNeedsReauthorization(p)) || []) {
+        try {
+          const result = await invoke<{ status: string }>("accounts_probe_usage", { profileId: profile.id });
+          if (result.status !== "ok") failed++;
+        } catch { failed++; }
+      }
+      await reload();
+      if (failed) Message.warning(`${failed} 个账号未完成探测，请查看账号状态`);
+      else Message.success("额度已更新");
+    });
+  }
+
+  async function switchProfile(profile: AccountProfileView): Promise<void> {
+    await execute(async () => {
+      const running = await invoke<boolean>("accounts_is_codex_process_running");
+      if (profile.apiConfig && profile.apiConfig.wireApi !== "responses") {
+        if (running && !await confirmAction({
+          title: "固定账号到协议转换服务",
+          content: `检测到 Codex 正在运行。将为「${profile.alias}」应用协议转换配置并重新启动 Codex，是否继续？`,
+          okText: "应用并重启",
+        })) return;
+        await invoke("accounts_routing_save_settings", { input: { listenHost: "127.0.0.1", port: store.value?.settings.routing.port || 15722, enabled: true, mode: "fixed", fixedProfileId: profile.id, stickyTtlSecs: 3600 } });
+        await invoke("accounts_routing_apply_codex_config", { restartCodex: running });
+        Message.success("账号已应用，协议转换已就绪");
+      } else {
+        if (store.value?.settings.routing.appliedToCodex) {
+          if (!await confirmAction({
+            title: "恢复配置并切换",
+            content: "当前 Codex 正在使用协议转换配置。继续将先恢复接管前配置，再切换到所选账号。若要保留接管，请使用“固定到协议转换服务”。",
+            okText: "恢复并切换",
+          })) return;
+        }
+        let confirmedForce = false;
+        if (running) {
+          confirmedForce = await confirmAction({
+            title: "切换账号",
+            content: `检测到 Codex 正在运行。继续将关闭客户端、保存当前最新凭据、切换到「${profile.alias}」并重新打开。`,
+            okText: "切换并重启",
+          });
+          if (!confirmedForce) return;
+        }
+        if (store.value?.settings.routing.appliedToCodex) await invoke("accounts_routing_restore_codex_config");
+        const result = await invoke<{ message: string }>("accounts_switch_profile", { profileId: profile.id, codexHome: store.value?.settings.codexHome || null, force: confirmedForce });
+        Message.info({ content: result.message, duration: 5000 });
+      }
+      await reload();
+    });
+  }
+
+  async function autoSelect(): Promise<void> {
+    const candidate = store.value?.profiles.filter(p => p.enabled && !isCooling(p)).sort((a, b) => profileScore(b) - profileScore(a))[0];
+    if (candidate) await switchProfile(candidate);
+    else Message.warning("没有可用账号");
+  }
+
+  /** 保持当前协议转换接管，只更换固定的上游账号 */
+  async function fixToRouting(profile: AccountProfileView): Promise<void> {
+    await execute(async () => {
+      await invoke("accounts_routing_save_settings", { input: { listenHost: "127.0.0.1", port: store.value?.settings.routing.port || 15722,
+        enabled: store.value?.settings.routing.enabled ?? false, mode: "fixed", fixedProfileId: profile.id, stickyTtlSecs: store.value?.settings.routing.stickyTtlSecs || 3600 } });
+      await reload();
+    }, "已固定到协议转换服务");
+  }
+
+  async function remove(profile: AccountProfileView): Promise<void> {
+    if (!await confirmAction({
+      title: "删除账号",
+      content: `${profile.id === currentId.value ? "这是当前账号。删除仅移除本工具中的保存记录，不会退出 Codex。" : "删除后将移除此账号的本地保存记录。"}\n\n${profile.alias}`,
+      okText: "删除",
+      danger: true,
+    })) return;
+    await execute(async () => {
+      store.value = await invoke<StoreView>("accounts_delete_profile", { profileId: profile.id });
+    }, "账号已删除");
+  }
+
+  async function resetUsage(profile: AccountProfileView): Promise<void> {
+    const safety = profile.usageResetSafety;
+    if (!safety || safety.blockedReason) {
+      Message.warning(safety?.blockedReason ?? "无法确认当前剩余额度，请先探测额度");
+      return;
+    }
+    const account = profile.alias;
+    await execute(async () => {
+      if (!await confirmAction({
+        title: "使用额度重置券？",
+        content: `账号：${account}\n最近探测的最低剩余额度：${safety.lowestRemainingPercent}%\n\n这不是额度探测。提交时会实时检查，低于 ${safety.thresholdPercent}% 不会执行。`,
+        okText: "继续确认",
+      })) return;
+      if (!await confirmAction({
+        title: "再次确认：消耗 1 张重置券",
+        content: `将为「${account}」消耗 1 张额度重置券。成功后不可撤销。`,
+        okText: "消耗 1 张并重置",
+        danger: true,
+        acknowledgment: "我确认要消耗 1 张重置券",
+      })) return;
+      try {
+        await invoke("accounts_consume_usage_reset", { profileId: profile.id });
+      } finally {
+        // 刷新按钮状态，保留原生命令返回的错误
+        await reload().catch(() => undefined);
+      }
+      Message.success("额度已重置");
+    });
+  }
+
+  async function copyIdentity(profile: AccountProfileView): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(profile.summary.email || profile.summary.accountId || profile.apiConfig?.baseUrl || "");
+      Message.success("账号信息已复制");
+    } catch { Message.error("复制失败"); }
+  }
+
+  function reauthorize(profile: AccountProfileView): void {
+    reauthProfile.value = profile;
+    addVisible.value = true;
+  }
+
+  watch([search, status, expiry], () => { page.value = 1; });
+  watch(filtered, values => { page.value = Math.min(page.value, Math.max(1, Math.ceil(values.length / pageSize))); });
+  let disposed = false;
+  let unlisten: UnlistenFn | undefined;
+  let clock: ReturnType<typeof setInterval> | undefined;
+  let polling = false;
+  onMounted(async () => {
+    clock = setInterval(async () => {
+      now.value = Date.now();
+      if (busy.value || polling || disposed) return;
+      polling = true;
+      try { await accounts.reload(); }
+      catch { /* 原版的三秒本地读回失败时，保留界面并在下一轮重试 */ }
+      finally { polling = false; }
+    }, 3000);
+    await refresh();
+    try {
+      if (await invoke<OAuthPendingSession | null>("accounts_codex_oauth_pending")) addVisible.value = true;
+    } catch { /* 普通账号操作不依赖待完成的授权会话 */ }
+    try {
+      const off = await listen("accounts-updated", () => { if (!busy.value && !disposed) void refresh(); });
+      if (disposed) off(); else unlisten = off;
+    } catch { /* 页面操作仍可手动刷新 */ }
+  });
+  onScopeDispose(() => { disposed = true; unlisten?.(); clearInterval(clock); });
+
+  return { store, scan, now, busy, loaded, error, search, expiry, status, page, pageSize, addVisible, editProfile, reauthProfile,
+    settingsVisible, configVisible, transferVisible, eventsVisible, currentId, filtered, paged, reload, execute, refresh, probe, probeAll, switchProfile, fixToRouting, autoSelect, remove, resetUsage, copyIdentity, reauthorize };
+}
+
+/** 账号页共享控制器 */
+export type AccountsController = UnwrapNestedRefs<ReturnType<typeof useAccounts>>;

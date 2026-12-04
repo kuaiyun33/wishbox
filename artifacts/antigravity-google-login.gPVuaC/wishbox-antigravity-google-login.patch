@@ -1,0 +1,541 @@
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,7 @@
+ - 默认浏览器：识别本机浏览器，显示 HTTPS、HTTP 和 HTML 的真实绑定，支持打开浏览器、发起系统切换及重新读取。
+ - 2FA 验证：本地 Base32/TOTP、30 秒刷新、复制验证码和生成导入二维码。密钥不联网、不写盘。
+ - Codex 账号：OAuth／JSON／API Key 添加、额度与 Token 管理、切号和会话保留、协议转换、配置编辑与恢复、迁移包及操作日志。
+-- Antigravity：OAuth／Token／本机及 Cockpit Tools 导入、账号切换、配额刷新与提醒、本地会话用量趋势和审计。Google 授权使用你注册的[桌面 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/native-app)，在账号设置里录入，密钥仅保存在本机钥匙串；可申请哪些权限由 Google 决定。
++- Antigravity：OAuth／Token／本机及 Cockpit Tools 导入、账号切换、配额刷新与提醒、本地会话用量趋势和审计。发布方预配置后，用户直接在浏览器完成 Google 授权，不用填写客户端信息。未配置的版本可打开官方客户端登录，不会自动导入账号。
+ 
+ 截图保留在本机。发送到 MyMemory 的是所选区域识别出的文字；使用「翻译剪贴板」时发送的是剪贴板文字。在线翻译不需要密钥，但受 [MyMemory 匿名额度](https://mymemory.translated.net/doc/usagelimits.php) 限制；避免翻译含密码、验证码或机密的内容。
+ 
+@@ -33,6 +33,12 @@
+ 
+ 正式包沿用本机的 `ZiYong Local Signing` 证书，证书指纹固定在 `src-tauri/tauri.macos.conf.json`。打包前不要用 `APPLE_SIGNING_IDENTITY` 或临时签名覆盖此配置。若该证书不可用，停止发布，不覆盖已安装版本。安装前用 `codesign -d -r- <应用包>` 核对签名要求：Bundle ID 为 `app.wishbox.desktop`，且叶证书指纹与配置一致。
+ 
++### Google 登录发布配置
++
++发布方须为随心百宝注册并获准使用自己的 [Google 桌面 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/native-app)。构建时从发布环境同时注入 `WISHBOX_DIST_GOOGLE_OAUTH_CLIENT_ID` 和 `WISHBOX_DIST_GOOGLE_OAUTH_CLIENT_SECRET`。桌面应用属于公共客户端：只允许放供本应用分发的桌面配置，不得把服务器密钥、账号 Token 或其他应用的凭据打入应用包，也不得将值写入仓库或构建日志。
++
++优先级：运行时自建部署变量 `WISHBOX_GOOGLE_OAUTH_CLIENT_ID` / `WISHBOX_GOOGLE_OAUTH_CLIENT_SECRET`、构建时发布配置、在高级设置保存的自有客户端。切换 OAuth 客户端后，先前基于其他客户端授权的账号可能需要重新授权。发布前须在 Google 确认所需权限范围及实际授权结果，不能用基础 Google 登录成功替代 Antigravity 接入验证。
++
+ ## UI 组件来源
+ 
+ `vendor/sukeyun-vueui-0.1.0-f03168c4.tgz` 是团队 `cloud-en/vueui` 的本地构建快照（包含组件、样式、图标和许可证）。应用通过本地 `vueui` 别名引用整个包，安装时不需要访问私有 npm 源。构建与恢复方法见 [VueUI 更新记录](docs/vueui-update.md)。
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -333,9 +333,25 @@
+   const cb = new Map();
+   const listeners = new Map();
+   const pendingNotices = [];
++  let googleOAuthConfigured = true;
++  let googleOAuthStatusGate = null;
+   window.__fixture = {
+     calls: [],
+     unknown: [],
++    setGoogleOAuthConfigured(value) {
++      googleOAuthConfigured = value;
++    },
++    holdGoogleOAuthStatus() {
++      googleOAuthStatusGate = Promise.withResolvers();
++    },
++    releaseGoogleOAuthStatus(fail = false) {
++      googleOAuthStatusGate.resolve(fail);
++      googleOAuthStatusGate = null;
++    },
++    setAntigravityAppInstalled(value) {
++      agStore.importSources.appInstalled = value;
++      this.fire("antigravity://accounts-updated", null);
++    },
+     postSnaptransNotice(message) {
+       pendingNotices.push(message);
+       this.fire("snaptrans://notice", null);
+@@ -492,8 +508,14 @@
+         }
+         case "antigravity_accounts_snapshot":
+           return structuredClone(agStore);
+-        case "antigravity_oauth_configured":
+-          return false;
++        case "antigravity_oauth_status":
++          if (googleOAuthStatusGate && await googleOAuthStatusGate.promise) {
++            throw "合成的 OAuth 状态读取失败";
++          }
++          return googleOAuthConfigured ? "managed" : "unconfigured";
++        case "antigravity_launch_app":
++        case "antigravity_open_url":
++          return null;
+         case "antigravity_save_settings":
+           Object.assign(agSettings, args.settings);
+           return structuredClone(agSettings);
+@@ -1251,6 +1273,7 @@
+         agAddSection + " button.vui-button",
+         ".ag-drawer-section",
+       );
++    await waitFor(`document.querySelector(${JSON.stringify(agAddSection)})?.textContent.includes("打开浏览器授权")`);
+     await assertInlineDrawerActions(agAddSection, ["打开浏览器授权", "仅生成授权链接"]);
+     const oauthActions = await readDrawerActions();
+     assert.equal(oauthActions.length, 2);
+@@ -1322,17 +1345,24 @@
+ 
+     await key("Escape", "Escape");
+     await waitFor("!document.querySelector(" + JSON.stringify(drawer) + ")");
++    await ev("__fixture.holdGoogleOAuthStatus()");
+     await ev(
+       "document.querySelector('main button[aria-label=\"账号设置\"]').click()",
+     );
++    await waitFor(`!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("后台定时自动刷新")`);
++    const assertNoManualOAuthInputs = async () => {
++      assert.equal(await ev(`document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("保存 OAuth 客户端")`), false);
++    };
++    await assertNoManualOAuthInputs();
++    await ev("__fixture.releaseGoogleOAuthStatus()");
+     await waitFor(
+-      "__fixture.calls.some(([c])=>c==='antigravity_oauth_configured')",
++      `!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("发布方已配置")`,
+     );
+     await assertDrawerFooter(["保存设置"]);
+     assert.equal(await ev(`(() => {
+       const body = document.querySelector(${JSON.stringify(drawerBody)});
+       const labels = [...body.querySelectorAll("button")].map(button => button.textContent.trim());
+-      return labels.includes("保存 OAuth 客户端") && labels.includes("立即探测全部配额");
++      return !labels.includes("保存 OAuth 客户端") && labels.includes("立即探测全部配额");
+     })()`), true);
+     await clickText(drawerFooter + " button", "保存设置");
+     await waitFor(
+@@ -1474,8 +1504,42 @@
+     );
+     await clickText(drawer + " .vui-tabs__item", "Token / JSON");
+     await waitFor('!!document.querySelector("[role=dialog] textarea")');
++    await key("Escape", "Escape");
++    await waitFor('!document.querySelector("[role=dialog]")');
++    await ev("__fixture.setGoogleOAuthConfigured(false); __fixture.setAntigravityAppInstalled(true)");
++    await clickText(".ag-view .vui-tabs__extra button", "添加账号");
++    await waitFor(`!!(${byText})(${JSON.stringify(drawer + " .vui-tabs__item")}, "Google OAuth")`);
++    await clickText(drawer + " .vui-tabs__item", "Google OAuth");
++    await waitFor(`!!document.querySelector(${JSON.stringify(agAddSection)})`);
++    const officialButton = `${agAddSection} button`;
++    await waitFor(`!!(${byText})(${JSON.stringify(officialButton)}, "打开官方 Antigravity")`);
++    await assertInlineDrawerActions(agAddSection, ["打开官方 Antigravity"]);
++    await waitFor(`Math.abs(document.querySelector(${JSON.stringify(drawer)}).getBoundingClientRect().right - innerWidth) < 0.5`);
++    await captureTheme("antigravity-official-login");
++    await clickText(officialButton, "打开官方 Antigravity");
++    await waitFor('__fixture.calls.some(([cmd]) => cmd === "antigravity_launch_app")');
++    assert.equal(await ev('__fixture.calls.some(([cmd]) => cmd === "antigravity_oauth_start" || cmd === "antigravity_import_local_client" || cmd === "antigravity_import_from_cockpit_tools")'), false);
++    assert.equal(await ev(`document.querySelector(${JSON.stringify(agAddSection)})?.textContent.includes("不会把账号添加到随心百宝")`), true);
++    await key("Escape", "Escape");
++    await waitFor('!document.querySelector("[role=dialog]")');
++    await ev("__fixture.setAntigravityAppInstalled(false)");
++    await clickText(".ag-view .vui-tabs__extra button", "添加账号");
++    await waitFor(`!!(${byText})(${JSON.stringify(officialButton)}, "打开官方下载页")`);
++    await clickText(officialButton, "打开官方下载页");
++    await waitFor('__fixture.calls.some(([cmd, args]) => cmd === "antigravity_open_url" && args.url === "https://antigravity.google/download")');
++    assert.equal(await ev('__fixture.calls.filter(([cmd]) => cmd === "antigravity_launch_app").length'), 1);
+     await key("Escape", "Escape");
+     await waitFor('!document.querySelector("[role=dialog]")');
++    await ev("__fixture.holdGoogleOAuthStatus()");
++    await ev(`document.querySelector('main button[aria-label="账号设置"]').click()`);
++    await waitFor(`!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("正在检查")`);
++    await ev("__fixture.releaseGoogleOAuthStatus(true)");
++    await waitFor(`!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("暂时无法读取")`);
++    await assertNoManualOAuthInputs();
++    await key("Escape", "Escape");
++    await waitFor('!document.querySelector("[role=dialog]")');
++    console.log("Antigravity settings hide manual OAuth fields while checking or when status cannot be read PASS");
++    console.log("Unconfigured Antigravity opens only the official app or its download page PASS");
+     console.log(
+       "AG empty state has no duplicate button; toolbar retains all add paths PASS",
+     );
+--- a/src/features/antigravity/AntigravityAddDrawer.vue
++++ b/src/features/antigravity/AntigravityAddDrawer.vue
+@@ -19,8 +19,9 @@
+   LogIn,
+ } from "@lucide/vue";
+ import { onBeforeUnmount, ref, watch } from "vue";
++import { invoke } from "@tauri-apps/api/core";
+ import { useAntigravityStore } from "../../stores/antigravity";
+-import type { AntigravityOAuthSession } from "../../types/antigravity";
++import type { AntigravityOAuthSession, AntigravityOAuthStatus } from "../../types/antigravity";
+ import { extractErrorMessage } from "./format";
+ 
+ const props = defineProps<{
+@@ -35,6 +36,11 @@
+ 
+ const activeTab = ref("oauth");
+ 
++/** 未安装客户端时跳转到 Google 的官方下载页 */
++const officialDownloadUrl = "https://antigravity.google/download";
++const oauthAvailability = ref<"checking" | "ready" | "not-configured" | "unavailable">("checking");
++const launchingOfficialApp = ref(false);
++
+ // ---------- OAuth 状态 ----------
+ const oauthSession = ref<AntigravityOAuthSession | null>(null);
+ const oauthLoading = ref(false);
+@@ -150,6 +156,22 @@
+   }
+ }
+ 
++async function openOfficialApp(): Promise<void> {
++  launchingOfficialApp.value = true;
++  try {
++    const { appInstalled, ideInstalled } = store.importSources;
++    if (appInstalled || ideInstalled) {
++      await store.launchApp();
++    } else {
++      await store.openExternalUrl(officialDownloadUrl);
++    }
++  } catch (err) {
++    Message.error(extractErrorMessage(err));
++  } finally {
++    launchingOfficialApp.value = false;
++  }
++}
++
+ async function handleBulkImport(): Promise<void> {
+   bulkError.value = null;
+   if (!bulkInput.value.trim()) {
+@@ -199,13 +221,25 @@
+ }
+ 
+ watch(
+-  () => props.visible,
+-  (open) => {
++  [() => props.visible, activeTab],
++  ([open, tab], _previous, onCleanup) => {
+     if (!open) {
+       void resetOAuth();
+       bulkError.value = null;
++      return;
+     }
++    if (tab !== "oauth") return;
++
++    let active = true;
++    onCleanup(() => { active = false; });
++    oauthAvailability.value = "checking";
++    void invoke<AntigravityOAuthStatus>("antigravity_oauth_status").then((source) => {
++      if (active) oauthAvailability.value = source === "unconfigured" ? "not-configured" : "ready";
++    }, () => {
++      if (active) oauthAvailability.value = "unavailable";
++    });
+   },
++  { immediate: true },
+ );
+ 
+ onBeforeUnmount(() => {
+@@ -227,15 +261,20 @@
+         <!-- Google OAuth 登录 -->
+         <TabPane value="oauth" label="Google OAuth">
+           <div class="ag-drawer-section">
+-            <p class="ag-drawer-desc">
+-              授权前请在账号设置中配置 Google 桌面 OAuth 客户端。
++            <p v-if="oauthSession || oauthAvailability === 'ready'" class="ag-drawer-desc">
++              在浏览器完成 Google 授权后，账号会添加到随心百宝。
+             </p>
++            <p v-else-if="oauthAvailability === 'checking'" class="ag-drawer-desc" role="status">正在检查 Google 登录…</p>
++            <p v-else class="ag-drawer-desc">
++              {{ oauthAvailability === 'unavailable' ? '暂时无法读取随心百宝的 Google 登录配置。' : '随心百宝的 Google 登录尚未由发布方启用。' }}
++              你可以在官方 Antigravity 登录，不需要填写客户端信息；这不会把账号添加到随心百宝。
++            </p>
+ 
+             <Alert v-if="oauthError" type="error" closable @close="oauthError = null">
+               {{ oauthError }}
+             </Alert>
+ 
+-            <Space v-if="!oauthSession" wrap class="ag-drawer-actions">
++            <Space v-if="!oauthSession && oauthAvailability === 'ready'" wrap class="ag-drawer-actions">
+               <Button
+                 type="primary"
+                 :loading="oauthLoading"
+@@ -253,7 +292,7 @@
+               </Button>
+             </Space>
+ 
+-            <div v-else class="ag-oauth-pending">
++            <div v-else-if="oauthSession" class="ag-oauth-pending">
+               <div class="ag-oauth-pending__head">
+                 <CheckCircle2 :size="18" class="is-accent" />
+                 <div>
+@@ -291,6 +330,12 @@
+                 </div>
+               </div>
+             </div>
++            <Space v-else-if="oauthAvailability !== 'checking'" wrap class="ag-drawer-actions">
++              <Button type="primary" :loading="launchingOfficialApp" @click="openOfficialApp">
++                <template #icon-before><ExternalLink :size="16" /></template>
++                {{ store.importSources.appInstalled || store.importSources.ideInstalled ? '打开官方 Antigravity' : '打开官方下载页' }}
++              </Button>
++            </Space>
+           </div>
+         </TabPane>
+ 
+--- a/src/features/antigravity/AntigravitySettingsDrawer.vue
++++ b/src/features/antigravity/AntigravitySettingsDrawer.vue
+@@ -5,6 +5,7 @@
+ import { FolderOpen, RefreshCw, Sparkles } from "@lucide/vue";
+ import { computed, reactive, ref, watch } from "vue";
+ import { useAntigravityStore } from "../../stores/antigravity";
++import type { AntigravityOAuthStatus } from "../../types/antigravity";
+ import {
+   extractErrorMessage,
+   formatNextAutoRefresh,
+@@ -25,7 +26,7 @@
+ 
+ const clientId = ref("");
+ const clientSecret = ref("");
+-const oauthConfigured = ref(false);
++const oauthSource = ref<AntigravityOAuthStatus | "checking" | "unavailable">("checking");
+ const oauthBusy = ref(false);
+ 
+ async function updateOAuthClient(clear: boolean): Promise<void> {
+@@ -37,7 +38,7 @@
+     });
+     clientId.value = "";
+     clientSecret.value = "";
+-    oauthConfigured.value = await invoke<boolean>("antigravity_oauth_configured");
++    oauthSource.value = await invoke<AntigravityOAuthStatus>("antigravity_oauth_status");
+     Message.success(clear ? "已移除保存的客户端" : "已保存到系统钥匙串");
+   } catch (err) {
+     Message.error(extractErrorMessage(err));
+@@ -50,11 +51,16 @@
+ 
+ watch(
+   visible,
+-  (open) => {
++  (open, _previous, onCleanup) => {
++    oauthSource.value = "checking";
+     if (open) {
+-      void invoke<boolean>("antigravity_oauth_configured").then(value => {
+-        oauthConfigured.value = value;
+-      }).catch((err: unknown) => Message.error(extractErrorMessage(err)));
++      let active = true;
++      onCleanup(() => { active = false; });
++      void invoke<AntigravityOAuthStatus>("antigravity_oauth_status").then(value => {
++        if (active) oauthSource.value = value;
++      }, () => {
++        if (active) oauthSource.value = "unavailable";
++      });
+       const s = store.settings;
+       draft.autoRefreshEnabled = s.autoRefreshEnabled;
+       draft.autoRefreshIntervalMins = s.autoRefreshIntervalMins;
+@@ -209,16 +215,20 @@
+ 
+         <div class="ag-settings-card">
+           <div class="ag-settings-card__head">
+-            <h4>Google 桌面 OAuth</h4>
+-            <Tag size="small" :color="oauthConfigured ? 'green' : 'gray'">{{ oauthConfigured ? "已配置" : "未配置" }}</Tag>
++            <h4>Google 登录（高级）</h4>
++            <Tag size="small" :color="oauthSource === 'managed' || oauthSource === 'custom' ? 'green' : 'gray'">
++              {{ oauthSource === 'managed' ? "发布方已配置" : oauthSource === 'custom' ? "本机已配置" : oauthSource === 'checking' ? "正在检查" : oauthSource === 'unavailable' ? "暂时无法读取" : "未启用" }}
++            </Tag>
+           </div>
+-          <p class="ag-muted-xs">使用你自己注册的桌面客户端。密钥存放于系统钥匙串，不随账号导出。</p>
+-          <FormItem label="客户端 ID"><Input v-model:value="clientId" auto-complete="off" /></FormItem>
+-          <FormItem label="客户端密钥"><InputPassword v-model:value="clientSecret" :max-length="256" :show-generate="false" /></FormItem>
+-          <Space wrap>
+-            <Button :loading="oauthBusy" :disabled="!clientId.trim() || !clientSecret.trim()" @click="updateOAuthClient(false)">保存 OAuth 客户端</Button>
+-            <Button v-if="oauthConfigured" variant="text" tone="error" :disabled="oauthBusy" @click="updateOAuthClient(true)">移除保存的客户端</Button>
+-          </Space>
++          <p class="ag-muted-xs">发布方已配置时无需填写。这里仅供自建部署保存自有客户端，密钥保存在本机钥匙串，不随账号导出。</p>
++          <template v-if="oauthSource === 'custom' || oauthSource === 'unconfigured'">
++            <FormItem label="客户端 ID"><Input v-model:value="clientId" auto-complete="off" /></FormItem>
++            <FormItem label="客户端密钥"><InputPassword v-model:value="clientSecret" :max-length="256" :show-generate="false" /></FormItem>
++            <Space wrap>
++              <Button :loading="oauthBusy" :disabled="!clientId.trim() || !clientSecret.trim()" @click="updateOAuthClient(false)">保存 OAuth 客户端</Button>
++              <Button v-if="oauthSource === 'custom'" variant="text" tone="error" :disabled="oauthBusy" @click="updateOAuthClient(true)">移除本机保存的客户端</Button>
++            </Space>
++          </template>
+         </div>
+ 
+         <!-- 数据目录与快捷维护 -->
+--- a/src-tauri/src/antigravity/oauth_client.rs
++++ b/src-tauri/src/antigravity/oauth_client.rs
+@@ -1,10 +1,19 @@
+-//! 独立管理用户提供的 Google 桌面 OAuth 客户端；密钥只在后端和系统钥匙串之间流动。
++//! 管理随心百宝发布方配置或本机自建的 Google 桌面 OAuth 客户端。
+ 
+ use serde::{Deserialize, Serialize};
+ 
+ const SERVICE: &str = "app.wishbox.desktop.antigravity";
+ const ENTRY: &str = "google-desktop-oauth";
+ 
++/// 登录配置来源，前端只接收状态，不接收客户端凭据
++#[derive(Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum GoogleOAuthStatus {
++    Managed,
++    Custom,
++    Unconfigured,
++}
++
+ #[derive(Clone, Deserialize, Serialize)]
+ pub(super) struct GoogleOAuthClient {
+     pub(super) id: String,
+@@ -12,36 +21,49 @@
+ }
+ 
+ impl GoogleOAuthClient {
+-    /// 优先使用显式部署配置，否则读取本应用的钥匙串项。
++    /// 优先使用部署配置，再用发行包预配置，最后读取本应用的钥匙串
+     pub(super) fn load() -> Result<Self, String> {
+-        if let Ok(id) = std::env::var("WISHBOX_GOOGLE_OAUTH_CLIENT_ID") {
+-            let secret = std::env::var("WISHBOX_GOOGLE_OAUTH_CLIENT_SECRET")
+-                .map_err(|_| "Google 桌面 OAuth 配置不完整".to_string())?;
+-            return Self::validate(&id, &secret);
++        Self::find()?
++            .map(|(client, _)| client)
++            .ok_or_else(|| "随心百宝的 Google 登录尚未由发布方启用".to_string())
++    }
++
++    pub(super) fn status() -> Result<GoogleOAuthStatus, String> {
++        Ok(Self::find()?
++            .map(|(_, source)| source)
++            .unwrap_or(GoogleOAuthStatus::Unconfigured))
++    }
++
++    fn find() -> Result<Option<(Self, GoogleOAuthStatus)>, String> {
++        let id = std::env::var("WISHBOX_GOOGLE_OAUTH_CLIENT_ID").ok();
++        let secret = std::env::var("WISHBOX_GOOGLE_OAUTH_CLIENT_SECRET").ok();
++        if let Some(client) = Self::deployed_pair(id.as_deref(), secret.as_deref())? {
++            return Ok(Some((client, GoogleOAuthStatus::Managed)));
+         }
++        if let Some(client) = Self::deployed_pair(
++            option_env!("WISHBOX_DIST_GOOGLE_OAUTH_CLIENT_ID"),
++            option_env!("WISHBOX_DIST_GOOGLE_OAUTH_CLIENT_SECRET"),
++        )? {
++            return Ok(Some((client, GoogleOAuthStatus::Managed)));
++        }
+         match entry()?.get_password() {
+-            Ok(value) => serde_json::from_str::<Self>(&value)
+-                .map_err(|_| "无法读取保存的 Google OAuth 客户端，请重新设置".to_string()),
+-            Err(keyring::Error::NoEntry) => {
+-                Err("请先在 Antigravity 账号设置中配置自己的 Google 桌面 OAuth 客户端".into())
++            Ok(value) => {
++                let saved = serde_json::from_str::<Self>(&value)
++                    .map_err(|_| "无法读取保存的 Google OAuth 客户端".to_string())?;
++                let client = Self::validate(&saved.id, &saved.secret)?;
++                Ok(Some((client, GoogleOAuthStatus::Custom)))
+             }
++            Err(keyring::Error::NoEntry) => Ok(None),
+             Err(_) => Err("无法读取系统钥匙串中的 Google OAuth 客户端".into()),
+         }
+     }
+ 
+-    pub(super) fn configured() -> Result<bool, String> {
+-        if let Ok(id) = std::env::var("WISHBOX_GOOGLE_OAUTH_CLIENT_ID") {
+-            return Ok(Self::validate(
+-                &id,
+-                &std::env::var("WISHBOX_GOOGLE_OAUTH_CLIENT_SECRET").unwrap_or_default(),
+-            )
+-            .is_ok());
++    fn deployed_pair(id: Option<&str>, secret: Option<&str>) -> Result<Option<Self>, String> {
++        match (id, secret) {
++            (None, None) => Ok(None),
++            (Some(id), Some(secret)) => Self::validate(id, secret).map(Some),
++            _ => Err("随心百宝的 Google 登录部署配置不完整".into()),
+         }
+-        match entry()?.get_password() {
+-            Ok(value) => Ok(serde_json::from_str::<Self>(&value).is_ok()),
+-            Err(keyring::Error::NoEntry) => Ok(false),
+-            Err(_) => Err("无法读取系统钥匙串中的 Google OAuth 客户端".into()),
+-        }
+     }
+ 
+     /// 每次保存都校验完整的客户端配置，读回值仅用于核对，不返回到前端。
+@@ -100,6 +122,28 @@
+     use super::*;
+ 
+     #[test]
++    fn deployment_is_optional_but_needs_a_complete_pair() {
++        assert!(
++            GoogleOAuthClient::deployed_pair(None, None)
++                .unwrap()
++                .is_none()
++        );
++        assert!(GoogleOAuthClient::deployed_pair(None, Some("test_fixture-1")).is_err());
++        assert!(
++            GoogleOAuthClient::deployed_pair(Some("000-demo.apps.googleusercontent.com"), None)
++                .is_err()
++        );
++        assert!(
++            GoogleOAuthClient::deployed_pair(
++                Some("000-demo.apps.googleusercontent.com"),
++                Some("test_fixture-1"),
++            )
++            .unwrap()
++            .is_some()
++        );
++    }
++
++    #[test]
+     fn requires_a_google_desktop_client_shape() {
+         assert!(
+             GoogleOAuthClient::validate("000-demo.apps.googleusercontent.com", "test_fixture-1")
+--- a/src-tauri/src/antigravity/commands.rs
++++ b/src-tauri/src/antigravity/commands.rs
+@@ -14,10 +14,10 @@
+ };
+ use super::{oauth, quota, runtime, store, switch, token_usage};
+ 
+-/// 返回是否已有 OAuth 客户端，不读回任何凭据到页面。
++/// 返回 Google 登录的配置来源，不读回任何凭据到页面
+ #[tauri::command]
+-pub async fn antigravity_oauth_configured() -> Result<bool, String> {
+-    tokio::task::spawn_blocking(super::oauth_client::GoogleOAuthClient::configured)
++pub async fn antigravity_oauth_status() -> Result<super::oauth_client::GoogleOAuthStatus, String> {
++    tokio::task::spawn_blocking(super::oauth_client::GoogleOAuthClient::status)
+         .await
+         .map_err(|_| "读取 Google OAuth 设置失败".to_string())?
+ }
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -443,7 +443,7 @@
+                 antigravity::commands::antigravity_save_settings,
+                 antigravity::commands::antigravity_clear_events,
+                 antigravity::commands::antigravity_open_data_dir,
+-                antigravity::commands::antigravity_oauth_configured,
++                antigravity::commands::antigravity_oauth_status,
+                 antigravity::commands::antigravity_set_oauth_client,
+                 antigravity::commands::antigravity_clear_oauth_client,
+                 antigravity::commands::antigravity_oauth_start,
+--- a/src/types/antigravity.ts
++++ b/src/types/antigravity.ts
+@@ -125,7 +125,10 @@
+   dataDir: string;
+ }
+ 
+-/** Google OAuth 授权会话 */
++/** Google 登录的配置来源，不包含客户端凭据 */
++export type AntigravityOAuthStatus = "managed" | "custom" | "unconfigured";
++
++/** 本次浏览器授权的地址和本机回调会话 */
+ export interface AntigravityOAuthSession {
+   loginId: string;
+   authUrl: string;
+--- a/src-tauri/src/antigravity/oauth.rs
++++ b/src-tauri/src/antigravity/oauth.rs
+@@ -23,7 +23,7 @@
+ const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
+ const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+ const DEFAULT_OAUTH_CLIENT_KEY: &str = "antigravity_enterprise";
+-const NATIVE_OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
++const OAUTH_USER_AGENT: &str = concat!("Wishbox/", env!("CARGO_PKG_VERSION"));
+ const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
+ 
+ const OAUTH_CALLBACK_PATH: &str = "/oauth-callback";
+@@ -146,7 +146,7 @@
+ 
+     let response = client
+         .post(TOKEN_URL)
+-        .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
++        .header(reqwest::header::USER_AGENT, OAUTH_USER_AGENT)
+         .form(&params)
+         .send()
+         .await
+@@ -189,7 +189,7 @@
+     for attempt in 0..2 {
+         let response = client
+             .post(TOKEN_URL)
+-            .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
++            .header(reqwest::header::USER_AGENT, OAUTH_USER_AGENT)
+             .form(&params)
+             .send()
+             .await

@@ -1,0 +1,216 @@
+--- a/src/features/accounts/AccountAddDrawer.vue
++++ b/src/features/accounts/AccountAddDrawer.vue
+@@ -52,7 +52,7 @@
+ </script>
+ 
+ <template>
+-  <Drawer v-model:visible="visible" :title="controller.reauthProfile ? '重新授权账号' : '添加账号'" :width="'min(660px, 100vw)'" unmount-on-close :mask-closable="false" :closable="login.state !== 'exchanging'" :esc-to-close="login.state !== 'exchanging'">
++  <Drawer v-model:visible="visible" :title="controller.reauthProfile ? '重新授权账号' : '添加账号'" :footer="false" :width="'min(660px, 100vw)'" unmount-on-close :mask-closable="false" :closable="login.state !== 'exchanging'" :esc-to-close="login.state !== 'exchanging'">
+     <Tabs v-model:active-name="tab">
+       <TabPane value="oauth" label="OAuth 登录" :disabled="login.state === 'exchanging'" /><TabPane value="json" label="Token / JSON" :disabled="login.state === 'exchanging'" /><TabPane value="api" label="API Key" :disabled="login.state === 'exchanging'" /><TabPane value="import" label="导入账号" :disabled="login.state === 'exchanging'" />
+     </Tabs>
+@@ -65,7 +65,9 @@
+         <template v-if="login.session">
+           <FormItem label="授权链接" class="accounts-block"><Input :value="login.session.authUrl" read-only /><Space><Button @click="login.copyUrl">复制</Button><Button @click="login.openUrl">重新打开</Button></Space></FormItem>
+           <FormItem label="手动回调"><div class="accounts-inline"><Input v-model:value="login.callback" placeholder="无法自动返回时粘贴完整回调地址" /><Button :disabled="!login.callback.trim() || login.state === 'exchanging'" @click="login.submitCallback">提交回调</Button></div></FormItem>
++          <Space><Button v-if="login.state === 'error'" type="primary" @click="login.complete()">重试交换</Button><Button :disabled="login.state === 'exchanging'" @click="login.cancel">取消授权</Button></Space>
+         </template>
++        <Space v-else><Button type="primary" :loading="login.state === 'starting'" @click="login.start()">开始 OAuth 登录</Button><Button :disabled="login.state === 'starting'" @click="login.start(false)">仅获取授权链接</Button></Space>
+         <Collapse class="accounts-block"><CollapseItem title="CLI 登录回退" value="cli"><p class="accounts-muted">原生授权不可用时，通过官方 CLI 登录，完成后导入当前账号</p><Space><Button :disabled="controller.busy" @click="startCli">打开 CLI 登录</Button><Button :disabled="controller.busy" @click="add('import')">登录完成，导入当前账号</Button></Space></CollapseItem></Collapse>
+       </template>
+       <template v-else-if="tab === 'json'">
+@@ -76,34 +78,19 @@
+           <span class="accounts-muted">{{ jsonImport.fileName || '也可以直接粘贴下方 JSON' }}</span>
+         </div>
+         <FormItem label="账号 JSON"><CodeEditor v-model="jsonImport.text" language="json" label="账号 JSON" /></FormItem>
++        <Button type="primary" :disabled="!jsonImport.text.trim() || controller.busy || jsonImport.reading" :loading="controller.busy" @click="jsonImport.importJson">导入账号</Button>
+       </template>
+       <template v-else-if="tab === 'api'">
+         <div class="accounts-preset"><strong>OpenCode Zen 预设</strong><div class="accounts-inline"><Select v-model:value="zenModel" :options="OPENCODE_ZEN_FREE_MODELS.map(m => ({ value: m.id, label: m.name }))" /><Button @click="Object.assign(api, { model: zenModel, apiKey: 'public', alias: `OpenCode Zen / ${zenModel}`, baseUrl: OPENCODE_ZEN_BASE_URL, wireApi: 'chat_completions' })">应用预设</Button></div></div>
+         <FormItem label="模型" required><Input v-model:value="api.model" placeholder="模型名称" /></FormItem><FormItem label="API Key" required><InputPassword v-model:value="api.apiKey" auto-complete="off" :show-generate="false" :max-length="4096" /></FormItem><FormItem label="账号别名"><Input v-model:value="api.alias" placeholder="留空时使用模型名" /></FormItem>
+         <Collapse><CollapseItem title="高级设置" value="advanced"><FormItem label="Provider ID"><Input v-model:value="api.providerId" placeholder="留空自动生成" /></FormItem><FormItem label="Base URL"><Input v-model:value="api.baseUrl" placeholder="https://api.openai.com/v1" /></FormItem><FormItem label="协议"><Select v-model:value="api.wireApi" :options="protocols" /></FormItem></CollapseItem></Collapse>
++        <Button type="primary" :disabled="!api.model.trim() || !api.apiKey.trim() || controller.busy" @click="add('api')">添加 API 账号</Button>
+       </template>
+       <template v-else>
+         <p class="accounts-muted">导入当前 Codex 登录，或读取原 CodexSwitcher 已保存的账号。原软件数据保持不变。</p>
+         <FormItem label="Codex 目录"><div class="accounts-inline"><Input :value="controller.store?.settings.codexHome || '~/.codex'" read-only /><Button @click="selectHome">选择目录</Button></div></FormItem>
++        <Space wrap><Button type="primary" :disabled="controller.busy" @click="add('import')">导入当前登录</Button><Button :disabled="controller.busy" @click="add('switcher')">导入 CodexSwitcher 账号</Button></Space>
+       </template>
+     </Form>
+-    <template #footer>
+-      <template v-if="tab === 'oauth'">
+-        <template v-if="login.session">
+-          <Button v-if="login.state === 'error'" type="primary" @click="login.complete()">重试交换</Button>
+-          <Button :disabled="login.state === 'exchanging'" @click="login.cancel">取消授权</Button>
+-        </template>
+-        <template v-else>
+-          <Button type="primary" :loading="login.state === 'starting'" @click="login.start()">开始 OAuth 登录</Button>
+-          <Button :disabled="login.state === 'starting'" @click="login.start(false)">仅获取授权链接</Button>
+-        </template>
+-      </template>
+-      <Button v-else-if="tab === 'json'" type="primary" :disabled="!jsonImport.text.trim() || controller.busy || jsonImport.reading" :loading="controller.busy" @click="jsonImport.importJson">导入账号</Button>
+-      <Button v-else-if="tab === 'api'" type="primary" :disabled="!api.model.trim() || !api.apiKey.trim() || controller.busy" @click="add('api')">添加 API 账号</Button>
+-      <template v-else>
+-        <Button type="primary" :disabled="controller.busy" @click="add('import')">导入当前登录</Button>
+-        <Button :disabled="controller.busy" @click="add('switcher')">导入 CodexSwitcher 账号</Button>
+-      </template>
+-    </template>
+   </Drawer>
+ </template>
+--- a/src/features/antigravity/AntigravityAddDrawer.vue
++++ b/src/features/antigravity/AntigravityAddDrawer.vue
+@@ -235,7 +235,25 @@
+               {{ oauthError }}
+             </Alert>
+ 
+-            <div v-if="oauthSession" class="ag-oauth-pending">
++            <Space v-if="!oauthSession" wrap class="ag-drawer-actions">
++              <Button
++                type="primary"
++                :loading="oauthLoading"
++                @click="handleStartOAuth(true)"
++              >
++                <template #icon-before><LogIn :size="16" /></template>
++                打开浏览器授权
++              </Button>
++              <Button
++                variant="soft" tone="neutral"
++                :loading="oauthLoading"
++                @click="handleStartOAuth(false)"
++              >
++                仅生成授权链接
++              </Button>
++            </Space>
++
++            <div v-else class="ag-oauth-pending">
+               <div class="ag-oauth-pending__head">
+                 <CheckCircle2 :size="18" class="is-accent" />
+                 <div>
+@@ -253,6 +271,9 @@
+                   <template #icon-before><Copy :size="13" /></template>
+                   复制授权链接
+                 </Button>
++                <Button variant="text" tone="neutral" size="small" @click="resetOAuth">
++                  取消
++                </Button>
+               </Space>
+ 
+               <div class="ag-oauth-fallback">
+@@ -287,6 +308,14 @@
+               style="width: 100%; min-width: 0"
+               placeholder='示例：&#10;1//0gxxxxxxxxxxxx&#10;或 JSON 数组：[{"refresh_token":"1//0g...","notes":"主力号","tags":["Pro"]}]'
+             />
++            <Button
++              type="primary"
++              :loading="bulkLoading"
++              @click="handleBulkImport"
++            >
++              <template #icon-before><KeyRound :size="15" /></template>
++              校验并导入账号
++            </Button>
+           </div>
+         </TabPane>
+ 
+@@ -338,19 +367,5 @@
+         </TabPane>
+       </Tabs>
+     </div>
+-    <template v-if="activeTab !== 'migrate'" #footer>
+-      <Button v-if="activeTab === 'token'" type="primary" :loading="bulkLoading" @click="handleBulkImport">
+-        <template #icon-before><KeyRound :size="15" /></template>
+-        校验并导入账号
+-      </Button>
+-      <Button v-else-if="oauthSession" @click="resetOAuth">取消授权</Button>
+-      <template v-else>
+-        <Button type="primary" :loading="oauthLoading" @click="handleStartOAuth(true)">
+-          <template #icon-before><LogIn :size="16" /></template>
+-          打开浏览器授权
+-        </Button>
+-        <Button variant="soft" tone="neutral" :loading="oauthLoading" @click="handleStartOAuth(false)">仅生成授权链接</Button>
+-      </template>
+-    </template>
+   </Drawer>
+ </template>
+--- a/scripts/check-account-ui.mjs
++++ b/scripts/check-account-ui.mjs
+@@ -756,6 +756,16 @@
+   const drawer = '[role="dialog"]';
+   const drawerFooter = drawer + " .vui-drawer-footer";
+   const drawerBody = drawer + " .vui-drawer-body";
++  async function assertInlineDrawerActions(section, expected) {
++    const actual = await ev(`(() => {
++      const expected = ${JSON.stringify(expected)};
++      const labels = [...document.querySelectorAll(${JSON.stringify(section + " button")})]
++        .map(button => button.textContent.trim())
++        .filter(label => expected.includes(label));
++      return { labels, hasFooter: !!document.querySelector(${JSON.stringify(drawerFooter)}) };
++    })()`);
++    assert.deepEqual(actual, { labels: expected, hasFooter: false });
++  }
+   async function assertDrawerFooter(expected) {
+     const actual = await ev(`(() => {
+       const footer = document.querySelector(${JSON.stringify(drawerFooter)});
+@@ -1069,7 +1079,11 @@
+     );
+     await clickText("main button", "添加账号");
+     await waitFor("!!document.querySelector(" + JSON.stringify(drawer) + ")");
+-    await assertDrawerFooter(["开始 OAuth 登录", "仅获取授权链接"]);
++    await mode("dark");
++    await captureTheme("codex-add-oauth");
++    await mode("light");
++    const codexAddForm = drawerBody + " form";
++    await assertInlineDrawerActions(codexAddForm, ["开始 OAuth 登录", "仅获取授权链接"]);
+     await assertVueUiFieldFocus(drawer + " input.vui-input");
+     const globalOutline = await ev(`[...document.styleSheets].some(sheet =>
+       [...sheet.cssRules].some(rule =>
+@@ -1087,18 +1101,19 @@
+     );
+     await clickText(drawer + " .vui-tabs__item", "Token / JSON");
+     await waitFor('document.body.innerText.includes("选择 JSON 文件")');
+-    await assertDrawerFooter(["导入账号"]);
++    await assertInlineDrawerActions(codexAddForm, ["导入账号"]);
+     await clickText(drawer + " .vui-tabs__item", "导入账号");
+-    await assertDrawerFooter(["导入当前登录", "导入 CodexSwitcher 账号"]);
++    await assertInlineDrawerActions(codexAddForm, ["导入当前登录", "导入 CodexSwitcher 账号"]);
+     await clickText(drawer + " .vui-tabs__item", "API Key");
+     await waitFor(
+       "!!document.querySelector('input[placeholder=\"模型名称\"]')",
+     );
+-    await assertDrawerFooter(["添加 API 账号"]);
++    await assertInlineDrawerActions(codexAddForm, ["添加 API 账号"]);
++    console.log("Codex add drawer actions stay with their active tab content PASS");
+     await assertVueUiFieldFocus(drawer + " input[type=password]");
+     await input('input[placeholder="模型名称"]', "review-model");
+     await input(drawer + " input[type=password]", "fixture-not-a-real-api-key");
+-    await clickText(drawerFooter + " button", "添加 API 账号");
++    await clickText(codexAddForm + " button", "添加 API 账号");
+     await waitFor(
+       "__fixture.calls.some(([c,a])=>c==='accounts_add_api_profile'&&a.model==='review-model')",
+     );
+@@ -1230,12 +1245,13 @@
+     );
+     await clickText("main button", "添加账号");
+     await waitFor("!!document.querySelector(" + JSON.stringify(drawer) + ")");
++    const agAddSection = drawerBody + " .ag-drawer-section";
+     const readDrawerActions = () =>
+       readActionGeometry(
+-        drawerFooter + " button.vui-button",
+-        ".vui-drawer-footer",
++        agAddSection + " button.vui-button",
++        ".ag-drawer-section",
+       );
+-    await assertDrawerFooter(["打开浏览器授权", "仅生成授权链接"]);
++    await assertInlineDrawerActions(agAddSection, ["打开浏览器授权", "仅生成授权链接"]);
+     const oauthActions = await readDrawerActions();
+     assert.equal(oauthActions.length, 2);
+     for (const action of oauthActions) {
+@@ -1253,7 +1269,8 @@
+       "!!document.querySelector(" + JSON.stringify(drawer + " textarea") + ")",
+     );
+     await assertVueUiFieldFocus(drawer + " textarea");
+-    await assertDrawerFooter(["校验并导入账号"]);
++    await assertInlineDrawerActions(agAddSection, ["校验并导入账号"]);
++    console.log("Antigravity add drawer actions stay next to their OAuth and Token content PASS");
+     const [bulkAction] = await readDrawerActions();
+     assert.ok(
+       bulkAction.width < bulkAction.areaWidth - 16,

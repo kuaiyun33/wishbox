@@ -1,0 +1,89 @@
+/* 截图翻译页 v2 快捷键行：组合键与「点击录制」同一种胶囊——22 高、最小宽 22、内边距 0 6、圆角 6、--app-fill 底、12/500（规范 §3.5） */
+.snaptrans-hotkey__trigger,
+.snaptrans-hotkey__recording {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 3px;
+  font: inherit;
+  background: none;
+  border: 0;
+  border-radius: var(--app-radius-md);
+  cursor: pointer;
+}
+
+.snaptrans-hotkey__trigger:hover:not(:disabled) {
+  background: var(--app-hover);
+}
+
+.snaptrans-hotkey__trigger:focus,
+.snaptrans-hotkey__recording:focus {
+  outline: none;
+}
+
+.snaptrans-hotkey__trigger:focus-visible,
+.snaptrans-hotkey__recording:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 1px;
+}
+
+.snaptrans-hotkey__trigger--busy {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.snaptrans-hotkey__cap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: var(--app-keycap-size);
+  height: var(--app-keycap-size);
+  padding: 0 6px;
+  color: var(--app-text);
+  font-size: var(--vui-font-size-s);
+  line-height: 1;
+  white-space: nowrap;
+  background: var(--app-fill);
+  border-radius: var(--app-radius-sm);
+}
+
+.snaptrans-hotkey__cap--combo {
+  /* 修饰符号之间留一点距离，「⇧⌘2」不挤成一团 */
+  letter-spacing: var(--vui-letter-spacing-loose);
+}
+
+.snaptrans-hotkey__cap--empty {
+  color: var(--app-text-2);
+}
+
+.snaptrans-hotkey__note {
+  color: var(--app-text-3);
+  font-size: var(--vui-font-size-s);
+}
+
+.snaptrans-hotkey__recording {
+  height: calc(var(--app-keycap-size) + 6px);
+  padding: 0 8px;
+  color: var(--app-accent-text);
+  font-size: var(--vui-font-size-s);
+  background: var(--app-accent-soft);
+}
+
+.snaptrans-hotkey .snaptrans-hotkey__more.arco-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--app-text-2);
+  border-radius: var(--app-radius-sm);
+}
+
+.snaptrans-hotkey .snaptrans-hotkey__more.arco-btn:hover {
+  color: var(--app-text);
+  background: var(--app-hover);
+}
+
+.snaptrans-hotkey__error {
+  margin: 0;
+}

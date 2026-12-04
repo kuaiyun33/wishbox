@@ -1,0 +1,35 @@
+/* 主窗口采用 VueUI 默认滚动条颜色；固定深色的截图语言菜单单独保证可读性。 */
+.snap-lang-popover {
+  --app-native-scrollbar: color-mix(in srgb, var(--vui-theme-neutral-3) 24%, transparent);
+  --app-native-scrollbar-active: color-mix(in srgb, var(--vui-theme-neutral-3) 42%, transparent);
+}
+
+/* WKWebView：保留原生拖动和滚轮，仅绘制圆角滑块，不显示轨道。 */
+:where(*)::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+:where(*)::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--app-native-scrollbar, var(--vui-color-fill-scrollbar)) padding-box;
+}
+
+:where(*)::-webkit-scrollbar-thumb:hover,
+:where(*)::-webkit-scrollbar-thumb:active {
+  background-color: var(--app-native-scrollbar-active, var(--vui-color-fill-scrollbar-active));
+}
+
+:where(*)::-webkit-scrollbar-track,
+:where(*)::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 没有 WebKit 伪元素的浏览器回退到标准滚动条属性。 */
+@supports not selector(::-webkit-scrollbar) {
+  :where(*) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--app-native-scrollbar, var(--vui-color-fill-scrollbar)) transparent;
+  }
+}

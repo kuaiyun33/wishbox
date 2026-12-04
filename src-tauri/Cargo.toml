@@ -1,0 +1,78 @@
+[package]
+name = "wishbox"
+version = "0.1.0"
+description = "随心百宝"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "wishbox_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aes-gcm = "0.10"
+argon2 = "0.5"
+chrono = { version = "0.4", features = ["serde"] }
+fs2 = "0.4"
+keyring = "2.3"
+rand = "0.8"
+rusqlite = { version = "0.31", features = ["bundled"] }
+tiny_http = "0.12"
+toml_edit = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+urlencoding = "2"
+zstd = "0.13"
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+walkdir = "2.5.0"
+
+anyhow = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["time", "sync", "macros", "rt-multi-thread", "net", "io-util"] }
+dirs = "7"
+regex = "1"
+libc = "0.2"
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+base64 = "0.23.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "multipart", "socks"] }
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-app-kit = { version = "0.3.2", features = ["objc2-uniform-type-identifiers"] }
+tauri-plugin-window-state = "2.5.0"
+tauri-plugin-dialog = "2.8.3"
+tauri-plugin-notification = "=2.3.3"
+objc2-vision = "0.3.2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+tauri-plugin-global-shortcut = "2.4.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+security-framework = { version = "3.7.0", default-features = false }
+core-foundation = "0.10.1"
+plist = "1.10.1"
+objc2-uniform-type-identifiers = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-screen-capture-kit = "0.3.2"
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVSpeechSynthesis"] }
+
+[dev-dependencies]
+tempfile = "3"

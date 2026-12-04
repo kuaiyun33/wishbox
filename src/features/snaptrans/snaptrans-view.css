@@ -1,0 +1,7 @@
+.capture-permission__details {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.capture-permission__details > :last-child { flex-shrink: 0; }

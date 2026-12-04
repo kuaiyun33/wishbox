@@ -1,0 +1,667 @@
+{
+  "native": true,
+  "rows": [
+    {
+      "path": "/settings",
+      "start": 787,
+      "ready": 55,
+      "painted": 509,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 1296,
+      "ready": 10,
+      "painted": 521,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 1817,
+      "ready": 5,
+      "painted": 498,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 2315,
+      "ready": 9,
+      "painted": 509,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 2824,
+      "ready": 5,
+      "painted": 506,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 3330,
+      "ready": 8,
+      "painted": 517,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 3847,
+      "ready": 5,
+      "painted": 502,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 4349,
+      "ready": 8,
+      "painted": 517,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 4866,
+      "ready": 5,
+      "painted": 514,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 5380,
+      "ready": 8,
+      "painted": 507,
+      "reused": false,
+      "nodes": 256
+    },
+    {
+      "path": "/settings",
+      "start": 5887,
+      "ready": 5,
+      "painted": 509,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 6396,
+      "ready": 9,
+      "painted": 512,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 6908,
+      "ready": 5,
+      "painted": 505,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 7413,
+      "ready": 8,
+      "painted": 536,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 7949,
+      "ready": 4,
+      "painted": 498.0000000000018,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 8447.000000000002,
+      "ready": 7.999999999998181,
+      "painted": 528.9999999999982,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 8976,
+      "ready": 5,
+      "painted": 504,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 9480,
+      "ready": 8,
+      "painted": 519,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 9999,
+      "ready": 6,
+      "painted": 499,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 10498,
+      "ready": 8,
+      "painted": 509,
+      "reused": false,
+      "nodes": 254
+    },
+    {
+      "path": "/settings",
+      "start": 11007,
+      "ready": 6,
+      "painted": 506,
+      "reused": false,
+      "nodes": 70
+    },
+    {
+      "path": "/snaptrans",
+      "start": 11513,
+      "ready": 9,
+      "painted": 527.0000000000018,
+      "reused": false,
+      "nodes": 254
+    }
+  ],
+  "calls": [
+    {
+      "cmd": "snaptrans_permission",
+      "start": 171,
+      "ms": 84
+    },
+    {
+      "cmd": "settings_load",
+      "start": 250,
+      "ms": 496
+    },
+    {
+      "cmd": "settings_load",
+      "start": 796,
+      "ms": 498
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 1301,
+      "ms": 11
+    },
+    {
+      "cmd": "settings_load",
+      "start": 1317,
+      "ms": 504
+    },
+    {
+      "cmd": "settings_load",
+      "start": 1819,
+      "ms": 495
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 2319,
+      "ms": 14
+    },
+    {
+      "cmd": "settings_load",
+      "start": 2332,
+      "ms": 497
+    },
+    {
+      "cmd": "settings_load",
+      "start": 2827,
+      "ms": 497.00000000000045
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 3333,
+      "ms": 13
+    },
+    {
+      "cmd": "settings_load",
+      "start": 3347,
+      "ms": 504
+    },
+    {
+      "cmd": "settings_load",
+      "start": 3849,
+      "ms": 498
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 4352,
+      "ms": 17
+    },
+    {
+      "cmd": "settings_load",
+      "start": 4368,
+      "ms": 503
+    },
+    {
+      "cmd": "settings_load",
+      "start": 4868,
+      "ms": 506.0000000000009
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 5383,
+      "ms": 508
+    },
+    {
+      "cmd": "settings_load",
+      "start": 5397,
+      "ms": 495
+    },
+    {
+      "cmd": "settings_load",
+      "start": 5889,
+      "ms": 504
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 6400,
+      "ms": 15
+    },
+    {
+      "cmd": "settings_load",
+      "start": 6414,
+      "ms": 499
+    },
+    {
+      "cmd": "settings_load",
+      "start": 6911.000000000001,
+      "ms": 497.9999999999991
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 7416,
+      "ms": 15
+    },
+    {
+      "cmd": "settings_load",
+      "start": 7431,
+      "ms": 522
+    },
+    {
+      "cmd": "settings_load",
+      "start": 7951.000000000001,
+      "ms": 493.9999999999991
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 8450,
+      "ms": 14
+    },
+    {
+      "cmd": "settings_load",
+      "start": 8464,
+      "ms": 516
+    },
+    {
+      "cmd": "settings_load",
+      "start": 8978,
+      "ms": 498
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 9483,
+      "ms": 15
+    },
+    {
+      "cmd": "settings_load",
+      "start": 9497,
+      "ms": 508
+    },
+    {
+      "cmd": "settings_load",
+      "start": 10002,
+      "ms": 495
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 10502,
+      "ms": 13
+    },
+    {
+      "cmd": "settings_load",
+      "start": 10514,
+      "ms": 498
+    },
+    {
+      "cmd": "settings_load",
+      "start": 11010,
+      "ms": 502
+    },
+    {
+      "cmd": "snaptrans_permission",
+      "start": 11517,
+      "ms": 13
+    },
+    {
+      "cmd": "settings_load",
+      "start": 11530,
+      "ms": 510.0000000000018
+    }
+  ],
+  "errors": [],
+  "framesMs": [
+    {
+      "time": 159,
+      "gap": 133
+    },
+    {
+      "time": 250,
+      "gap": 91
+    },
+    {
+      "time": 745,
+      "gap": 495
+    },
+    {
+      "time": 766,
+      "gap": 21
+    },
+    {
+      "time": 787,
+      "gap": 21
+    },
+    {
+      "time": 841,
+      "gap": 54
+    },
+    {
+      "time": 1294,
+      "gap": 453
+    },
+    {
+      "time": 1296,
+      "gap": 2
+    },
+    {
+      "time": 1317,
+      "gap": 21
+    },
+    {
+      "time": 1816,
+      "gap": 499
+    },
+    {
+      "time": 2313,
+      "gap": 497
+    },
+    {
+      "time": 2315,
+      "gap": 2
+    },
+    {
+      "time": 2332,
+      "gap": 17
+    },
+    {
+      "time": 2824,
+      "gap": 492
+    },
+    {
+      "time": 3324,
+      "gap": 500
+    },
+    {
+      "time": 3330,
+      "gap": 6
+    },
+    {
+      "time": 3347,
+      "gap": 17
+    },
+    {
+      "time": 3847,
+      "gap": 500
+    },
+    {
+      "time": 4347,
+      "gap": 500
+    },
+    {
+      "time": 4349,
+      "gap": 2
+    },
+    {
+      "time": 4368,
+      "gap": 19
+    },
+    {
+      "time": 4866,
+      "gap": 498
+    },
+    {
+      "time": 5373,
+      "gap": 507
+    },
+    {
+      "time": 5380,
+      "gap": 7
+    },
+    {
+      "time": 5397,
+      "gap": 17
+    },
+    {
+      "time": 5887,
+      "gap": 490
+    },
+    {
+      "time": 6393,
+      "gap": 506
+    },
+    {
+      "time": 6396,
+      "gap": 3
+    },
+    {
+      "time": 6414,
+      "gap": 18
+    },
+    {
+      "time": 6908,
+      "gap": 494
+    },
+    {
+      "time": 7409,
+      "gap": 501
+    },
+    {
+      "time": 7413,
+      "gap": 4
+    },
+    {
+      "time": 7431,
+      "gap": 18
+    },
+    {
+      "time": 7948,
+      "gap": 517
+    },
+    {
+      "time": 8445,
+      "gap": 497
+    },
+    {
+      "time": 8447,
+      "gap": 2
+    },
+    {
+      "time": 8464,
+      "gap": 17
+    },
+    {
+      "time": 8976,
+      "gap": 512
+    },
+    {
+      "time": 9476,
+      "gap": 500
+    },
+    {
+      "time": 9480,
+      "gap": 4
+    },
+    {
+      "time": 9497,
+      "gap": 17
+    },
+    {
+      "time": 9999,
+      "gap": 502
+    },
+    {
+      "time": 10496,
+      "gap": 497
+    },
+    {
+      "time": 10498,
+      "gap": 2
+    },
+    {
+      "time": 10514,
+      "gap": 16
+    },
+    {
+      "time": 11007,
+      "gap": 493
+    },
+    {
+      "time": 11511,
+      "gap": 504
+    },
+    {
+      "time": 11513,
+      "gap": 2
+    },
+    {
+      "time": 11530,
+      "gap": 17
+    },
+    {
+      "time": 12040,
+      "gap": 510
+    },
+    {
+      "time": 12046,
+      "gap": 6
+    },
+    {
+      "time": 12063,
+      "gap": 17
+    },
+    {
+      "time": 12080,
+      "gap": 17
+    },
+    {
+      "time": 12096,
+      "gap": 16
+    },
+    {
+      "time": 12113,
+      "gap": 17
+    },
+    {
+      "time": 12130,
+      "gap": 17
+    },
+    {
+      "time": 12146,
+      "gap": 16
+    },
+    {
+      "time": 12163,
+      "gap": 17
+    },
+    {
+      "time": 12180,
+      "gap": 17
+    },
+    {
+      "time": 12196,
+      "gap": 16
+    },
+    {
+      "time": 12213,
+      "gap": 17
+    },
+    {
+      "time": 12230,
+      "gap": 17
+    },
+    {
+      "time": 12246,
+      "gap": 16
+    },
+    {
+      "time": 12263,
+      "gap": 17
+    },
+    {
+      "time": 12280,
+      "gap": 17
+    },
+    {
+      "time": 12296,
+      "gap": 16
+    },
+    {
+      "time": 12313,
+      "gap": 17
+    },
+    {
+      "time": 12330,
+      "gap": 17
+    },
+    {
+      "time": 12347,
+      "gap": 17
+    },
+    {
+      "time": 12363,
+      "gap": 16
+    },
+    {
+      "time": 12380,
+      "gap": 17
+    }
+  ],
+  "symbols": 2758,
+  "icons": [
+    "#v-chevron-down",
+    "#v-chevron-up"
+  ],
+  "resources": [
+    "/bench.js",
+    "/assets/index-ChuRLAv0.js",
+    "/assets/index-gcRGGjJX.css",
+    "/assets/statusicon-BgiujwwE.svg",
+    "/assets/lucideicon-aaWbNfhZ.svg",
+    "/assets/qingicon-BxqN0cmW.svg",
+    "/assets/SettingsRow-DYlZ5kx2.js",
+    "/assets/SnaptransView-c7p0OA_q.js",
+    "/assets/notify-DE3F_rqQ.js",
+    "/assets/SettingsRow-zGLCcpE0.css",
+    "/assets/SnaptransView-Cv_bb0s_.css",
+    "/app-icon.png",
+    "/assets/GeneralSettingsView-sJjd2gaD.js",
+    "/assets/GeneralSettingsView-BMa_yrDE.css"
+  ],
+  "headingPresent": true
+}

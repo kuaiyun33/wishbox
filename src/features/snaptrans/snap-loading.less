@@ -1,0 +1,32 @@
+/* S4 加载中（§6.3 S4、§13.1 U14） */
+.snap-loading {
+  position: absolute;
+  inset: 0;
+  /* 选区压暗：输出 ≈ 0.69 × 输入 + (5.8, 6.0, 7.0)，等效叠加 rgba(19,19,23,0.31) */
+  background: rgba(19, 19, 23, 0.31);
+  pointer-events: none;
+
+  /* 32×32pt，中心在选区中心上方约 17pt */
+  &__spinner {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 32px;
+    height: 32px;
+    margin: -33px 0 0 -16px;
+  }
+
+  /* 保留加载文案的位置，字族继承界面的 VueUI 字体。 */
+  &__text {
+    position: absolute;
+    top: 50%;
+    left: 0;
+    width: 100%;
+    margin-top: 9px;
+    color: #fff;
+    font-size: var(--vui-font-size-l);
+    line-height: 16px;
+    text-align: center;
+    white-space: nowrap;
+  }
+}
