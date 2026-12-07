@@ -22,7 +22,7 @@ pub(crate) fn build_state(app: &AppHandle) -> Result<DoubaoMediaState, String> {
     let env = runtime::detect_runtime_env(app, &config)?;
     let voice_credentials = store::read_voice_credentials_summary(&data_dir);
     let ark_pool = runtime::read_ark_pool_state_fast(&data_dir);
-    let (worker, gateway) = runtime::inspect_live_statuses(
+    let (worker, gateway, account_pool) = runtime::inspect_live_statuses(
         app,
         &data_dir,
         &config,
@@ -50,6 +50,7 @@ pub(crate) fn build_state(app: &AppHandle) -> Result<DoubaoMediaState, String> {
         voice_credentials,
         env,
         worker,
+        account_pool,
         gateway,
         ark_pool,
         autostart_enabled: runtime::is_autostart_enabled(),

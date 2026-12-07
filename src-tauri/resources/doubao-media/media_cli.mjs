@@ -20,7 +20,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { getDataDir, getEnv } from './env_loader.mjs'
 import {
-  getDoubaoStatus,
+  getAllDoubaoStatuses,
   runDoubaoImage,
   continueDoubaoConversation,
   listDoubaoConversations,
@@ -28,6 +28,12 @@ import {
   runDoubaoMusic,
   resolveTransparentIntent,
 } from './doubao_media.mjs'
+import {
+  addDoubaoAccount,
+  deleteDoubaoAccount,
+  setAccountPoolStrategy,
+  resetAccountCooldown,
+} from './doubao_account_pool.mjs'
 import { getArkStatus, generateArkAudio, generateArkSpeech, generateOpenSpeechTTS, generateArkImage } from './ark_media.mjs'
 import { getArkPoolPublicState, addArkKeys, deleteArkKey, setArkStrategy, resetArkKeyCooldown, testArkKeys } from './ark_key_pool.mjs'
 import { VOICE_PRESETS } from './voice_presets.mjs'
@@ -148,18 +154,19 @@ async function runLocalSfx({ prompt = '', preset = '', out, seed = 42, pitch = 1
 
 async function cmdHealth(args) {
   const gateway = args['no-gateway'] ? null : await probeGateway()
-  const [doubao, ark] = await Promise.all([
-    getDoubaoStatus(DOUBAO_CDP_PORT).catch((e) => ({ ok: false, error: String(e?.message || e) })),
+  const [doubaoAll, ark] = await Promise.all([
+    getAllDoubaoStatuses().catch((e) => ({
+      primaryStatus: { ok: false, error: String(e?.message || e) },
+      poolState: null,
+      imageReady: false,
+      imageRecoveryHint: String(e?.message || e),
+    })),
     Promise.resolve(getArkStatus()),
   ])
+  const doubao = doubaoAll.primaryStatus
   const localSfxOk = true
-  const imageReady = Boolean(doubao.ok && doubao.loggedIn === true)
-  let imageRecoveryHint = null
-  if (!doubao.ok) {
-    imageRecoveryHint = `独立静默豆包工位 (CDP ${DOUBAO_CDP_PORT}) 未启动。请在「随心百宝 → 豆包媒体」点击「一键启动」（纯后台无头运行，不打扰日常浏览器与个人豆包）。`
-  } else if (doubao.loggedIn === false) {
-    imageRecoveryHint = `独立静默豆包工位 (CDP ${DOUBAO_CDP_PORT}) 已后台启动，但尚未登录账号。请在「随心百宝 → 豆包媒体」点击「扫码登录豆包」完成一次性登录，登录后自动切回无头静默运行。`
-  }
+  const imageReady = Boolean(doubaoAll.imageReady)
+  const imageRecoveryHint = doubaoAll.imageRecoveryHint || null
   return {
     ok: true,
     gatewayRunning: Boolean(gateway?.ok),
@@ -175,6 +182,7 @@ async function cmdHealth(args) {
     },
     providers: {
       doubaoCdp: doubao,
+      doubaoAccounts: doubaoAll.poolState,
       volcengineArk: ark,
       localSfx: { ok: localSfxOk },
       voicePresetCount: Object.keys(VOICE_PRESETS).length,
@@ -221,18 +229,12 @@ async function cmdImage(args) {
     }
   }
 
-  if (provider === 'doubao-cdp' || provider === 'doubao') {
-    const doubao = await getDoubaoStatus(DOUBAO_CDP_PORT).catch((e) => ({ ok: false, error: String(e?.message || e) }))
-    if (doubao.ok && doubao.loggedIn === false) {
-      throw new Error(`独立静默豆包工位 (CDP ${DOUBAO_CDP_PORT}) 尚未登录账号。请在「随心百宝 → 豆包媒体」点击「扫码登录豆包」完成一次性登录，登录后会自动切回无头静默运行。`)
-    }
-  }
-
   const callerBase = process.cwd()
   const absOut = path.isAbsolute(out) ? out : path.resolve(callerBase, out)
   const absRefs = refs.map((r) => (path.isAbsolute(r) || /^(https?:\/\/|data:)/i.test(r) ? r : path.resolve(callerBase, r)))
 
   const conversationId = String(args['conversation-id'] || args.conv || '').trim()
+  const accountId = String(args.account || args['account-id'] || '').trim()
   const hasExplicitBg = explicitTransparent !== undefined || backgroundArg !== undefined
   const autoRetryOnRefDrop = !args['no-auto-retry']
 
@@ -252,6 +254,7 @@ async function cmdImage(args) {
       new_chat: conversationId ? false : (args['same-chat'] ? false : true),
       same_chat: Boolean(args['same-chat']),
       conversation_id: conversationId || undefined,
+      account_id: accountId || undefined,
       auto_retry_ref_drop: autoRetryOnRefDrop,
       model: args.model || undefined,
     })
@@ -261,6 +264,9 @@ async function cmdImage(args) {
       via: 'gateway',
       provider: resp.provider,
       model: resp.model,
+      accountId: resp.accountId || resp.meta?.accountId || null,
+      accountLabel: resp.accountLabel || resp.meta?.accountLabel || '',
+      cdpPort: resp.cdpPort || resp.meta?.cdpPort || null,
       file: path.relative(callerBase, resp.meta?.absFile || absOut).replace(/\\/g, '/'),
       absFile: resp.meta?.absFile || absOut,
       width: first.width,
@@ -296,8 +302,8 @@ async function cmdImage(args) {
       newChat: conversationId ? false : (args['same-chat'] ? false : true),
       sameChat: Boolean(args['same-chat']),
       conversationId,
+      accountId,
       autoRetryOnRefDrop,
-      cdp: DOUBAO_CDP_PORT,
       writeXml,
     })
   } else {
@@ -308,6 +314,9 @@ async function cmdImage(args) {
     via: 'direct',
     provider: result.provider,
     model: result.model,
+    accountId: result.accountId || null,
+    accountLabel: result.accountLabel || '',
+    cdpPort: result.cdpPort || null,
     file: result.file,
     absFile: result.absFile,
     width: result.width,
@@ -329,6 +338,7 @@ async function cmdImage(args) {
 
 async function cmdContinue(args) {
   const conversationId = String(args['conversation-id'] || args.conv || args.id || '').trim()
+  const accountId = String(args.account || args['account-id'] || '').trim()
   const prompt = String(args.prompt || args.message || '').trim()
   if (!conversationId) throw new Error('continue requires --conversation-id <id>')
   if (!prompt) throw new Error('continue requires --prompt "..."')
@@ -350,6 +360,7 @@ async function cmdContinue(args) {
   if (gateway?.ok) {
     const resp = await postGateway('/v1/doubao/continue', {
       conversation_id: conversationId,
+      account_id: accountId || undefined,
       prompt,
       expect_image: expectImage,
       workspace_root: callerBase,
@@ -367,6 +378,7 @@ async function cmdContinue(args) {
   }
   const res = await continueDoubaoConversation({
     conversationId,
+    accountId,
     prompt,
     out: absOut,
     expectImage,
@@ -377,7 +389,6 @@ async function cmdContinue(args) {
     refs: absRefs,
     timeout: Number(args.timeout || 180000),
     autoRetryOnRefDrop: !args['no-auto-retry'],
-    cdp: DOUBAO_CDP_PORT,
     writeXml,
   })
   return { ...res, via: 'direct' }
@@ -385,15 +396,17 @@ async function cmdContinue(args) {
 
 async function cmdConversations(args) {
   const id = String(args.id || args['conversation-id'] || args.conv || '').trim()
+  const accountId = String(args.account || args['account-id'] || '').trim()
   const limit = Number(args.limit || 20)
   const turns = Number(args.turns || 6)
+  const accQs = accountId ? `&account_id=${encodeURIComponent(accountId)}` : ''
   const gateway = args['no-gateway'] ? null : await probeGateway()
   if (id) {
-    if (gateway?.ok) return await getGateway(`/v1/doubao/conversation?id=${encodeURIComponent(id)}&turns=${turns}`)
-    return await readDoubaoConversation({ conversationId: id, lastTurns: turns, cdp: DOUBAO_CDP_PORT })
+    if (gateway?.ok) return await getGateway(`/v1/doubao/conversation?id=${encodeURIComponent(id)}&turns=${turns}${accQs}`)
+    return await readDoubaoConversation({ conversationId: id, accountId, lastTurns: turns })
   }
-  if (gateway?.ok) return await getGateway(`/v1/doubao/conversations?limit=${limit}`)
-  return await listDoubaoConversations({ limit, cdp: DOUBAO_CDP_PORT })
+  if (gateway?.ok) return await getGateway(`/v1/doubao/conversations?limit=${limit}${accQs}`)
+  return await listDoubaoConversations({ limit, accountId })
 }
 
 async function cmdAudio(kind, args) {
@@ -452,7 +465,8 @@ async function cmdAudio(kind, args) {
     })
   }
   if (provider === 'doubao-cdp' || provider === 'doubao') {
-    const result = await runDoubaoMusic({ prompt, out, instrumental, lufs, cdp: DOUBAO_CDP_PORT })
+    const accountId = String(args.account || args['account-id'] || '').trim()
+    const result = await runDoubaoMusic({ prompt, out, instrumental, lufs, accountId })
     return { ok: true, via: 'direct', provider: result.provider, model: result.model, file: result.file, meta: result }
   }
   if (provider === 'ark') {
@@ -538,6 +552,16 @@ async function cmdVoice(args) {
   return { ok: true, via: 'direct', provider: result.provider, model: result.model, file: result.file, voicePreset: result.voicePreset, speakerId: result.speakerId, durationSec: result.durationSec, bytes: result.bytes, meta: result }
 }
 
+async function cmdAccounts(args) {
+  const sub = String(args._[1] || 'list').toLowerCase()
+  if (sub === 'list' || sub === 'status') return (await getAllDoubaoStatuses()).poolState
+  if (sub === 'add') return addDoubaoAccount({ label: args.label || '', cdpPort: args.port !== undefined ? Number(args.port) : undefined })
+  if (sub === 'delete' || sub === 'remove') return deleteDoubaoAccount(args.id)
+  if (sub === 'strategy') return setAccountPoolStrategy(args.value || args.strategy || args._[2])
+  if (sub === 'reset') return resetAccountCooldown({ id: args.id || '', all: Boolean(args.all || !args.id) })
+  throw new Error(`Unknown accounts subcommand: ${sub} (expected list|add|delete|strategy|reset)`)
+}
+
 async function cmdKeys(args) {
   const sub = String(args._[1] || 'list').toLowerCase()
   if (sub === 'list' || sub === 'status') return getArkPoolPublicState()
@@ -574,6 +598,7 @@ async function main() {
   let res
   if (cmd === 'health') res = await cmdHealth(args)
   else if (cmd === 'voices') res = await cmdVoices()
+  else if (cmd === 'accounts') res = await cmdAccounts(args)
   else if (cmd === 'keys') res = await cmdKeys(args)
   else if (cmd === 'image') res = await cmdImage(args)
   else if (cmd === 'continue') res = await cmdContinue(args)
@@ -581,7 +606,7 @@ async function main() {
   else if (cmd === 'bgm' || cmd === 'music') res = await cmdAudio('bgm', args)
   else if (cmd === 'sfx') res = await cmdAudio('sfx', args)
   else if (cmd === 'voice' || cmd === 'speech' || cmd === 'tts') res = await cmdVoice(args)
-  else throw new Error(`Unknown command: ${cmd}. Expected health|voices|keys|image|continue|conversations|bgm|sfx|voice`)
+  else throw new Error(`Unknown command: ${cmd}. Expected health|voices|accounts|keys|image|continue|conversations|bgm|sfx|voice`)
 
   console.log(JSON.stringify(res, null, 2))
 }

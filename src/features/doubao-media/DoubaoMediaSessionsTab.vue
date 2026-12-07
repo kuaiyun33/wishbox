@@ -31,10 +31,16 @@ const emit = defineEmits<{
 
 const store = useDoubaoMediaStore();
 const subTab = ref<"sessions" | "voices" | "sfx">("sessions");
+const sessionAccountFilter = ref<string>("all");
 const loadingSessions = ref(false);
 const detailOpen = ref(false);
 const detailLoading = ref(false);
 const activeDetail = ref<ConversationDetail | null>(null);
+const poolAccounts = computed(() => store.state?.accountPool?.accounts ?? []);
+const filteredConversations = computed(() => {
+  if (sessionAccountFilter.value === "all") return store.conversations;
+  return store.conversations.filter((row) => (row.accountId || "default") === sessionAccountFilter.value);
+});
 
 /* ---------- 角色音色筛选与展示元数据 ---------- */
 
@@ -271,7 +277,8 @@ function shortConvId(id: string): string {
 async function refreshSessions(live = true): Promise<void> {
   loadingSessions.value = true;
   try {
-    await store.loadConversations(30, live);
+    const accId = sessionAccountFilter.value === "all" ? undefined : sessionAccountFilter.value;
+    await store.loadConversations(60, live, accId);
   } catch (cause) {
     Message.error(extractErrorMessage(cause));
   } finally {
@@ -284,7 +291,7 @@ async function openHistory(row: ConversationItem): Promise<void> {
   detailLoading.value = true;
   activeDetail.value = null;
   try {
-    activeDetail.value = await store.readConversation(row.conversationId, 10);
+    activeDetail.value = await store.readConversation(row.conversationId, 10, row.accountId);
   } catch (cause) {
     Message.error(extractErrorMessage(cause));
     detailOpen.value = false;
@@ -401,13 +408,34 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 1. 近期多轮会话账本：精致双层会话卡片列表（小窗口无横向滚动条） -->
+      <!-- 1. 近期多轮会话账本：精致双层会话卡片列表（显示绑定账号，续接自动路由回原号） -->
       <template v-if="subTab === 'sessions'">
+        <div v-if="poolAccounts.length > 1" class="dm-pill-bar" role="tablist" aria-label="按绑定账号筛选会话">
+          <button
+            type="button"
+            class="dm-pill"
+            :class="{ 'is-active': sessionAccountFilter === 'all' }"
+            @click="sessionAccountFilter = 'all'; refreshSessions(false)"
+          >
+            全部账号 <span>{{ store.conversations.length }}</span>
+          </button>
+          <button
+            v-for="acc in poolAccounts"
+            :key="acc.id"
+            type="button"
+            class="dm-pill"
+            :class="{ 'is-active': sessionAccountFilter === acc.id }"
+            @click="sessionAccountFilter = acc.id; refreshSessions(false)"
+          >
+            {{ acc.label }} <span>{{ acc.sessionCount }}</span>
+          </button>
+        </div>
+
         <p v-if="store.conversationsNote" class="dm-hint" style="margin: 0;">{{ store.conversationsNote }}</p>
 
-        <div v-if="store.conversations.length" class="dm-session-list">
+        <div v-if="filteredConversations.length" class="dm-session-list">
           <article
-            v-for="row in store.conversations"
+            v-for="row in filteredConversations"
             :key="row.conversationId"
             class="dm-session-card"
           >
@@ -418,6 +446,14 @@ onBeforeUnmount(() => {
             <div class="dm-session-card__body">
               <div class="dm-session-card__title-row">
                 <strong class="dm-ellipsis">{{ row.title || "未命名对话" }}</strong>
+                <Tooltip
+                  v-if="row.accountLabel || row.accountId"
+                  :content="`已强绑定账号：${row.accountLabel || row.accountId}${row.cdpPort ? ` (CDP :${row.cdpPort})` : ''}，续接时自动路由回该号`"
+                >
+                  <span class="dm-meta-chip is-blue">
+                    {{ row.accountLabel || row.accountId }}
+                  </span>
+                </Tooltip>
                 <span v-if="row.ratio" class="dm-meta-chip">{{ row.ratio }}</span>
                 <span v-if="row.transparent" class="dm-meta-chip is-cyan">透明底</span>
                 <span v-if="row.turnCount && row.turnCount > 1" class="dm-meta-chip">{{ row.turnCount }} 轮</span>
@@ -456,6 +492,8 @@ onBeforeUnmount(() => {
                   emit('openStudio', {
                     mode: 'image',
                     conversationId: row.conversationId,
+                    accountId: row.accountId,
+                    accountLabel: row.accountLabel,
                     ratio: row.ratio,
                     transparent: row.transparent,
                   })
@@ -713,7 +751,13 @@ onBeforeUnmount(() => {
       <div v-if="detailLoading" class="dm-hint">正在从豆包工位读取对话历史...</div>
       <div v-else-if="activeDetail" class="dm-stack">
         <div class="dm-toolbar">
-          <code class="dm-mono dm-hint">ID: {{ activeDetail.conversationId }}</code>
+          <div class="dm-toolbar__group">
+            <code class="dm-mono dm-hint">ID: {{ activeDetail.conversationId }}</code>
+            <Tag v-if="activeDetail.accountLabel || activeDetail.accountId" size="small" color="blue">
+              绑定：{{ activeDetail.accountLabel || activeDetail.accountId }}
+              <template v-if="activeDetail.cdpPort"> (:{{ activeDetail.cdpPort }})</template>
+            </Tag>
+          </div>
           <Button
             size="small"
             type="primary"
@@ -722,6 +766,8 @@ onBeforeUnmount(() => {
               emit('openStudio', {
                 mode: 'image',
                 conversationId: activeDetail.conversationId,
+                accountId: activeDetail.accountId || activeDetail.ledger?.accountId,
+                accountLabel: activeDetail.accountLabel || activeDetail.ledger?.accountLabel,
                 ratio: activeDetail.ledger?.ratio,
                 transparent: activeDetail.ledger?.transparent,
               });

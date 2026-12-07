@@ -539,22 +539,33 @@ export function classifyDoubaoAccountFailure(errorCode = '', errorMessage = '') 
       summary: '账号触发频率限流',
     }
   }
-  if (code === 'OFFLINE' || code === 'CDP_UNREACHABLE' || code === 'BOUND_ACCOUNT_OFFLINE' || /未启动|无响应|连接 CDP 失败|CDP socket closed/.test(msg)) {
+  if (
+    code === 'OFFLINE' ||
+    code === 'CDP_UNREACHABLE' ||
+    code === 'BOUND_ACCOUNT_OFFLINE' ||
+    code === 'NETWORK_ERROR' ||
+    /未启动|无响应|连接 CDP 失败|CDP socket closed|ECONNRESET|ECONNREFUSED|socket hang up|WebSocket/i.test(msg)
+  ) {
     return {
       affectsAccount: true,
       status: 'offline',
       failoverNewChat: true,
       cooldownMs: ACCOUNT_COOLDOWN_MS.offline,
-      summary: '隔离工位未启动或 CDP 断开',
+      summary: '隔离工位未启动或 CDP 连接中断',
     }
   }
-  if (code === 'TIMEOUT' || code === 'GENERATION_FAILED' || code === 'TOOLBAR_SWITCH_FAILED') {
+  if (
+    code === 'TIMEOUT' ||
+    code === 'GENERATION_FAILED' ||
+    code === 'TOAST_ERROR' ||
+    code === 'TOOLBAR_SWITCH_FAILED'
+  ) {
     return {
       affectsAccount: true,
       status: 'error',
-      failoverNewChat: false,
+      failoverNewChat: true,
       cooldownMs: ACCOUNT_COOLDOWN_MS.transient,
-      summary: code === 'TIMEOUT' ? '响应超时（可能页面卡顿）' : '服务端临时异常',
+      summary: code === 'TIMEOUT' ? '响应超时（可能页面卡顿）' : '页面或服务端临时异常',
     }
   }
   return {
@@ -612,6 +623,66 @@ export function recordAccountFailure(accountId, { errorCode = '', errorMessage =
   }
   try { saveAccountPool(pool) } catch {}
   return cls
+}
+
+/**
+ * 根据只读实时探活结果同步账号持久化健康态（仅在状态确实变化时写盘）：
+ *   - 检测到人机/安全验证弹窗：主动标记 `needs_verify` 暂停分配新任务（提前止损，绝不绕过）；
+ *   - 之前为 `login_required` 或 `offline` 且现已在线登录无验证：自动自愈恢复为 `healthy`；
+ *   - 绝不自动解除 `needs_verify`（需用户手动前台验证后点恢复/切后台或成功续接）。
+ */
+export function syncAccountLiveProbe(
+  accountId,
+  { cdpAlive = false, loggedIn = null, hasVerification = false, accountHint = '' } = {}
+) {
+  const targetId = sanitizeAccountId(accountId)
+  if (!targetId) return false
+  const pool = loadAccountPool()
+  const acc = pool.accounts.find((a) => a.id === targetId)
+  if (!acc) return false
+  let changed = false
+
+  if (cdpAlive && hasVerification) {
+    if (acc.status !== 'needs_verify') {
+      acc.status = 'needs_verify'
+      acc.cooldownUntil = 0
+      acc.lastErrorCode = 'VERIFICATION_REQUIRED'
+      acc.lastError = '[探活检测到人机/安全验证] 已暂停分配新轮询任务，请切到前台窗口手动完成验证'
+      changed = true
+    }
+  } else if (cdpAlive && loggedIn === true && !hasVerification) {
+    if (acc.status === 'login_required' || acc.status === 'offline') {
+      acc.status = 'healthy'
+      acc.cooldownUntil = 0
+      acc.consecutiveFails = 0
+      acc.lastError = ''
+      acc.lastErrorCode = ''
+      changed = true
+    }
+  }
+
+  const hint = String(accountHint || '').trim().slice(0, 64)
+  if (hint && acc.accountHint !== hint) {
+    acc.accountHint = hint
+    changed = true
+  }
+
+  if (changed) {
+    try { saveAccountPool(pool) } catch {}
+  }
+  return changed
+}
+
+/** 将 round-robin 游标对齐到实际成功承接请求的账号，避免空闲优先或故障接管导致连续命中同一账号。 */
+export function markRoundRobinCursor(accountId) {
+  const targetId = sanitizeAccountId(accountId)
+  if (!targetId) return
+  const pool = loadAccountPool()
+  if (pool.strategy !== 'round-robin') return
+  if (pool.lastRrAccountId === targetId) return
+  if (!pool.accounts.some((a) => a.id === targetId)) return
+  pool.lastRrAccountId = targetId
+  try { saveAccountPool(pool) } catch {}
 }
 
 function shuffleInPlace(arr) {
@@ -709,12 +780,18 @@ export function selectCandidateAccounts({ advanceCursor = true, pendingById = nu
     try { saveAccountPool(pool) } catch {}
   }
 
+  const earliestRetryAfterSec = transientCooling.length
+    ? Math.max(1, Math.ceil((Math.min(...transientCooling.map((a) => a.cooldownUntil)) - now) / 1000))
+    : 0
+
   return {
     strategy: pool.strategy,
     totalCount: pool.accounts.length,
     enabledCount: enabled.length,
     candidates,
     healthyCount: ordered.length,
+    transientCoolingCount: transientCooling.length,
+    earliestRetryAfterSec,
     blocked,
     allAccounts: pool.accounts,
   }

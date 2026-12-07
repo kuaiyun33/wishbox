@@ -16,7 +16,7 @@ import { FolderOpen, ImagePlus, Play, Sparkles, X } from "@lucide/vue";
 import { computed, reactive, ref, watch } from "vue";
 import { useDoubaoMediaStore } from "../../stores/doubaoMedia";
 import type { StudioMode, StudioPrefill } from "../../types/doubaoMedia";
-import { extractErrorMessage, formatBytes } from "./format";
+import { doubaoAccountBadge, extractErrorMessage, formatBytes } from "./format";
 
 const props = defineProps<{
   visible: boolean;
@@ -43,9 +43,15 @@ const imgForm = reactive({
   size: "",
   background: "auto",
   conversationId: "",
+  accountId: "",
   expectImage: true,
   urhoxSrgb: false,
   refs: [] as string[],
+});
+
+const prefillBound = ref<{ conversationId: string; accountLabel: string }>({
+  conversationId: "",
+  accountLabel: "",
 });
 
 const audioForm = reactive({
@@ -129,11 +135,47 @@ const followUpOptions = computed<string[]>(() => {
 });
 
 const resultConversationId = computed(() => String(resultMeta.value?.conversationId ?? ""));
+const resultAccountLabel = computed(() => {
+  const top = resultMeta.value?.accountLabel;
+  const nested = (resultMeta.value?.meta as Record<string, unknown> | undefined)?.accountLabel;
+  const topId = resultMeta.value?.accountId;
+  const nestedId = (resultMeta.value?.meta as Record<string, unknown> | undefined)?.accountId;
+  return String(top || nested || topId || nestedId || "");
+});
 const resultAssistantReply = computed(() => String(resultMeta.value?.assistantReply ?? ""));
 const resultWarning = computed(() => {
   const top = resultMeta.value?.warning;
   const nested = (resultMeta.value?.meta as Record<string, unknown> | undefined)?.warning;
   return String(top || nested || "");
+});
+
+const poolAccounts = computed(() => store.state?.accountPool?.accounts ?? []);
+const accountOptions = computed(() => [
+  { value: "", label: "自动轮询（按账号池策略）" },
+  ...poolAccounts.value.map((acc) => {
+    const badge = doubaoAccountBadge(acc);
+    const suffix = acc.enabled && badge.type === "success" ? "" : ` · ${badge.text}`;
+    return {
+      value: acc.id,
+      label: `${acc.label} (CDP ${acc.cdpPort}${suffix})`,
+    };
+  }),
+]);
+
+const resolvedBoundAccount = computed(() => {
+  const cid = imgForm.conversationId.trim();
+  if (!cid) return "";
+  const hit = store.conversations.find((c) => c.conversationId === cid);
+  if (hit && (hit.accountLabel || hit.accountId)) {
+    return hit.accountLabel || hit.accountId || "";
+  }
+  if (prefillBound.value.conversationId === cid && prefillBound.value.accountLabel) {
+    return prefillBound.value.accountLabel;
+  }
+  if (resultConversationId.value === cid && resultAccountLabel.value) {
+    return resultAccountLabel.value;
+  }
+  return "";
 });
 
 watch(
@@ -144,6 +186,18 @@ watch(
     mode.value = pre.mode || "image";
     errorMsg.value = "";
     if (pre.conversationId !== undefined) imgForm.conversationId = pre.conversationId;
+    if (pre.conversationId?.trim()) {
+      imgForm.accountId = "";
+      prefillBound.value = {
+        conversationId: pre.conversationId.trim(),
+        accountLabel: pre.accountLabel || pre.accountId || "",
+      };
+    } else if (pre.conversationId !== undefined) {
+      imgForm.accountId = pre.accountId ?? "";
+      prefillBound.value = { conversationId: "", accountLabel: "" };
+    } else if (pre.accountId !== undefined && !imgForm.conversationId.trim()) {
+      imgForm.accountId = pre.accountId;
+    }
     if (pre.ratio) imgForm.ratio = pre.ratio;
     if (typeof pre.transparent === "boolean") {
       imgForm.background = pre.transparent ? "transparent" : "keep";
@@ -233,6 +287,10 @@ async function handleRun(): Promise<void> {
       if (imgForm.size.trim()) payload.size = imgForm.size.trim();
       if (imgForm.background !== "auto") payload.background = imgForm.background;
       if (imgForm.refs.length) payload.refs = [...imgForm.refs];
+      // 仅新建对话时允许显式指定账号；续接对话始终由后端账本强绑定路由，避免手改会话 ID 误触发冲突
+      if (!isContinue && imgForm.accountId.trim()) {
+        payload.account_id = imgForm.accountId.trim();
+      }
 
       const res = isContinue
         ? await store.continueConversation({
@@ -243,14 +301,25 @@ async function handleRun(): Promise<void> {
         : await store.generateImage(payload);
 
       resultMeta.value = res;
+      const syncBoundFromRes = () => {
+        if (!res.conversationId) return;
+        const cid = String(res.conversationId);
+        imgForm.conversationId = cid;
+        imgForm.accountId = "";
+        const metaObj = res.meta as Record<string, unknown> | undefined;
+        const label = String(res.accountLabel || metaObj?.accountLabel || res.accountId || metaObj?.accountId || "");
+        if (label) {
+          prefillBound.value = { conversationId: cid, accountLabel: label };
+        }
+      };
       if (res.ok === false) {
         errorMsg.value = String(res.error || "豆包未返回图片");
-        if (res.conversationId) imgForm.conversationId = String(res.conversationId);
+        syncBoundFromRes();
         return;
       }
       const file = extractResultFile(res);
       if (file) await loadPreview(file);
-      if (res.conversationId) imgForm.conversationId = String(res.conversationId);
+      syncBoundFromRes();
       Message.success(file ? `生成完成（${res.seconds ?? 0}s）` : "文字续接回复完成");
     } else if (mode.value === "audio") {
       if (!audioForm.prompt.trim()) {
@@ -408,6 +477,33 @@ function applyFollowUp(text: string): void {
           <FormItem label="续接会话 ID（留空开启全新对话）">
             <Input v-model:value="imgForm.conversationId" placeholder="可选，填入后在原会话内修图/追问" clearable />
           </FormItem>
+
+          <FormItem
+            v-if="!imgForm.conversationId.trim() && poolAccounts.length > 1"
+            label="指定豆包账号（默认按账号池策略自动轮询）"
+            class="dm-form-grid--full"
+          >
+            <Select v-model:value="imgForm.accountId" :options="accountOptions" />
+          </FormItem>
+
+          <FormItem
+            v-else-if="imgForm.conversationId.trim() && (resolvedBoundAccount || poolAccounts.length > 1)"
+            label="会话绑定账号"
+            class="dm-form-grid--full"
+          >
+            <div class="dm-toolbar__group">
+              <Tag v-if="resolvedBoundAccount" size="small" color="blue">
+                已绑定：{{ resolvedBoundAccount }}
+              </Tag>
+              <span class="dm-hint">
+                {{
+                  resolvedBoundAccount
+                    ? "续接将强绑定路由回原账号，不跨号串话"
+                    : "续接时将按本地会话账本或在线侧栏自动路由回原绑定账号"
+                }}
+              </span>
+            </div>
+          </FormItem>
         </div>
 
         <FormItem label="参考图（可选，支持图生图 / 风格迁移）">
@@ -532,6 +628,7 @@ function applyFollowUp(text: string): void {
         <div class="dm-toolbar">
           <div class="dm-toolbar__group">
             <Tag size="small" color="green">生成结果</Tag>
+            <Tag v-if="resultAccountLabel" size="small" color="blue">账号：{{ resultAccountLabel }}</Tag>
             <span v-if="previewBytes" class="dm-hint dm-mono">{{ formatBytes(previewBytes) }}</span>
             <code v-if="resultConversationId" class="dm-hint dm-mono">会话 #{{ resultConversationId }}</code>
           </div>

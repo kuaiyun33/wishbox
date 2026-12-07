@@ -8,6 +8,7 @@ import doubaoGlyph from "../../../assets/sidebar/doubao.svg?url";
 import { useDoubaoMediaStore, type DoubaoMediaTab } from "../../stores/doubaoMedia";
 import type { StudioPrefill } from "../../types/doubaoMedia";
 import DoubaoMediaOverviewTab from "./DoubaoMediaOverviewTab.vue";
+import DoubaoMediaAccountsTab from "./DoubaoMediaAccountsTab.vue";
 import DoubaoMediaKeysTab from "./DoubaoMediaKeysTab.vue";
 import DoubaoMediaSessionsTab from "./DoubaoMediaSessionsTab.vue";
 import DoubaoMediaLogsTab from "./DoubaoMediaLogsTab.vue";
@@ -15,7 +16,7 @@ import DoubaoMediaMcpTab from "./DoubaoMediaMcpTab.vue";
 import DoubaoMediaStudioDrawer from "./DoubaoMediaStudioDrawer.vue";
 import DoubaoMediaConfigModal from "./DoubaoMediaConfigModal.vue";
 import DoubaoMediaConnectModal from "./DoubaoMediaConnectModal.vue";
-import { extractErrorMessage, workerStatusMeta } from "./format";
+import { extractErrorMessage, strategyLabel, workerStatusMeta } from "./format";
 import "./doubao-media.less";
 
 const store = useDoubaoMediaStore();
@@ -30,11 +31,26 @@ let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
 const state = computed(() => store.state);
 const workerMeta = computed(() => workerStatusMeta(state.value?.worker));
+const accountPool = computed(() => state.value?.accountPool ?? null);
+const verifyAccounts = computed(() =>
+  (accountPool.value?.accounts ?? []).filter((a) => a.enabled && (a.hasVerification || a.status === "needs_verify")),
+);
+const loggingInAccounts = computed(() =>
+  (accountPool.value?.accounts ?? []).filter((a) => a.mode === "logging_in"),
+);
+const visibleOnlyAccounts = computed(() =>
+  (accountPool.value?.accounts ?? []).filter((a) => a.mode === "visible"),
+);
 const anyRunning = computed(() => Boolean(state.value?.gateway.running || state.value?.worker.running));
-const allReady = computed(() => Boolean(state.value?.gateway.running && state.value?.worker.cdpAlive));
+const allReady = computed(() => Boolean(state.value?.gateway.running && state.value?.gateway.imageReady));
 
 const tabs = computed(() => [
   { value: "overview", label: "服务概览" },
+  {
+    value: "accounts",
+    label: "账号池",
+    ...(accountPool.value?.summary.total ? { count: accountPool.value.summary.total } : {}),
+  },
   {
     value: "keys",
     label: "方舟密钥池",
@@ -46,7 +62,7 @@ const tabs = computed(() => [
 ]);
 
 function handleTabChange(next: string): void {
-  const valid: DoubaoMediaTab[] = ["overview", "keys", "sessions", "logs", "mcp"];
+  const valid: DoubaoMediaTab[] = ["overview", "accounts", "keys", "sessions", "logs", "mcp"];
   store.activeTab = valid.includes(next as DoubaoMediaTab) ? (next as DoubaoMediaTab) : "overview";
 }
 
@@ -251,6 +267,12 @@ onBeforeUnmount(() => {
               />
             </div>
             <p v-if="state" class="dm-hero__subtitle">
+              <template v-if="accountPool">
+                <span class="dm-hero__meta">
+                  豆包账号 <strong>{{ accountPool.summary.healthy }}/{{ accountPool.summary.total }}</strong> 可用（{{ strategyLabel(accountPool.strategy) }}）
+                </span>
+                <span class="dm-hero__sep">·</span>
+              </template>
               <span class="dm-hero__meta">方舟密钥 <strong>{{ state.arkPool.summary.healthy }}/{{ state.arkPool.summary.total }}</strong> 健康</span>
               <span class="dm-hero__sep">·</span>
               <span class="dm-hero__meta">排队 <strong>{{ state.gateway.doubaoPending }}</strong></span>
@@ -406,20 +428,57 @@ onBeforeUnmount(() => {
       </div>
     </Alert>
 
+    <Alert v-if="verifyAccounts.length > 0" type="warning">
+      <div class="dm-alert-row">
+        <span>
+          账号
+          <strong>{{ verifyAccounts.map((a) => `${a.label} (:${a.cdpPort})`).join("、") }}</strong>
+          触发人机/安全验证，已自动暂停分配新任务（绑定会话仍锁定在原账号）。请打开前台窗口手动完成验证。
+        </span>
+        <div class="dm-panel__actions">
+          <Button
+            size="small"
+            :loading="busy"
+            @click="runAction(() => store.showWorker(verifyAccounts[0].id), `已在前台打开「${verifyAccounts[0].label}」窗口，请手动完成验证`)"
+          >
+            打开前台验证
+          </Button>
+          <Button
+            size="small"
+            :loading="busy"
+            @click="runAction(() => store.resetDoubaoAccounts(verifyAccounts.length === 1 ? verifyAccounts[0].id : undefined), '已恢复账号可用状态')"
+          >
+            已过验证，恢复
+          </Button>
+        </div>
+      </div>
+    </Alert>
+
     <Alert
       v-if="state?.worker.cdpAlive && state.worker.loggedIn === false && state.worker.mode !== 'logging_in'"
       type="info"
     >
-      隔离豆包工位已后台静默运行，点击上方「扫码登录豆包」完成一次登录后即可免费无水印生图（不影响日常浏览器与个人豆包）。
+      隔离豆包工位已后台静默运行，点击上方「扫码登录豆包」完成一次登录后即可免费无水印生图（不影响日常浏览器与个人豆包）；如需多号轮询请切到「账号池」添加更多账号。
     </Alert>
 
     <Alert v-if="state?.worker.mode === 'logging_in'" type="info">
       <div class="dm-alert-row">
         <span>
-          已打开{{ state.env.browserIsEmbedded ? "内置隔离登录窗口（WKWebView，零 Dock 占用）" : "独立隔离登录窗口" }}，请在该窗口中完成豆包登录；检测到登录成功后将自动{{ state.env.browserIsEmbedded ? "隐藏回后台静默运行（免重启）" : "关闭窗口并切回无头静默模式" }}。
+          已打开{{ loggingInAccounts.length ? `「${loggingInAccounts.map((a) => a.label).join("、")}」` : "" }}{{ state.env.browserIsEmbedded ? "内置隔离登录窗口（WKWebView，零 Dock 占用）" : "独立隔离登录窗口" }}，请在该窗口中完成豆包登录；检测到登录成功后将自动{{ state.env.browserIsEmbedded ? "隐藏回后台静默运行（免重启）" : "关闭窗口并切回无头静默模式" }}。
         </span>
-        <Button size="small" :loading="busy" @click="runAction(() => (state?.env.browserIsEmbedded ? store.startWorker() : store.restartWorker()), '已切回后台静默模式')">
+        <Button size="small" :loading="busy" @click="runAction(() => store.hideWorker(loggingInAccounts[0]?.id), '已切回后台静默模式')">
           手动切回静默
+        </Button>
+      </div>
+    </Alert>
+
+    <Alert v-else-if="visibleOnlyAccounts.length > 0" type="info">
+      <div class="dm-alert-row">
+        <span>
+          账号「{{ visibleOnlyAccounts.map((a) => `${a.label} (:${a.cdpPort})`).join("、") }}」当前为前台可见窗口，完成签到或手动验证后可一键收起回后台静默运行。
+        </span>
+        <Button size="small" :loading="busy" @click="runAction(() => store.hideWorker(), '已收起全部前台窗口并切回后台静默模式')">
+          切回后台静默
         </Button>
       </div>
     </Alert>
@@ -441,12 +500,14 @@ onBeforeUnmount(() => {
           @open-config="configModalVisible = true"
           @open-connect="connectModalVisible = true"
           @open-studio="openStudio"
+          @open-accounts="store.activeTab = 'accounts'"
           @login-worker="handleLoginWorker"
           @show-worker="runAction(() => store.showWorker(), '已在前台打开隔离豆包窗口')"
           @restart-worker="runAction(() => store.restartWorker(), '隔离豆包工位已重启')"
           @restart-gateway="runAction(() => store.restartGateway(), '本地媒体网关已重启')"
           @check-isolation="handleIsolationCheck"
         />
+        <DoubaoMediaAccountsTab v-else-if="value === 'accounts'" />
         <DoubaoMediaKeysTab v-else-if="value === 'keys'" />
         <DoubaoMediaSessionsTab v-else-if="value === 'sessions'" @open-studio="openStudio" />
         <DoubaoMediaLogsTab v-else-if="value === 'logs'" />

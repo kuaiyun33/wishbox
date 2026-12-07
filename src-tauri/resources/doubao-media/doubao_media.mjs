@@ -44,6 +44,8 @@ import {
   selectCandidateAccounts,
   recordAccountSuccess,
   recordAccountFailure,
+  syncAccountLiveProbe,
+  markRoundRobinCursor,
   sanitizeAccountId,
 } from './doubao_account_pool.mjs'
 
@@ -168,6 +170,7 @@ export function createDoubaoStructuredError(message, details = {}) {
     accountLabel: details.accountLabel || '',
     cdpPort: details.cdpPort || null,
     canContinue: Boolean(details.conversationId),
+    ...(details.retryAfterSec ? { retryAfterSec: Number(details.retryAfterSec) } : {}),
     autoRetryAttempted: Boolean(details.autoRetryAttempted),
     ...(Array.isArray(details.failoverHistory) && details.failoverHistory.length
       ? { failoverHistory: details.failoverHistory }
@@ -736,6 +739,15 @@ export async function getAllDoubaoStatuses({ pendingById = null } = {}) {
   const liveById = new Map()
   for (const st of rawStatuses) {
     liveById.set(st.accountId, st)
+    // 非忙碌账号根据只读探活自动自愈 offline/login_required，并在出现人机验证弹窗时提前止损标记 needs_verify
+    if (!st.pending && st.cdpAlive) {
+      syncAccountLiveProbe(st.accountId, {
+        cdpAlive: st.cdpAlive,
+        loggedIn: st.loggedIn,
+        hasVerification: st.hasVerification,
+        accountHint: st.accountHint || '',
+      })
+    }
   }
   const poolState = getAccountPoolPublicState(liveById)
   const enabledLive = poolState.accounts.filter((a) => a.enabled)
@@ -1257,11 +1269,26 @@ async function executeImageOnAccount(account, {
       profileDir,
     })
     try {
-      try {
-        await bridge.connect()
-      } catch (connErr) {
+      let lastConnErr = null
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await bridge.connect()
+          lastConnErr = null
+          break
+        } catch (connErr) {
+          lastConnErr = connErr
+          bridge.close()
+          // 仅在尚未发送任何消息前、且端口仍在线时自动重连 1 次以抵御 CDP 瞬时闪断
+          if (attempt === 0 && (await isCdpAlive(account.cdpPort, 1000))) {
+            await sleep(800)
+            continue
+          }
+          break
+        }
+      }
+      if (lastConnErr) {
         throw createDoubaoStructuredError(
-          `豆包账号 ${formatAccountTag(account)} 连接失败：${String(connErr?.message || connErr)}`,
+          `豆包账号 ${formatAccountTag(account)} 连接失败：${String(lastConnErr?.message || lastConnErr)}`,
           {
             errorCode: hasExplicitConv ? 'BOUND_ACCOUNT_OFFLINE' : 'CDP_UNREACHABLE',
             retryable: !hasExplicitConv,
@@ -1480,7 +1507,12 @@ export async function runDoubaoImage({
   const singlePool = selection.allAccounts.length === 1
   const failoverHistory = []
 
-  // 多账号场景优先尝试当前 CDP 在线的账号，避免卡在未启动工位上
+  // 多账号场景优先尝试当前 CDP 在线的账号，并按空闲状态做稳定分区（保持原策略相对顺序，并发请求自动避开忙碌账号）
+  const getPendingCount = (accId) => {
+    const p = pendingById instanceof Map ? (pendingById.get(accId) || 0) : (Number(pendingById?.[accId]) || 0)
+    if (p > 0) return p
+    return busyAccountIds && busyAccountIds.has(accId) ? 1 : 0
+  }
   let orderedCandidates = selection.candidates
   if (orderedCandidates.length > 1) {
     const aliveFlags = await Promise.all(orderedCandidates.map((a) => isCdpAlive(a.cdpPort, 1000)))
@@ -1488,7 +1520,12 @@ export async function runDoubaoImage({
     const offline = []
     orderedCandidates.forEach((a, idx) => (aliveFlags[idx] ? online : offline).push(a))
     if (online.length > 0) {
-      orderedCandidates = online
+      // 稳定分区：空闲账号排在排队中的忙碌账号前面；忙碌账号内部按排队数升序
+      const idleOnline = online.filter((a) => getPendingCount(a.id) === 0)
+      const busyOnline = online
+        .filter((a) => getPendingCount(a.id) > 0)
+        .sort((a, b) => getPendingCount(a.id) - getPendingCount(b.id))
+      orderedCandidates = [...idleOnline, ...busyOnline]
       for (const off of offline) {
         failoverHistory.push({
           accountId: off.id,
@@ -1500,6 +1537,21 @@ export async function runDoubaoImage({
       }
     }
   }
+
+  // 允许全新对话自动换号接管的非验证类异常（严禁包含 VERIFICATION_REQUIRED / POLICY_REFUSED / NEEDS_CLARIFICATION）
+  const FAILOVER_CODES = new Set([
+    'QUOTA_EXHAUSTED',
+    'LOGIN_REQUIRED',
+    'RATE_LIMITED',
+    'CDP_UNREACHABLE',
+    'OFFLINE',
+    'NETWORK_ERROR',
+    'GENERATION_FAILED',
+    'TOAST_ERROR',
+    'TOOLBAR_SWITCH_FAILED',
+    'TIMEOUT',
+  ])
+  let timeoutFailovers = 0
 
   for (const candidate of orderedCandidates) {
     try {
@@ -1520,6 +1572,9 @@ export async function runDoubaoImage({
         allowAutoLaunch: singlePool,
         runInAccountQueue,
       })
+      if (selection.strategy === 'round-robin') {
+        markRoundRobinCursor(candidate.id)
+      }
       return {
         ...res,
         strategy: selection.strategy,
@@ -1527,15 +1582,22 @@ export async function runDoubaoImage({
         ...(failoverHistory.length ? { failoverHistory } : {}),
       }
     } catch (err) {
-      const code = String(err?.structured?.errorCode || err?.errorCode || '').toUpperCase()
+      const rawCode = String(err?.structured?.errorCode || err?.errorCode || '').toUpperCase()
       const msg = String(err?.message || err)
+      const code = rawCode || (/CDP socket closed|ECONNRESET|ECONNREFUSED|socket hang up|WebSocket/i.test(msg) ? 'CDP_UNREACHABLE' : '')
       // 人机验证：立即中止并向用户报告具体账号，绝不自动切换绕过验证
       if (code === 'VERIFICATION_REQUIRED') {
         throw err
       }
-      const canFailover = ['QUOTA_EXHAUSTED', 'LOGIN_REQUIRED', 'RATE_LIMITED', 'CDP_UNREACHABLE', 'OFFLINE'].includes(code)
-      if (!canFailover) {
+      if (!FAILOVER_CODES.has(code)) {
         throw err
+      }
+      // 单次请求最多跨号接管 1 次 TIMEOUT，防止多号连环长时间卡死
+      if (code === 'TIMEOUT') {
+        timeoutFailovers++
+        if (timeoutFailovers > 1) {
+          throw err
+        }
       }
       failoverHistory.push({
         accountId: candidate.id,
@@ -1551,17 +1613,33 @@ export async function runDoubaoImage({
     .map((f) => `「${f.accountLabel}」(CDP ${f.cdpPort}): ${f.errorCode} - ${f.error}`)
     .join(' ; ')
   const lastCode = failoverHistory[failoverHistory.length - 1]?.errorCode || 'ALL_ACCOUNTS_UNAVAILABLE'
+  const allLogin = failoverHistory.length > 0 && failoverHistory.every((f) => f.errorCode === 'LOGIN_REQUIRED')
+  const allExhausted = failoverHistory.length > 0 && failoverHistory.every((f) => f.errorCode === 'QUOTA_EXHAUSTED')
+  const allOffline = failoverHistory.length > 0 && failoverHistory.every((f) => f.errorCode === 'OFFLINE' || f.errorCode === 'CDP_UNREACHABLE')
+  const hasTransient = failoverHistory.some((f) =>
+    ['RATE_LIMITED', 'GENERATION_FAILED', 'TOAST_ERROR', 'TOOLBAR_SWITCH_FAILED', 'TIMEOUT', 'NETWORK_ERROR'].includes(f.errorCode)
+  )
   throw createDoubaoStructuredError(
     `豆包账号池中全部 ${failoverHistory.length} 个候选账号均不可用：${summaryText}`,
     {
-      errorCode: lastCode === 'LOGIN_REQUIRED' && failoverHistory.every((f) => f.errorCode === 'LOGIN_REQUIRED')
+      errorCode: allLogin
         ? 'LOGIN_REQUIRED'
-        : lastCode === 'QUOTA_EXHAUSTED' && failoverHistory.every((f) => f.errorCode === 'QUOTA_EXHAUSTED')
+        : allExhausted
           ? 'QUOTA_EXHAUSTED'
-          : 'ALL_ACCOUNTS_UNAVAILABLE',
-      retryable: failoverHistory.some((f) => f.errorCode === 'RATE_LIMITED'),
-      suggestedAction: 'inspect_account_pool_in_wishbox',
+          : allOffline
+            ? 'CDP_UNREACHABLE'
+            : lastCode === 'RATE_LIMITED'
+              ? 'RATE_LIMITED'
+              : 'ALL_ACCOUNTS_UNAVAILABLE',
+      retryable: hasTransient,
+      suggestedAction: allLogin
+        ? 'login_silent_worker_once'
+        : allOffline
+          ? 'start_account_worker'
+          : 'inspect_account_pool_in_wishbox',
       failoverHistory,
+      accountStatuses: selection.blocked,
+      ...(selection.earliestRetryAfterSec > 0 ? { retryAfterSec: selection.earliestRetryAfterSec } : {}),
     }
   )
 }
@@ -1669,11 +1747,25 @@ export async function continueDoubaoConversation({
       profileDir: getAccountProfileDir(account),
     })
     try {
-      try {
-        await bridge.connect()
-      } catch (connErr) {
+      let lastConnErr = null
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await bridge.connect()
+          lastConnErr = null
+          break
+        } catch (connErr) {
+          lastConnErr = connErr
+          bridge.close()
+          if (attempt === 0 && (await isCdpAlive(account.cdpPort, 1000))) {
+            await sleep(800)
+            continue
+          }
+          break
+        }
+      }
+      if (lastConnErr) {
         throw createDoubaoStructuredError(
-          `豆包账号 ${formatAccountTag(account)} 连接失败：${String(connErr?.message || connErr)}`,
+          `豆包账号 ${formatAccountTag(account)} 连接失败：${String(lastConnErr?.message || lastConnErr)}`,
           {
             errorCode: 'BOUND_ACCOUNT_OFFLINE',
             retryable: false,

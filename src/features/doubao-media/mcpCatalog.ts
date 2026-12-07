@@ -1,4 +1,4 @@
-/** 豆包媒体网关 MCP 协议元数据、10 个标准工具完整文档、实战教程与多客户端配置片段生成器。 */
+/** 豆包媒体网关 MCP 协议元数据、11 个标准工具完整文档、实战教程与多客户端配置片段生成器。 */
 
 export type McpToolCategory = "image" | "audio" | "voice" | "ops";
 export type McpTone = "blue" | "teal" | "purple" | "rose" | "amber" | "green";
@@ -110,13 +110,13 @@ export interface FaqItemDoc {
 /** 与 `src-tauri/resources/doubao-media/mcp_server.mjs` 对齐的服务端协议信息。 */
 export const MCP_SERVER_META = {
   name: "doubao-media-gateway",
-  version: "2.2.0",
+  version: "2.3.0",
   transport: "stdio",
   protocol: "JSON-RPC 2.0",
   defaultProtocolVersion: "2025-03-26",
   defaultGatewayPort: 27613,
   defaultCdpPort: 9226,
-  toolCount: 10,
+  toolCount: 11,
   backupSuffix: ".wishbox.backup",
 } as const;
 
@@ -144,7 +144,7 @@ export const MCP_CLIENT_GUIDES: Record<string, McpClientGuideMeta> = {
     format: "json",
     formatLabel: "JSON · mcpServers",
     reloadHint: "使用 ⌘Q 完全退出 Claude Desktop 后重新打开",
-    note: "安装后在输入框工具菜单中可看到 10 个 doubao_* 工具。",
+    note: "安装后在输入框工具菜单中可看到 11 个 doubao_* 工具。",
   },
   cursor: {
     format: "json",
@@ -467,11 +467,11 @@ export function buildAgentAutoInstallPrompt(
 
   lines.push(
     "5. **校验写入结果与语法合法性**：重新解析目标配置文件，确认 `command`、`args[0]` 与 `env.DOUBAO_MEDIA_DATA_DIR` 完全匹配且无语法错误。",
-    "6. **执行 Stdio MCP 握手冒烟测试**（零扣费，验证服务能正常启动并返回全部 10 个 `doubao_*` 工具）：",
+    "6. **执行 Stdio MCP 握手冒烟测试**（零扣费，验证服务能正常启动并返回全部 11 个 `doubao_*` 工具）：",
     "```bash",
     smokeCmd,
     "```",
-    "   - 预期 `stdout` 返回 2 行合法 JSON-RPC 2.0 响应：`id: 1` 包含 `serverInfo.name = \"doubao-media-gateway\"`，`id: 2` 的 `result.tools` 长度为 10。",
+    "   - 预期 `stdout` 返回 2 行合法 JSON-RPC 2.0 响应：`id: 1` 包含 `serverInfo.name = \"doubao-media-gateway\"`，`id: 2` 的 `result.tools` 长度为 11。",
   );
 
   if (options.includeUsageRules) {
@@ -500,11 +500,12 @@ export const AGENT_RULES_SNIPPET = `## 豆包媒体 MCP 使用规范（doubao-me
 - 首次生成素材前先调用 \`doubao_media_health\` 检查工位登录态与密钥池；若服务离线，调用 \`doubao_service_control\`（\`action: "start-all"\`）静默拉起。
 - 调用生图、BGM、SFX、配音工具时，**始终传入绝对 \`output_path\`**（或 \`workspace_root\` + 相对 \`output_path\`），确保产物直接落盘到当前项目目录。
 - 生成图标、贴图、立绘、Logo 等需要抠图的素材时，显式传入 \`transparent: true\`（或 \`background: "transparent"\`）。
-- 每次调用 \`doubao_generate_image\` 后记录返回的 \`conversationId\`；后续改色、微调细节或延展同系列画风时，优先使用 \`doubao_continue_conversation\` 续接同一会话。
+- 每次调用 \`doubao_generate_image\` 后记录返回的 \`conversationId\`；后续改色、微调细节或延展同系列画风时，优先使用 \`doubao_continue_conversation\` 续接同一会话（多账号池会自动强绑定路由回原创建账号，不跨号串话）。
+- 若返回 \`VERIFICATION_REQUIRED\`，请停止重试并提示用户在随心百宝对应账号的前台窗口手动完成人机验证后再继续（切勿绕过验证）。
 - 短促清脆的 UI/按钮/反馈音效优先使用 \`doubao_generate_sfx\` 的 \`provider: "local-sfx"\`（离线毫秒级零成本）；拟真 Foley 音效与循环 BGM 走方舟 \`ark\` 通道。
 - 配音前先调用 \`doubao_list_voices\` 挑选合适的 14 套官方角色预设，并配合 \`emotion\` 参数描述表演语气。`;
 
-/** 10 个标准 MCP Tools 完整中文文档（与 `mcp_server.mjs` TOOLS 列表保持 1:1 对齐）。 */
+/** 11 个标准 MCP Tools 完整中文文档（与 `mcp_server.mjs` TOOLS 列表保持 1:1 对齐）。 */
 export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
   {
     name: "doubao_media_health",
@@ -591,7 +592,12 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
       {
         name: "conversation_id",
         type: "string",
-        description: "传入已有会话 ID 可直接在该会话内继续生图，继承比例与透明设置。",
+        description: "传入已有会话 ID 可直接在该会话内继续生图（自动强绑定路由回原账号），继承比例与透明设置。",
+      },
+      {
+        name: "account_id",
+        type: "string",
+        description: "可选：为新对话指定隔离豆包账号 ID；省略则按账号池策略（默认 round-robin）自动轮询调度。",
       },
       {
         name: "same_chat",
@@ -630,7 +636,8 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
     returns: [
       { field: "absFile", description: "最终落盘的绝对 PNG 文件路径" },
       { field: "width / height / hasAlpha", description: "输出图片宽高与是否包含真实 Alpha 透明通道" },
-      { field: "conversationId", description: "豆包会话 ID，供后续多轮修图续接使用" },
+      { field: "conversationId", description: "豆包会话 ID，供后续多轮修图续接使用（已强绑定创建账号）" },
+      { field: "accountId / accountLabel / cdpPort", description: "实际承接本次生成的隔离豆包账号 ID、备注与 CDP 端口" },
       { field: "assistantReply / followUp", description: "豆包文字回复与编号追问建议（options）" },
       { field: "autoRecovered / seconds", description: "是否触发过丢图自愈重试及总耗时（秒）" },
     ],
@@ -651,7 +658,12 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         name: "conversation_id",
         type: "string",
         required: true,
-        description: "目标会话 ID（来自 doubao_generate_image、结构化报错或 doubao_list_conversations）。",
+        description: "目标会话 ID（来自 doubao_generate_image、结构化报错或 doubao_list_conversations，自动路由回原绑定账号）。",
+      },
+      {
+        name: "account_id",
+        type: "string",
+        description: "可选账号提示（仅用于未入账且离线侧栏找不到的历史会话；若账本已绑定则校验一致性，不一致报 ACCOUNT_MISMATCH）。",
       },
       {
         name: "prompt",
@@ -736,6 +748,7 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
       { field: "kind", description: "结果类型：image 或 text" },
       { field: "absFile", description: "expect_image=true 时的新图绝对路径" },
       { field: "assistantReply / followUp", description: "本轮助手文字回复与后续建议" },
+      { field: "accountId / accountLabel / cdpPort", description: "命中的绑定豆包账号信息" },
       { field: "turnCount / canContinue", description: "累计轮次与是否可继续续接" },
     ],
   },
@@ -756,6 +769,11 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         name: "conversation_id",
         type: "string",
         description: "可选：传入具体会话 ID 即可读取其近期对话轮次，而非列出全部会话。",
+      },
+      {
+        name: "account_id",
+        type: "string",
+        description: "可选：列表模式下按绑定豆包账号 ID 筛选；详情模式下作为未入账会话的归属提示。",
       },
       {
         name: "limit",
@@ -1100,6 +1118,46 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
     ],
   },
   {
+    name: "doubao_account_pool",
+    title: "豆包多账号池管理",
+    category: "ops",
+    categoryLabel: "诊断与运维",
+    tone: "blue",
+    channelLabel: "多工位隔离池",
+    costLabel: "零扣费 · 会话强绑定",
+    summary: "查看全部隔离豆包账号工位的实时状态、切换轮询调度策略，或在手动完成人机验证后重置待验证/冷却状态。",
+    details:
+      "支持 round-robin（默认顺序轮询）、least-used（最少使用）与 random（随机）三种新对话分配策略。已有会话始终强绑定回原创建账号；若某账号触发人机验证（needs_verify），不会自动跳过绕过，需用户在随心百宝前台手动完成后再恢复。",
+    params: [
+      {
+        name: "action",
+        type: "string",
+        defaultValue: "list",
+        enumValues: ["list", "strategy", "reset"],
+        description: "list 查看账号池实时状态；strategy 切换轮询策略；reset 清除冷却或待验证标记。",
+      },
+      {
+        name: "strategy",
+        type: "string",
+        enumValues: ["round-robin", "least-used", "random"],
+        description: "当 action=\"strategy\" 时的目标调度策略（默认 round-robin）。",
+      },
+      {
+        name: "id",
+        type: "string",
+        description: "可选：仅针对单个账号 ID 执行 reset；省略则重置全部账号状态。",
+      },
+    ],
+    exampleArgs: {
+      action: "list",
+    },
+    promptExample: "调用 doubao_account_pool 查看所有豆包隔离账号的在线、登录、绑定会话与待验证状态。",
+    returns: [
+      { field: "strategy / summary", description: "当前轮询策略及 total / enabled / healthy / needsVerify / coolingDown 统计" },
+      { field: "accounts[]", description: "各账号的 id、label、cdpPort、status、sessionCount、successCount 与 lastError" },
+    ],
+  },
+  {
     name: "doubao_service_control",
     title: "静默服务启停控制",
     category: "ops",
@@ -1109,7 +1167,7 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
     costLabel: "零弹窗 · 隔离运行",
     summary: "查看运行状态或纯后台静默启动/重启隔离豆包工位与本地 HTTP 网关，不触碰个人豆包。",
     details:
-      "当 doubao_media_health 显示工位或网关未启动时，Agent 可直接执行 action: \"start-all\" 自动拉起。若工位尚未登录豆包账号，仍需回到随心百宝界面点击一次「扫码登录豆包」。",
+      "当 doubao_media_health 显示工位或网关未启动时，Agent 可直接执行 action: \"start-all\" 自动拉起全部已启用账号。若工位尚未登录豆包账号，仍需回到随心百宝界面点击一次「扫码登录豆包」。",
     params: [
       {
         name: "action",
@@ -1117,6 +1175,11 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         required: true,
         enumValues: ["status", "start-all", "start-doubao", "restart-doubao", "restart-gateway"],
         description: "status 查状态；start-all 启动全部；start-doubao 仅启工位；restart-doubao / restart-gateway 单独重启。",
+      },
+      {
+        name: "account_id",
+        type: "string",
+        description: "可选：仅启停或查看单个隔离豆包账号工位；省略则作用于全部已启用账号。",
       },
     ],
     exampleArgs: {
@@ -1266,8 +1329,9 @@ export const HTTP_ROUTES_DOC: readonly HttpRouteDoc[] = [
   { method: "GET", path: "/v1/sfx/presets", summary: "本地 SFX 预设清单", note: "15 套离线物理建模拟音配方" },
   { method: "POST", path: "/v1/images/generations", summary: "Seedream 5.5 生图", note: "串行排队，支持 transparent / ratio / size / refs" },
   { method: "POST", path: "/v1/doubao/continue", summary: "多轮会话续接", note: "按 conversation_id 续接修图或纯文字追问" },
-  { method: "GET", path: "/v1/doubao/conversations", summary: "近期会话列表", note: "支持 ?limit=30&live=1 合并实时侧栏" },
-  { method: "GET", path: "/v1/doubao/conversation", summary: "读取单会话历史", note: "参数 ?id=<conversationId>&turns=8" },
+  { method: "GET", path: "/v1/doubao/conversations", summary: "近期会话列表", note: "支持 ?limit=30&live=1&account_id=... 合并多账号实时侧栏" },
+  { method: "GET", path: "/v1/doubao/conversation", summary: "读取单会话历史", note: "参数 ?id=<conversationId>&turns=8（自动路由原绑定账号）" },
+  { method: "GET", path: "/v1/doubao/accounts", summary: "多账号池状态与管理", note: "配套 POST /v1/doubao/accounts 及 /update /delete /strategy /reset" },
   { method: "POST", path: "/v1/audio/generations", summary: "BGM / SFX 音频生成", note: "别名 /v1/audio/music、/v1/audio/sfx" },
   { method: "POST", path: "/v1/audio/speech", summary: "角色语音合成 TTS", note: "优先 TTS 2.0/3.0，回退方舟 speaker://" },
 ];
@@ -1348,6 +1412,30 @@ export const ERROR_CODES_DOC: readonly ErrorCodeDoc[] = [
     retryable: true,
     meaning: "豆包服务端临时生成失败。",
     action: "等待片刻后在同会话或新会话直接重试。",
+  },
+  {
+    code: "VERIFICATION_REQUIRED",
+    retryable: false,
+    meaning: "当前豆包账号触发人机验证 / 安全验证弹窗（系统不会自动破解或跨号绕过）。",
+    action: "按返回的 accountLabel / cdpPort 在随心百宝「账号池」打开对应前台窗口手动完成验证，再切回后台或点恢复可用。",
+  },
+  {
+    code: "RATE_LIMITED",
+    retryable: true,
+    meaning: "当前豆包账号请求过于频繁，触发临时限流冷却。",
+    action: "新对话在多账号池下会自动轮询切换到其他健康账号；绑定会话请稍候再续接。",
+  },
+  {
+    code: "ACCOUNT_MISMATCH",
+    retryable: false,
+    meaning: "传入的 account_id 与该 conversation_id 已绑定的所属账号不一致。",
+    action: "去掉 account_id 参数让网关自动路由回原绑定账号，或改传正确的绑定账号 ID。",
+  },
+  {
+    code: "BOUND_ACCOUNT_OFFLINE / DISABLED",
+    retryable: false,
+    meaning: "该会话强绑定的豆包账号当前离线、已停用或已被删除（BOUND_ACCOUNT_NOT_FOUND）。",
+    action: "在「账号池」重新启用并启动对应账号工位后再续接（不会跨号串话）。",
   },
   {
     code: "TOAST_ERROR / TIMEOUT",

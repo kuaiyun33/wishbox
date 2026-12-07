@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   arkKeyBadge,
+  doubaoAccountBadge,
   formatBytes,
   formatCooldown,
   parseBatchArkKeys,
@@ -286,6 +287,252 @@ test("doubao-media resolveBrowserExe never silently falls back to system Chrome 
     else process.env.DOUBAO_BROWSER_BIN = prevBin;
     if (prevApp === undefined) delete process.env.DOUBAO_APP_EXE;
     else process.env.DOUBAO_APP_EXE = prevApp;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test("doubao-media doubaoAccountBadge covers all lifecycle states", () => {
+  const base = {
+    id: "default",
+    label: "主账号",
+    cdpPort: 9226,
+    cdpUrl: "http://127.0.0.1:9226",
+    sessionId: "doubao-media",
+    profileDirName: "chrome-profile",
+    profileDir: "/tmp/chrome-profile",
+    isDefault: true,
+    enabled: true,
+    status: "healthy" as const,
+    healthyNow: true,
+    running: true,
+    cdpAlive: true,
+    loggedIn: true as boolean | null,
+    hasVerification: false,
+    mode: "headless",
+    href: "https://www.doubao.com/chat/",
+    pending: 0,
+    sessionCount: 0,
+    cooldownUntil: 0,
+    cooldownRemainingSec: 0,
+    successCount: 2,
+    failCount: 0,
+    consecutiveFails: 0,
+    lastUsedAt: "",
+    lastError: "",
+    lastErrorCode: "",
+    accountHint: "",
+    createdAt: "",
+  };
+
+  assert.deepEqual(doubaoAccountBadge(base), { type: "success", text: "正常可用" });
+  assert.deepEqual(doubaoAccountBadge({ ...base, enabled: false }), { type: "default", text: "已停用" });
+  assert.deepEqual(doubaoAccountBadge({ ...base, mode: "logging_in" }), { type: "info", text: "登录中" });
+  assert.deepEqual(doubaoAccountBadge({ ...base, status: "needs_verify" }), { type: "error", text: "需手动验证" });
+  assert.deepEqual(doubaoAccountBadge({ ...base, hasVerification: true }), { type: "error", text: "需手动验证" });
+  assert.deepEqual(doubaoAccountBadge({ ...base, status: "exhausted", cooldownRemainingSec: 3600 }), {
+    type: "error",
+    text: "额度耗尽 · 1h",
+  });
+  assert.deepEqual(doubaoAccountBadge({ ...base, status: "rate_limited", cooldownRemainingSec: 75 }), {
+    type: "warning",
+    text: "限流 · 1m15s",
+  });
+  assert.deepEqual(doubaoAccountBadge({ ...base, running: false, cdpAlive: false }), {
+    type: "default",
+    text: "未启动",
+  });
+  assert.deepEqual(doubaoAccountBadge({ ...base, loggedIn: false }), { type: "warning", text: "待登录" });
+  assert.deepEqual(doubaoAccountBadge({ ...base, mode: "visible", loggedIn: true }), {
+    type: "info",
+    text: "前台已登录",
+  });
+});
+
+test("doubao-media multi-account pool bootstrap, round-robin scheduling and needs_verify protection", async () => {
+  const poolMod = await import("../src-tauri/resources/doubao-media/doubao_account_pool.mjs");
+  const bridgeMod = await import("../src-tauri/resources/doubao-media/lib/bridge.mjs");
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "wishbox-pool-test-"));
+  const prevData = process.env.DOUBAO_MEDIA_DATA_DIR;
+  const prevPort = process.env.DOUBAO_CDP_PORT;
+  try {
+    process.env.DOUBAO_MEDIA_DATA_DIR = tmpData;
+    process.env.DOUBAO_CDP_PORT = "9226";
+
+    // 零迁移引导默认主账号（复用原 doubao-media 分舱与 chrome-profile 目录）
+    const init = poolMod.getAccountPoolPublicState();
+    assert.equal(init.strategy, "round-robin");
+    assert.equal(init.accounts.length, 1);
+    assert.equal(init.accounts[0].id, "default");
+    assert.equal(init.accounts[0].sessionId, "doubao-media");
+    assert.equal(init.accounts[0].profileDirName, "chrome-profile");
+    assert.equal(init.accounts[0].cdpPort, 9226);
+
+    // 新增账号自动分配递增端口，端口冲突与删除主账号均应拒绝
+    const added2 = poolMod.addDoubaoAccount({ label: "备用号 A" });
+    const added3 = poolMod.addDoubaoAccount({ label: "备用号 B" });
+    assert.equal(added2.account.cdpPort, 9227);
+    assert.equal(added3.account.cdpPort, 9228);
+    assert.throws(() => poolMod.addDoubaoAccount({ label: "冲突号", cdpPort: 9227 }), /占用/);
+    assert.throws(() => poolMod.deleteDoubaoAccount("default"), /不可删除/);
+
+    // 锁文件按账号隔离
+    assert.ok(poolMod.getAccountLockFile("default").endsWith("doubao-media.lock"));
+    assert.ok(poolMod.getAccountLockFile(added2.account.id).endsWith(`doubao-media-${added2.account.id}.lock`));
+
+    // round-robin 连续轮询顺序应依次命中 3 个账号
+    const firstOrder = [
+      poolMod.selectCandidateAccounts({ advanceCursor: true }).candidates[0].id,
+      poolMod.selectCandidateAccounts({ advanceCursor: true }).candidates[0].id,
+      poolMod.selectCandidateAccounts({ advanceCursor: true }).candidates[0].id,
+      poolMod.selectCandidateAccounts({ advanceCursor: true }).candidates[0].id,
+    ];
+    assert.deepEqual(firstOrder, ["default", added2.account.id, added3.account.id, "default"]);
+
+    // 故障分类：人机验证禁止新对话自动故障转移绕过，提示词拒答不影响账号健康度
+    const verifyCls = poolMod.classifyDoubaoAccountFailure("VERIFICATION_REQUIRED", "请完成人机验证");
+    assert.equal(verifyCls.status, "needs_verify");
+    assert.equal(verifyCls.affectsAccount, true);
+    assert.equal(verifyCls.failoverNewChat, false);
+
+    const policyCls = poolMod.classifyDoubaoAccountFailure("POLICY_REFUSED", "涉及敏感内容");
+    assert.equal(policyCls.affectsAccount, false);
+    assert.equal(policyCls.failoverNewChat, false);
+
+    // 瞬时页面/服务端/断连异常允许新对话跨号接管
+    for (const code of ["GENERATION_FAILED", "TOAST_ERROR", "TOOLBAR_SWITCH_FAILED", "TIMEOUT", "NETWORK_ERROR"]) {
+      const cls = poolMod.classifyDoubaoAccountFailure(code, "临时故障");
+      assert.equal(cls.affectsAccount, true, `${code} should affect account`);
+      assert.equal(cls.failoverNewChat, true, `${code} should allow new-chat failover`);
+    }
+
+    // 探活自愈：offline / login_required 在线登录后自动恢复 healthy，但 needs_verify 绝不自动解除
+    poolMod.recordAccountFailure(added3.account.id, { errorCode: "LOGIN_REQUIRED", errorMessage: "尚未登录" });
+    assert.equal(
+      poolMod.syncAccountLiveProbe(added3.account.id, { cdpAlive: true, loggedIn: true, hasVerification: false, accountHint: "小豆包3" }),
+      true,
+    );
+    const healed = poolMod.getAccountPoolPublicState().accounts.find((a: { id: string }) => a.id === added3.account.id);
+    assert.equal(healed.status, "healthy");
+    assert.equal(healed.accountHint, "小豆包3");
+
+    // 探活提前止损：检测到人机验证主动标为 needs_verify，后续即便 hasVerification=false 也不自动解封
+    assert.equal(
+      poolMod.syncAccountLiveProbe(added3.account.id, { cdpAlive: true, loggedIn: true, hasVerification: true }),
+      true,
+    );
+    assert.equal(
+      poolMod.syncAccountLiveProbe(added3.account.id, { cdpAlive: true, loggedIn: true, hasVerification: false }),
+      false,
+    );
+    assert.equal(
+      poolMod.getAccountPoolPublicState().accounts.find((a: { id: string }) => a.id === added3.account.id).status,
+      "needs_verify",
+    );
+    poolMod.resetAccountCooldown({ id: added3.account.id });
+
+    // markRoundRobinCursor 对齐游标到实际承接账号
+    poolMod.markRoundRobinCursor(added2.account.id);
+    assert.equal(poolMod.selectCandidateAccounts({ advanceCursor: false }).candidates[0].id, added3.account.id);
+
+    assert.equal(bridgeMod.classifyDoubaoReplyError("请先完成安全验证后继续").errorCode, "VERIFICATION_REQUIRED");
+    assert.equal(bridgeMod.classifyDoubaoReplyError("请求过于频繁，请稍后再试").errorCode, "RATE_LIMITED");
+
+    // 标记 added2 为 needs_verify：即使时间推进 24 小时也不会自动解封
+    poolMod.recordAccountFailure(added2.account.id, {
+      errorCode: "VERIFICATION_REQUIRED",
+      errorMessage: "检测到安全验证弹窗",
+    });
+    const futureNow = Date.now() + 24 * 3600 * 1000;
+    const afterVerify = poolMod.selectCandidateAccounts({ advanceCursor: false, now: futureNow });
+    assert.deepEqual(
+      afterVerify.candidates.map((c: { id: string }) => c.id).sort(),
+      [added3.account.id, "default"].sort(),
+    );
+    assert.equal(afterVerify.blocked.length, 1);
+    assert.equal(afterVerify.blocked[0].id, added2.account.id);
+    assert.equal(afterVerify.blocked[0].status, "needs_verify");
+
+    // 额度耗尽与限流应进入冷却，重置后全部恢复 healthy
+    poolMod.recordAccountFailure(added3.account.id, { errorCode: "RATE_LIMITED", errorMessage: "发送太快" });
+    const midState = poolMod.getAccountPoolPublicState();
+    assert.equal(midState.summary.needsVerify, 1);
+    assert.equal(midState.summary.coolingDown, 1);
+
+    poolMod.resetAccountCooldown({ all: true });
+    const resetState = poolMod.getAccountPoolPublicState();
+    assert.equal(resetState.summary.needsVerify, 0);
+    assert.equal(resetState.summary.coolingDown, 0);
+    assert.equal(resetState.summary.healthy, 3);
+
+    // 切换调度策略 & 删除非默认账号
+    poolMod.setAccountPoolStrategy("least-used");
+    assert.equal(poolMod.getAccountPoolPublicState().strategy, "least-used");
+    poolMod.deleteDoubaoAccount(added3.account.id);
+    assert.equal(poolMod.getAccountPoolPublicState().accounts.length, 2);
+  } finally {
+    if (prevData === undefined) delete process.env.DOUBAO_MEDIA_DATA_DIR;
+    else process.env.DOUBAO_MEDIA_DATA_DIR = prevData;
+    if (prevPort === undefined) delete process.env.DOUBAO_CDP_PORT;
+    else process.env.DOUBAO_CDP_PORT = prevPort;
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
+test("doubao-media resolveConversationAccount enforces strict session affinity", async () => {
+  const poolMod = await import("../src-tauri/resources/doubao-media/doubao_account_pool.mjs");
+  const mediaMod = await import("../src-tauri/resources/doubao-media/doubao_media.mjs");
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "wishbox-affinity-test-"));
+  const prevData = process.env.DOUBAO_MEDIA_DATA_DIR;
+  try {
+    process.env.DOUBAO_MEDIA_DATA_DIR = tmpData;
+    const acc2 = poolMod.addDoubaoAccount({ label: "二号工位", cdpPort: 9240 }).account;
+
+    // 1. 已绑定到 acc2 的会话应强路由到 acc2
+    mediaMod.upsertSessionLedger({
+      conversationId: "38458871997114114",
+      title: "UI-15 天命星盘",
+      accountId: acc2.id,
+      accountLabel: acc2.label,
+      cdpPort: acc2.cdpPort,
+    });
+    const hit = await mediaMod.resolveConversationAccount("38458871997114114", { allowLiveProbe: false });
+    assert.equal(hit.account.id, acc2.id);
+    assert.equal(hit.source, "ledger");
+
+    // 2. 传入冲突 accountId 必须报 ACCOUNT_MISMATCH，绝不跨号串话
+    await assert.rejects(
+      () =>
+        mediaMod.resolveConversationAccount("38458871997114114", {
+          accountId: "default",
+          allowLiveProbe: false,
+        }),
+      (err: { structured?: { errorCode?: string; accountId?: string } }) =>
+        err?.structured?.errorCode === "ACCOUNT_MISMATCH" && err?.structured?.accountId === acc2.id,
+    );
+
+    // 3. 升级前无 accountId 的旧账本记录应平滑回退到 default
+    mediaMod.upsertSessionLedger({
+      conversationId: "legacy_conv_001",
+      title: "旧版单工位会话",
+    });
+    const legacyHit = await mediaMod.resolveConversationAccount("legacy_conv_001", { allowLiveProbe: false });
+    assert.equal(legacyHit.account.id, "default");
+
+    // 4. 多账号下完全未知会话且不探测在线侧栏时应报 CONVERSATION_OWNER_UNKNOWN
+    await assert.rejects(
+      () => mediaMod.resolveConversationAccount("unknown_conv_999", { allowLiveProbe: false }),
+      (err: { structured?: { errorCode?: string } }) => err?.structured?.errorCode === "CONVERSATION_OWNER_UNKNOWN",
+    );
+
+    // 5. 绑定账号被删除后应报 BOUND_ACCOUNT_NOT_FOUND
+    poolMod.deleteDoubaoAccount(acc2.id);
+    await assert.rejects(
+      () => mediaMod.resolveConversationAccount("38458871997114114", { allowLiveProbe: false }),
+      (err: { structured?: { errorCode?: string } }) => err?.structured?.errorCode === "BOUND_ACCOUNT_NOT_FOUND",
+    );
+  } finally {
+    if (prevData === undefined) delete process.env.DOUBAO_MEDIA_DATA_DIR;
+    else process.env.DOUBAO_MEDIA_DATA_DIR = prevData;
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });

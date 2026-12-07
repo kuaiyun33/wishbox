@@ -6,6 +6,7 @@ import type {
   ArkKeyStrategy,
   ConversationDetail,
   ConversationItem,
+  DoubaoAccountStrategy,
   DoubaoLogsResponse,
   DoubaoMediaState,
   IsolationReport,
@@ -17,7 +18,7 @@ import type {
   VoicePresetItem,
 } from "../types/doubaoMedia";
 
-export type DoubaoMediaTab = "overview" | "keys" | "sessions" | "logs" | "mcp";
+export type DoubaoMediaTab = "overview" | "accounts" | "keys" | "sessions" | "logs" | "mcp";
 
 function errText(cause: unknown): string {
   if (typeof cause === "string") return cause;
@@ -134,24 +135,60 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     return await applyStateCommand("doubao_media_stop_all");
   }
 
-  async function startWorker(): Promise<DoubaoMediaState> {
-    return await applyStateCommand("doubao_media_start_worker");
+  async function startWorker(accountId?: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_start_worker", accountId ? { accountId } : { accountId: null });
   }
 
-  async function stopWorker(): Promise<DoubaoMediaState> {
-    return await applyStateCommand("doubao_media_stop_worker");
+  async function stopWorker(accountId?: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_stop_worker", accountId ? { accountId } : { accountId: null });
   }
 
-  async function restartWorker(): Promise<DoubaoMediaState> {
-    return await applyStateCommand("doubao_media_restart_worker");
+  async function restartWorker(accountId?: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_restart_worker", accountId ? { accountId } : { accountId: null });
   }
 
-  async function loginWorker(): Promise<DoubaoMediaState> {
-    return await applyStateCommand("doubao_media_login_worker");
+  async function loginWorker(accountId?: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_login_worker", accountId ? { accountId } : { accountId: null });
   }
 
-  async function showWorker(): Promise<DoubaoMediaState> {
-    return await applyStateCommand("doubao_media_show_worker");
+  async function showWorker(accountId?: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_show_worker", accountId ? { accountId } : { accountId: null });
+  }
+
+  async function hideWorker(accountId?: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_hide_worker", accountId ? { accountId } : { accountId: null });
+  }
+
+  async function addDoubaoAccount(input: { label: string; cdpPort?: number | null; autoLogin?: boolean }): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_accounts_add", {
+      label: input.label,
+      cdpPort: input.cdpPort ?? null,
+      autoLogin: input.autoLogin ?? false,
+    });
+  }
+
+  async function updateDoubaoAccount(
+    id: string,
+    patch: { label?: string; enabled?: boolean; cdpPort?: number | null },
+  ): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_accounts_update", {
+      id,
+      label: patch.label ?? null,
+      enabled: patch.enabled ?? null,
+      cdpPort: patch.cdpPort ?? null,
+    });
+  }
+
+  async function deleteDoubaoAccount(id: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_accounts_delete", { id });
+  }
+
+  async function setDoubaoAccountStrategy(strategy: DoubaoAccountStrategy): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_accounts_strategy", { strategy });
+  }
+
+  async function resetDoubaoAccounts(id?: string): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_accounts_reset", { id: id ?? null });
   }
 
   async function startGateway(): Promise<DoubaoMediaState> {
@@ -252,18 +289,22 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     if (sRaw) sfxPresets.value = normalizeSfxPresets(sRaw);
   }
 
-  async function loadConversations(limit = 30, live = true): Promise<ConversationItem[]> {
+  async function loadConversations(limit = 50, live = true, accountId?: string): Promise<ConversationItem[]> {
     const raw = await invoke<{
       conversations?: ConversationItem[];
       liveNote?: string;
-    }>("doubao_media_list_conversations", { limit, live });
+    }>("doubao_media_list_conversations", { limit, live, accountId: accountId || null });
     conversations.value = Array.isArray(raw?.conversations) ? raw.conversations : [];
     conversationsNote.value = raw?.liveNote ?? "";
     return conversations.value;
   }
 
-  async function readConversation(conversationId: string, turns = 8): Promise<ConversationDetail> {
-    return await invoke<ConversationDetail>("doubao_media_read_conversation", { conversationId, turns });
+  async function readConversation(conversationId: string, turns = 8, accountId?: string): Promise<ConversationDetail> {
+    return await invoke<ConversationDetail>("doubao_media_read_conversation", {
+      conversationId,
+      turns,
+      accountId: accountId || null,
+    });
   }
 
   async function generateImage(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -336,6 +377,12 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     restartWorker,
     loginWorker,
     showWorker,
+    hideWorker,
+    addDoubaoAccount,
+    updateDoubaoAccount,
+    deleteDoubaoAccount,
+    setDoubaoAccountStrategy,
+    resetDoubaoAccounts,
     startGateway,
     stopGateway,
     restartGateway,

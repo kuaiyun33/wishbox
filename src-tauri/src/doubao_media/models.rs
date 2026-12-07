@@ -5,6 +5,12 @@ use serde_json::Value;
 
 /// 本地 HTTP 媒体网关默认兜底端口（冷门高位端口，避开 8787 等常用端口；首次运行还会自动分配空闲随机端口并持久化）。
 pub(crate) const DEFAULT_GATEWAY_PORT: u16 = 27613;
+/// 默认主账号固定 ID（零迁移复用既有 `doubao-media` 内置浏览器分舱与 `chrome-profile`）。
+pub(crate) const DEFAULT_ACCOUNT_ID: &str = "default";
+/// 默认主账号内置浏览器逻辑会话 ID。
+pub(crate) const DEFAULT_EMBEDDED_SESSION_ID: &str = "doubao-media";
+/// 默认主账号外部浏览器 Profile 子目录名。
+pub(crate) const DEFAULT_PROFILE_DIR_NAME: &str = "chrome-profile";
 
 /// 持久化配置（存放在 app_data_dir()/doubao-media/config.json）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +244,136 @@ pub(crate) struct LogsResponse {
     pub boot: Vec<String>,
 }
 
+/// `doubao_accounts.json` 单条持久化账号记录（与 Node `doubao_account_pool.mjs` 共享同一文件）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoubaoAccountRecord {
+    pub id: String,
+    pub label: String,
+    pub cdp_port: u16,
+    pub session_id: String,
+    pub profile_dir_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_healthy")]
+    pub status: String,
+    #[serde(default)]
+    pub cooldown_until: i64,
+    #[serde(default)]
+    pub success_count: u64,
+    #[serde(default)]
+    pub fail_count: u64,
+    #[serde(default)]
+    pub consecutive_fails: u64,
+    #[serde(default)]
+    pub last_used_at: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub last_error_code: String,
+    #[serde(default)]
+    pub account_hint: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_healthy() -> String {
+    "healthy".to_string()
+}
+
+fn default_pool_version() -> u32 {
+    1
+}
+
+fn default_account_strategy() -> String {
+    "round-robin".to_string()
+}
+
+/// `doubao_accounts.json` 持久化根结构。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoubaoAccountPoolFile {
+    #[serde(default = "default_pool_version")]
+    pub version: u32,
+    #[serde(default = "default_account_strategy")]
+    pub strategy: String,
+    #[serde(default)]
+    pub rr_cursor: usize,
+    #[serde(default)]
+    pub last_rr_account_id: String,
+    #[serde(default)]
+    pub last_account_id: String,
+    #[serde(default)]
+    pub accounts: Vec<DoubaoAccountRecord>,
+}
+
+/// 暴露给前端的单条豆包账号实时状态快照。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoubaoAccountEntry {
+    pub id: String,
+    pub label: String,
+    pub cdp_port: u16,
+    pub cdp_url: String,
+    pub session_id: String,
+    pub profile_dir: String,
+    pub is_default: bool,
+    pub enabled: bool,
+    /// `healthy` | `rate_limited` | `exhausted` | `needs_verify` | `login_required` | `offline` | `error` | `disabled`
+    pub status: String,
+    pub healthy_now: bool,
+    pub cooldown_remaining_sec: u64,
+    pub running: bool,
+    pub cdp_alive: bool,
+    pub logged_in: Option<bool>,
+    pub has_verification: bool,
+    /// `stopped` | `headless` | `visible` | `logging_in`
+    pub mode: String,
+    pub href: String,
+    pub pending: u64,
+    pub worker_process_count: usize,
+    pub visible_window_count: usize,
+    pub session_count: usize,
+    pub success_count: u64,
+    pub fail_count: u64,
+    pub consecutive_fails: u64,
+    pub last_used_at: String,
+    pub last_error: String,
+    pub last_error_code: String,
+    pub account_hint: String,
+    pub created_at: String,
+}
+
+/// 豆包多账号工位池统计摘要。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoubaoAccountPoolSummary {
+    pub total: usize,
+    pub enabled: usize,
+    pub online: usize,
+    pub logged_in: usize,
+    pub healthy: usize,
+    pub cooling_down: usize,
+    pub exhausted: usize,
+    pub needs_verify: usize,
+    pub login_required: usize,
+    pub total_pending: u64,
+}
+
+/// 豆包多账号工位池公开状态。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoubaoAccountPoolState {
+    pub strategy: String,
+    pub last_account_id: String,
+    pub summary: DoubaoAccountPoolSummary,
+    pub accounts: Vec<DoubaoAccountEntry>,
+}
+
 /// 完整豆包媒体网关前端快照。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -246,6 +382,7 @@ pub(crate) struct DoubaoMediaState {
     pub voice_credentials: VoiceCredentialsSummary,
     pub env: RuntimeEnvInfo,
     pub worker: WorkerStatus,
+    pub account_pool: DoubaoAccountPoolState,
     pub gateway: GatewayStatus,
     pub ark_pool: ArkPoolState,
     pub autostart_enabled: bool,

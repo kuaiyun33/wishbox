@@ -4,12 +4,11 @@
 //! - 管理本地 HTTP 媒体网关子进程与端口冲突恢复
 //! - 管理 macOS LaunchAgent 开机自启与活动日志缓冲
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,8 +20,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::codex_service::cdp_ws::{cdp_call, cdp_evaluate, is_safe_loopback_cdp_ws};
 
 use super::models::{
-    ArkKeyEntry, ArkPoolState, ArkPoolSummary, DetectedBrowser, DoubaoMediaConfig, GatewayStats,
-    GatewayStatus, IsolationReport, LogEntry, PreviewFileResponse, RuntimeEnvInfo, WorkerStatus,
+    ArkKeyEntry, ArkPoolState, ArkPoolSummary, DEFAULT_ACCOUNT_ID, DetectedBrowser,
+    DoubaoAccountEntry, DoubaoAccountPoolState, DoubaoAccountPoolSummary, DoubaoAccountRecord,
+    DoubaoMediaConfig, GatewayStats, GatewayStatus, IsolationReport, LogEntry,
+    PreviewFileResponse, RuntimeEnvInfo, WorkerStatus,
 };
 use super::store;
 
@@ -75,11 +76,57 @@ const DOUBAO_AUTH_COOKIE_NAMES: &[&str] = &[
 
 static ACTIVITY_LOGS: OnceLock<Mutex<VecDeque<LogEntry>>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-/// 登录监听线程代际号：每次启动新登录流或停止工位自增，防止旧线程并发误关新窗口。
-static LOGIN_WATCHER_GEN: AtomicU64 = AtomicU64::new(0);
-static LOGIN_WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 按账号隔离的登录监听线程状态（account_id -> (generation, active)），支持多账号独立扫码互不干扰。
+static LOGIN_WATCHERS: OnceLock<Mutex<HashMap<String, (u64, bool)>>> = OnceLock::new();
 static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, ProbeToolsCache)>>> = OnceLock::new();
 static UA_CACHE: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+
+fn login_watchers() -> &'static Mutex<HashMap<String, (u64, bool)>> {
+    LOGIN_WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bump_login_watcher(account_id: &str, active: bool) -> u64 {
+    let mut guard = login_watchers().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(account_id.to_string()).or_insert((0, false));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = active;
+    entry.0
+}
+
+fn current_login_watcher_gen(account_id: &str) -> u64 {
+    login_watchers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(account_id)
+        .map(|(g, _)| *g)
+        .unwrap_or(0)
+}
+
+fn finish_login_watcher(account_id: &str, watcher_gen: u64) {
+    let mut guard = login_watchers().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get_mut(account_id)
+        && entry.0 == watcher_gen
+    {
+        entry.1 = false;
+    }
+}
+
+fn is_account_logging_in(account_id: &str) -> bool {
+    login_watchers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(account_id)
+        .map(|(_, active)| *active)
+        .unwrap_or(false)
+}
+
+fn any_account_logging_in() -> bool {
+    login_watchers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|(_, active)| *active)
+}
 
 /// 动态匹配本机浏览器真实主版本号构造正常 macOS UA（去除 HeadlessChrome 且避免 UA 与 Sec-CH-UA 版本冲突）。
 fn resolve_chrome_user_agent(browser_bin: &str) -> String {
@@ -188,12 +235,20 @@ fn no_proxy_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, Strin
 /// 查找内置豆包媒体引擎目录（打包 `.app` 内资源优先，开发模式自动定位仓库内 `src-tauri/resources/doubao-media`）。
 pub(crate) fn resolve_engine_dir(app: &AppHandle) -> PathBuf {
     let mut candidates = Vec::new();
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // 开发预览模式优先读取源码目录脚本，避免命中 target/debug 里的过期副本
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(manifest_dir.join("resources").join("doubao-media"));
+    }
     if let Ok(res_dir) = app.path().resource_dir() {
         candidates.push(res_dir.join("resources").join("doubao-media"));
         candidates.push(res_dir.join("doubao-media"));
     }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("resources").join("doubao-media"));
+    #[cfg(not(debug_assertions))]
+    {
+        candidates.push(manifest_dir.join("resources").join("doubao-media"));
+    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("src-tauri").join("resources").join("doubao-media"));
         candidates.push(cwd.join("resources").join("doubao-media"));
@@ -683,24 +738,42 @@ fn restore_missing_auth_cookies(port: u16, saved: &[Value]) -> usize {
     restored
 }
 
-/// 探测指定 CDP 端口上的豆包页面登录态与 URL（纯 Rust 零子进程，超时 1.8s）。
-pub(crate) fn probe_cdp_worker(port: u16) -> (bool, Option<bool>, String, Option<String>) {
+/// 单端口只读 CDP 探测结果（含登录态、人机验证浮层只读检测与账号昵称提示）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CdpProbeDetail {
+    pub cdp_alive: bool,
+    pub logged_in: Option<bool>,
+    pub has_verification: bool,
+    pub account_hint: String,
+    pub href: String,
+    pub error: Option<String>,
+}
+
+/// 探测指定 CDP 端口上的豆包页面登录态、只读人机验证浮层与 URL（纯 Rust 零子进程，超时 1.8s）。
+pub(crate) fn probe_cdp_worker_detail(port: u16) -> CdpProbeDetail {
     let Ok(client) = no_proxy_client(2) else {
-        return (false, None, String::new(), None);
+        return CdpProbeDetail::default();
     };
     let ver_url = format!("http://127.0.0.1:{port}/json/version");
     let Ok(ver_resp) = client.get(&ver_url).send() else {
-        return (false, None, String::new(), None);
+        return CdpProbeDetail::default();
     };
     if !ver_resp.status().is_success() {
-        return (false, None, String::new(), None);
+        return CdpProbeDetail::default();
     }
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let Ok(list_resp) = client.get(&list_url).send() else {
-        return (true, None, String::new(), Some("CDP 已响应，但获取页面列表失败".to_string()));
+        return CdpProbeDetail {
+            cdp_alive: true,
+            error: Some("CDP 已响应，但获取页面列表失败".to_string()),
+            ..Default::default()
+        };
     };
     let Ok(targets) = list_resp.json::<Vec<Value>>() else {
-        return (true, None, String::new(), None);
+        return CdpProbeDetail {
+            cdp_alive: true,
+            ..Default::default()
+        };
     };
     let chat = targets.iter().find(|t| {
         let url = t.get("url").and_then(Value::as_str).unwrap_or("");
@@ -708,7 +781,10 @@ pub(crate) fn probe_cdp_worker(port: u16) -> (bool, Option<bool>, String, Option
             && (url.contains("doubao.com/chat") || url.contains("doubao-chat/chat"))
     });
     let Some(page) = chat else {
-        return (true, None, String::new(), None);
+        return CdpProbeDetail {
+            cdp_alive: true,
+            ..Default::default()
+        };
     };
     let href = page
         .get("url")
@@ -720,58 +796,141 @@ pub(crate) fn probe_cdp_worker(port: u16) -> (bool, Option<bool>, String, Option
         .and_then(Value::as_str)
         .unwrap_or("");
     if !is_safe_loopback_cdp_ws(ws, port) {
-        return (true, None, href, None);
+        return CdpProbeDetail {
+            cdp_alive: true,
+            href,
+            ..Default::default()
+        };
     }
 
     let expr = r#"(() => {
       try {
-        if (document.readyState === 'loading') return null;
+        if (document.readyState === 'loading') return { loggedIn: null, hasVerification: false, accountHint: '' };
+        let loggedIn = null;
         const explicitLogin = document.querySelector('[data-testid="to_login_button"]');
         if (explicitLogin) {
           const r = explicitLogin.getBoundingClientRect();
-          if (r.width > 20 && r.height > 16) return false;
+          if (r.width > 20 && r.height > 16) loggedIn = false;
         }
-        const hasLoginBtn = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
-          const r = b.getBoundingClientRect();
-          return r.width > 40 && r.height > 20 && (b.innerText || '').trim() === '登录';
-        });
-        if (hasLoginBtn) return false;
-        if (localStorage.getItem('flow_web_has_login') === 'true') return true;
-        if (/用户\d+/.test(document.body?.innerText || '')) return true;
-        return null;
-      } catch { return null; }
+        if (loggedIn === null) {
+          const hasLoginBtn = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
+            const r = b.getBoundingClientRect();
+            return r.width > 40 && r.height > 20 && (b.innerText || '').trim() === '登录';
+          });
+          if (hasLoginBtn) loggedIn = false;
+        }
+        if (loggedIn === null) {
+          if (localStorage.getItem('flow_web_has_login') === 'true') loggedIn = true;
+          else if (/用户\d+/.test(document.body?.innerText || '')) loggedIn = true;
+        }
+        const isVis = (el, minW, minH) => {
+          if (!el) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= minW && r.height >= minH && r.bottom > 0 && r.right > 0;
+        };
+        let hasVerification = false;
+        for (const el of document.querySelectorAll('iframe[src*="captcha"],iframe[src*="verify"],[id*="captcha" i],[class*="captcha" i],[class*="secsdk" i],[class*="verify-modal" i],[class*="tt-verify" i]')) {
+          if (isVis(el, 120, 80)) { hasVerification = true; break; }
+        }
+        if (!hasVerification) {
+          for (const el of document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i]')) {
+            if (!isVis(el, 180, 100)) continue;
+            const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+            if (txt && txt.length < 600 && /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|验证你是真人/.test(txt)) {
+              hasVerification = true;
+              break;
+            }
+          }
+        }
+        let accountHint = '';
+        if (loggedIn === true) {
+          const sidebar = document.querySelector('[data-testid="flow_chat_sidebar"], nav, aside') || document.body;
+          const btn = sidebar?.querySelector?.('[data-testid*="user_info"],[data-testid*="avatar"],[data-testid*="account"]');
+          const raw = (btn?.innerText || btn?.getAttribute?.('aria-label') || btn?.getAttribute?.('title') || '').replace(/\s+/g, ' ').trim();
+          if (raw && raw.length >= 2 && raw.length <= 32 && !/^(登录|注册|设置|头像)$/.test(raw)) {
+            accountHint = raw;
+          } else {
+            const m = (sidebar?.innerText || '').slice(-300).match(/用户\d{4,}/);
+            if (m) accountHint = m[0];
+          }
+        }
+        return { loggedIn, hasVerification, accountHint };
+      } catch { return { loggedIn: null, hasVerification: false, accountHint: '' }; }
     })()"#;
 
     match cdp_evaluate(ws, port, expr, Duration::from_millis(1800)) {
-        Ok(Value::Bool(b)) => (true, Some(b), href, None),
-        Ok(_) => (true, None, href, None),
-        Err(e) => (true, None, href, Some(e)),
+        Ok(Value::Object(map)) => CdpProbeDetail {
+            cdp_alive: true,
+            logged_in: map.get("loggedIn").and_then(Value::as_bool),
+            has_verification: map
+                .get("hasVerification")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            account_hint: map
+                .get("accountHint")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(48)
+                .collect(),
+            href,
+            error: None,
+        },
+        Ok(Value::Bool(b)) => CdpProbeDetail {
+            cdp_alive: true,
+            logged_in: Some(b),
+            href,
+            ..Default::default()
+        },
+        Ok(_) => CdpProbeDetail {
+            cdp_alive: true,
+            href,
+            ..Default::default()
+        },
+        Err(e) => CdpProbeDetail {
+            cdp_alive: true,
+            href,
+            error: Some(e),
+            ..Default::default()
+        },
     }
 }
 
-/// 优雅停止隔离豆包工位进程树（优先发送 CDP `Browser.close` 让 Chrome 将 Cookie/IndexedDB 完整落盘，绝不触碰个人浏览器或豆包）。
-fn stop_worker_inner(app: &AppHandle, invalidate_watcher: bool) -> Result<usize, String> {
+/// 探测指定 CDP 端口上的豆包页面登录态与 URL（兼容旧元组签名）。
+pub(crate) fn probe_cdp_worker(port: u16) -> (bool, Option<bool>, String, Option<String>) {
+    let d = probe_cdp_worker_detail(port);
+    (d.cdp_alive, d.logged_in, d.href, d.error)
+}
+
+/// 优雅停止单个指定豆包账号的隔离工位进程树（绝不触碰其他账号、个人浏览器或个人豆包）。
+pub(crate) fn stop_account_worker_record(
+    app: &AppHandle,
+    data_dir: &Path,
+    rec: &DoubaoAccountRecord,
+    invalidate_watcher: bool,
+) -> Result<usize, String> {
     if invalidate_watcher {
-        LOGIN_WATCHER_GEN.fetch_add(1, Ordering::SeqCst);
-        LOGIN_WATCHER_ACTIVE.store(false, Ordering::SeqCst);
+        bump_login_watcher(&rec.id, false);
     }
-    let cfg = store::load_config(app)?;
-    let data_dir = store::data_dir(app)?;
-    let profile_dir = store::profile_dir_in(&data_dir);
+    let profile_dir = store::account_profile_dir_in(data_dir, rec);
 
     // 优先关闭随心百宝内置原生 WKWebView 会话及其回环 CDP 桥接（持久化 Cookie 由 WebKit 自动保留）
-    let embedded_closed = crate::embedded_browser::close_session(app, EMBEDDED_SESSION_ID).unwrap_or(false);
-    crate::embedded_browser::cdp_bridge::stop_bridge_for_session(EMBEDDED_SESSION_ID);
+    let embedded_closed =
+        crate::embedded_browser::close_session(app, &rec.session_id).unwrap_or(false);
+    crate::embedded_browser::cdp_bridge::stop_bridge_for_session(&rec.session_id);
 
-    let snap = inspect_process_tree(&profile_dir, cfg.cdp_port);
+    let snap = inspect_process_tree(&profile_dir, rec.cdp_port);
     let count = snap.worker_pids.len() + usize::from(embedded_closed);
 
     if !snap.worker_pids.is_empty() {
         // 第 1 级：发送 CDP Browser.close，触发 Chrome Network Service 有序 flush Cookie SQLite 并标记 exit_type = Normal
-        if let Some(browser_ws) = fetch_browser_ws_url(cfg.cdp_port) {
+        if let Some(browser_ws) = fetch_browser_ws_url(rec.cdp_port) {
             let _ = cdp_call(
                 &browser_ws,
-                cfg.cdp_port,
+                rec.cdp_port,
                 "Browser.close",
                 json!({}),
                 Duration::from_millis(1800),
@@ -779,7 +938,7 @@ fn stop_worker_inner(app: &AppHandle, invalidate_watcher: bool) -> Result<usize,
             let graceful_deadline = Instant::now() + Duration::from_secs(6);
             while Instant::now() < graceful_deadline {
                 std::thread::sleep(Duration::from_millis(150));
-                if inspect_process_tree(&profile_dir, cfg.cdp_port)
+                if inspect_process_tree(&profile_dir, rec.cdp_port)
                     .worker_pids
                     .is_empty()
                 {
@@ -788,8 +947,8 @@ fn stop_worker_inner(app: &AppHandle, invalidate_watcher: bool) -> Result<usize,
             }
         }
 
-        // 第 2 级：若仍有残留，仅向主浏览器进程发 SIGTERM（切勿先杀 Network Service 子进程）
-        let rem = inspect_process_tree(&profile_dir, cfg.cdp_port);
+        // 第 2 级：若仍有残留，仅向主浏览器进程发 SIGTERM
+        let rem = inspect_process_tree(&profile_dir, rec.cdp_port);
         if !rem.worker_pids.is_empty() {
             let targets = if !rem.worker_root_pids.is_empty() {
                 rem.worker_root_pids
@@ -804,7 +963,7 @@ fn stop_worker_inner(app: &AppHandle, invalidate_watcher: bool) -> Result<usize,
             let term_deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < term_deadline {
                 std::thread::sleep(Duration::from_millis(150));
-                if inspect_process_tree(&profile_dir, cfg.cdp_port)
+                if inspect_process_tree(&profile_dir, rec.cdp_port)
                     .worker_pids
                     .is_empty()
                 {
@@ -814,7 +973,7 @@ fn stop_worker_inner(app: &AppHandle, invalidate_watcher: bool) -> Result<usize,
         }
 
         // 第 3 级：仅当彻底卡死时才 SIGKILL 兜底
-        let stuck = inspect_process_tree(&profile_dir, cfg.cdp_port);
+        let stuck = inspect_process_tree(&profile_dir, rec.cdp_port);
         for pid in stuck.worker_pids {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
@@ -822,41 +981,67 @@ fn stop_worker_inner(app: &AppHandle, invalidate_watcher: bool) -> Result<usize,
         }
     }
 
-    store::write_worker_mode_in(&data_dir, "stopped");
-    let msg = format!("已优雅停止隔离豆包工位（清理 {count} 个隔离进程，Cookie 已落盘，未影响个人浏览器或豆包）");
-    store::append_boot_log_in(&data_dir, &msg);
-    push_activity("info", "worker", msg, None);
+    store::write_account_worker_mode_in(data_dir, &rec.id, "stopped");
+    if count > 0 {
+        let msg = format!(
+            "已优雅停止豆包工位「{}」(CDP {}，清理 {} 个隔离实例，Cookie 已落盘)",
+            rec.label, rec.cdp_port, count
+        );
+        store::append_boot_log_in(data_dir, &msg);
+        push_activity("info", "worker", msg, None);
+    }
     emit_updated(app);
     Ok(count)
 }
 
-/// 停止隔离豆包工位进程树（绝不触碰用户日常浏览器或个人豆包）。
-pub(crate) fn stop_worker(app: &AppHandle) -> Result<usize, String> {
-    stop_worker_inner(app, true)
-}
-
-/// 启动隔离豆包工位（默认使用随心百宝内置原生 `WKWebView`，零体积且不占用系统 Chrome/Dock；
-/// 若用户显式指定外部浏览器路径，则兼容使用外部 Chromium `--headless=new`）。
-pub(crate) fn start_worker(app: &AppHandle, visible: bool) -> Result<(), String> {
+pub(crate) fn stop_account_worker(app: &AppHandle, account_id: &str) -> Result<usize, String> {
     let cfg = store::load_config(app)?;
     let data_dir = store::data_dir(app)?;
+    let rec = store::find_account_record(&data_dir, &cfg, Some(account_id))?;
+    stop_account_worker_record(app, &data_dir, &rec, true)
+}
+
+/// 停止账号池内全部隔离豆包工位进程树（绝不触碰用户日常浏览器或个人豆包）。
+pub(crate) fn stop_worker(app: &AppHandle) -> Result<usize, String> {
+    let cfg = store::load_config(app)?;
+    let data_dir = store::data_dir(app)?;
+    let pool = store::load_accounts_pool_file_in(&data_dir, &cfg);
+    let mut total = 0usize;
+    for rec in &pool.accounts {
+        total += stop_account_worker_record(app, &data_dir, rec, true)?;
+    }
+    if total == 0 {
+        store::write_worker_mode_in(&data_dir, "stopped");
+    }
+    emit_updated(app);
+    Ok(total)
+}
+
+/// 启动单个指定豆包账号的隔离工位（默认使用内置原生 `WKWebView` 独立分舱，支持外部 Chromium 兼容）。
+pub(crate) fn start_account_worker_record(
+    app: &AppHandle,
+    cfg: &DoubaoMediaConfig,
+    data_dir: &Path,
+    rec: &DoubaoAccountRecord,
+    visible: bool,
+) -> Result<(), String> {
     let desired_mode = if visible { "visible" } else { "headless" };
 
-    if uses_embedded_browser(&cfg) {
+    if uses_embedded_browser(cfg) {
         if !visible {
-            LOGIN_WATCHER_GEN.fetch_add(1, Ordering::SeqCst);
-            LOGIN_WATCHER_ACTIVE.store(false, Ordering::SeqCst);
+            bump_login_watcher(&rec.id, false);
         }
-        // 若此前残留旧版外部 Chrome 占用同一 CDP 端口，先优雅清理，再切回内置 WKWebView
-        if !crate::embedded_browser::cdp_bridge::is_bridge_listening(cfg.cdp_port) {
-            let profile_dir = store::profile_dir_in(&data_dir);
-            if !inspect_process_tree(&profile_dir, cfg.cdp_port).worker_pids.is_empty() {
-                let _ = stop_worker_inner(app, false);
+        // 若此前残留外部 Chrome 占用同一 CDP 端口，先优雅清理，再切回内置 WKWebView
+        if !crate::embedded_browser::cdp_bridge::is_bridge_listening(rec.cdp_port) {
+            let profile_dir = store::account_profile_dir_in(data_dir, rec);
+            if !inspect_process_tree(&profile_dir, rec.cdp_port).worker_pids.is_empty() {
+                let _ = stop_account_worker_record(app, data_dir, rec, false);
             }
         }
+        let win_title = format!("随心百宝 · 豆包工位：{} (CDP {})", rec.label, rec.cdp_port);
         let mut opts = crate::embedded_browser::BrowserSessionOptions::new(
-            EMBEDDED_SESSION_ID,
-            "随心百宝 · 豆包隔离工位（内置浏览器）",
+            rec.session_id.clone(),
+            win_title,
             DOUBAO_WEB_CHAT_URL,
         );
         opts.width = 1280.0;
@@ -866,55 +1051,57 @@ pub(crate) fn start_worker(app: &AppHandle, visible: bool) -> Result<(), String>
         opts.hide_on_close = true;
         opts.mute_when_hidden = true;
 
-        let already = crate::embedded_browser::has_session(app, EMBEDDED_SESSION_ID);
+        let already = crate::embedded_browser::has_session(app, &rec.session_id);
         crate::embedded_browser::ensure_session(app, opts)?;
-        crate::embedded_browser::cdp_bridge::ensure_bridge(app, EMBEDDED_SESSION_ID, cfg.cdp_port)?;
-        store::write_worker_mode_in(&data_dir, desired_mode);
+        crate::embedded_browser::cdp_bridge::ensure_bridge(app, &rec.session_id, rec.cdp_port)?;
+        store::write_account_worker_mode_in(data_dir, &rec.id, desired_mode);
 
         let msg = if already {
             format!(
-                "内置豆包工位已切换为{}（WKWebView，CDP {}，免重启保留登录态）",
+                "内置豆包工位「{}」已切换为{}（WKWebView，CDP {}，免重启保留登录态）",
+                rec.label,
                 if visible { "前台窗口" } else { "后台静默隐藏" },
-                cfg.cdp_port
+                rec.cdp_port
             )
         } else {
             format!(
-                "内置豆包工位已启动（WKWebView，模式：{}，CDP {}，零 Dock 占用）",
+                "内置豆包工位「{}」已启动（WKWebView，模式：{}，CDP {}，零 Dock 占用）",
+                rec.label,
                 if visible { "前台窗口" } else { "后台静默隐藏" },
-                cfg.cdp_port
+                rec.cdp_port
             )
         };
-        store::append_boot_log_in(&data_dir, &msg);
+        store::append_boot_log_in(data_dir, &msg);
         push_activity("success", "worker", msg, None);
         emit_updated(app);
         return Ok(());
     }
 
     // 显式指定外部 Chromium 浏览器路径时的兼容分支
-    let _ = crate::embedded_browser::close_session(app, EMBEDDED_SESSION_ID);
-    let env = detect_runtime_env(app, &cfg)?;
+    let _ = crate::embedded_browser::close_session(app, &rec.session_id);
+    let env = detect_runtime_env(app, cfg)?;
     if !env.browser_ready {
         return Err(format!(
             "自定义的外部浏览器路径不存在（{}），请重新选择或切回默认的「内置浏览器（WKWebView）」",
             cfg.browser_bin
         ));
     }
-    let profile_dir = store::profile_dir_in(&data_dir);
+    let profile_dir = store::account_profile_dir_in(data_dir, rec);
     store::ensure_private_dir(&profile_dir)?;
 
-    let (cdp_alive, _, _, _) = probe_cdp_worker(cfg.cdp_port);
+    let (cdp_alive, _, _, _) = probe_cdp_worker(rec.cdp_port);
     if cdp_alive {
-        let cur_mode = store::read_worker_mode_in(&data_dir);
+        let cur_mode = store::read_account_worker_mode_in(data_dir, &rec.id);
         if cur_mode == desired_mode {
             return Ok(());
         }
-        let _ = stop_worker(app);
+        let _ = stop_account_worker_record(app, data_dir, rec, true);
     }
 
     let user_agent = resolve_chrome_user_agent(&env.browser_bin);
     let mut args = vec![
         "--remote-debugging-address=127.0.0.1".to_string(),
-        format!("--remote-debugging-port={}", cfg.cdp_port),
+        format!("--remote-debugging-port={}", rec.cdp_port),
         format!("--user-data-dir={}", profile_dir.display()),
         "--window-size=1280,860".to_string(),
         "--no-first-run".to_string(),
@@ -939,20 +1126,21 @@ pub(crate) fn start_worker(app: &AppHandle, visible: bool) -> Result<(), String>
         .spawn()
         .map_err(|e| format!("启动隔离浏览器失败（{}）：{e}", env.browser_bin))?;
 
-    store::write_worker_mode_in(&data_dir, desired_mode);
+    store::write_account_worker_mode_in(data_dir, &rec.id, desired_mode);
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(450));
-        let (alive, _, _, _) = probe_cdp_worker(cfg.cdp_port);
+        let (alive, _, _, _) = probe_cdp_worker(rec.cdp_port);
         if alive {
             let msg = format!(
-                "隔离豆包工位已启动（{}，模式：{}，CDP {}）",
+                "隔离豆包工位「{}」已启动（{}，模式：{}，CDP {}）",
+                rec.label,
                 env.browser_name,
                 if visible { "前台窗口" } else { "纯后台无头静默" },
-                cfg.cdp_port
+                rec.cdp_port
             );
-            store::append_boot_log_in(&data_dir, &msg);
+            store::append_boot_log_in(data_dir, &msg);
             push_activity("success", "worker", msg, None);
             emit_updated(app);
             return Ok(());
@@ -960,90 +1148,184 @@ pub(crate) fn start_worker(app: &AppHandle, visible: bool) -> Result<(), String>
     }
 
     Err(format!(
-        "隔离浏览器已拉起，但 20 秒内 CDP 端口 {} 未就绪，请检查端口占用或重试",
-        cfg.cdp_port
+        "账号「{}」隔离浏览器已拉起，但 20 秒内 CDP 端口 {} 未就绪，请检查端口占用或重试",
+        rec.label, rec.cdp_port
     ))
 }
 
-/// 打开前台登录窗，并在后台自动监听登录完成（含认证 Cookie 双重校验）或关窗，随后优雅切回纯后台静默模式。
-///
-/// 内置 `WKWebView` 模式下直接弹出并隐藏同一持久会话窗口，无需重启浏览器或重连 Cookie。
-pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
+pub(crate) fn start_account_worker(
+    app: &AppHandle,
+    account_id: Option<&str>,
+    visible: bool,
+) -> Result<(), String> {
     let cfg = store::load_config(app)?;
+    let data_dir = store::data_dir(app)?;
+    let rec = store::find_account_record(&data_dir, &cfg, account_id)?;
+    start_account_worker_record(app, &cfg, &data_dir, &rec, visible)
+}
+
+/// 将指定账号的前台窗口切回纯后台静默运行；若只读检测确认已登录且无验证弹窗，则同步恢复其健康态。
+pub(crate) fn hide_account_worker(app: &AppHandle, account_id: Option<&str>) -> Result<(), String> {
+    let cfg = store::load_config(app)?;
+    let data_dir = store::data_dir(app)?;
+    let rec = store::find_account_record(&data_dir, &cfg, account_id)?;
+    bump_login_watcher(&rec.id, false);
+    if uses_embedded_browser(&cfg) {
+        if crate::embedded_browser::has_session(app, &rec.session_id) {
+            let _ = crate::embedded_browser::hide_session(app, &rec.session_id)?;
+            store::write_account_worker_mode_in(&data_dir, &rec.id, "headless");
+            let probe = probe_cdp_worker_detail(rec.cdp_port);
+            if probe.logged_in == Some(true) && !probe.has_verification {
+                let hint = (!probe.account_hint.is_empty()).then_some(probe.account_hint.as_str());
+                store::mark_doubao_account_healthy_in(&data_dir, &rec.id, hint);
+            }
+            push_activity(
+                "info",
+                "worker",
+                format!("已将豆包工位「{}」(CDP {}) 收起回后台静默运行", rec.label, rec.cdp_port),
+                None,
+            );
+            emit_updated(app);
+            return Ok(());
+        }
+    }
+    start_account_worker_record(app, &cfg, &data_dir, &rec, false)?;
+    let probe = probe_cdp_worker_detail(rec.cdp_port);
+    if probe.logged_in == Some(true) && !probe.has_verification {
+        let hint = (!probe.account_hint.is_empty()).then_some(probe.account_hint.as_str());
+        store::mark_doubao_account_healthy_in(&data_dir, &rec.id, hint);
+    }
+    Ok(())
+}
+
+/// 启动隔离豆包工位：`visible=false` 时拉起全部已启用账号；`visible=true` 时仅在前台打开默认主账号。
+pub(crate) fn start_worker(app: &AppHandle, visible: bool) -> Result<(), String> {
+    if visible {
+        return start_account_worker(app, None, true);
+    }
+    let cfg = store::load_config(app)?;
+    let data_dir = store::data_dir(app)?;
+    let pool = store::load_accounts_pool_file_in(&data_dir, &cfg);
+    let targets: Vec<DoubaoAccountRecord> = {
+        let enabled: Vec<_> = pool.accounts.iter().filter(|a| a.enabled).cloned().collect();
+        if enabled.is_empty() {
+            pool.accounts.into_iter().take(1).collect()
+        } else {
+            enabled
+        }
+    };
+    let mut ok_count = 0usize;
+    let mut errors = Vec::new();
+    for rec in &targets {
+        match start_account_worker_record(app, &cfg, &data_dir, rec, false) {
+            Ok(()) => ok_count += 1,
+            Err(e) => {
+                push_activity(
+                    "warn",
+                    "worker",
+                    format!("启动账号「{}」(CDP {}) 失败：{e}", rec.label, rec.cdp_port),
+                    None,
+                );
+                errors.push(format!("「{}」: {e}", rec.label));
+            }
+        }
+    }
+    if ok_count == 0 && !errors.is_empty() {
+        return Err(errors.join("；"));
+    }
+    Ok(())
+}
+
+/// 打开指定账号的前台登录窗，并在后台自动监听登录完成（含认证 Cookie 双重校验）或关窗，随后优雅切回纯后台静默模式。
+pub(crate) fn start_account_login_flow(
+    app: &AppHandle,
+    account_id: Option<&str>,
+) -> Result<(), String> {
+    let cfg = store::load_config(app)?;
+    let data_dir = store::data_dir(app)?;
+    let rec = store::find_account_record(&data_dir, &cfg, account_id)?;
     let embedded = uses_embedded_browser(&cfg);
     if !embedded {
-        let _ = stop_worker(app);
+        let _ = stop_account_worker_record(app, &data_dir, &rec, true);
     }
-    start_worker(app, true)?;
-    let data_dir = store::data_dir(app)?;
-    store::write_worker_mode_in(&data_dir, "logging_in");
+    start_account_worker_record(app, &cfg, &data_dir, &rec, true)?;
+    store::write_account_worker_mode_in(&data_dir, &rec.id, "logging_in");
     let initial_hide_seq = if embedded {
-        crate::embedded_browser::user_hide_seq(EMBEDDED_SESSION_ID)
+        crate::embedded_browser::user_hide_seq(&rec.session_id)
     } else {
         0
     };
-    let my_gen = LOGIN_WATCHER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    LOGIN_WATCHER_ACTIVE.store(true, Ordering::SeqCst);
+    let my_gen = bump_login_watcher(&rec.id, true);
     push_activity(
         "info",
         "worker",
         if embedded {
-            "已打开内置隔离豆包登录窗口（WKWebView，零 Dock 占用）；登录成功后将自动隐藏回后台静默运行"
+            format!(
+                "已打开账号「{}」(CDP {}) 的内置隔离登录窗口（WKWebView）；登录成功后将自动隐藏回后台静默运行",
+                rec.label, rec.cdp_port
+            )
         } else {
-            "已打开隔离豆包登录窗口，请在浏览器中完成登录；检测到认证 Cookie 写入后将优雅保存并自动切回后台无头运行"
+            format!(
+                "已打开账号「{}」(CDP {}) 的隔离登录窗口；检测到认证 Cookie 写入后将优雅保存并自动切回后台无头运行",
+                rec.label, rec.cdp_port
+            )
         },
         None,
     );
     emit_updated(app);
 
     let app_clone = app.clone();
+    let rec_clone = rec.clone();
     std::thread::Builder::new()
-        .name("doubao-login-watcher".to_string())
+        .name(format!("doubao-login-{}", rec.id))
         .spawn(move || {
-            struct WatcherActiveGuard(u64);
+            struct WatcherActiveGuard {
+                account_id: String,
+                watcher_gen: u64,
+            }
             impl Drop for WatcherActiveGuard {
                 fn drop(&mut self) {
-                    if LOGIN_WATCHER_GEN.load(Ordering::SeqCst) == self.0 {
-                        LOGIN_WATCHER_ACTIVE.store(false, Ordering::SeqCst);
-                    }
+                    finish_login_watcher(&self.account_id, self.watcher_gen);
                 }
             }
-            let _guard = WatcherActiveGuard(my_gen);
-            let Ok(cfg) = store::load_config(&app_clone) else {
-                return;
+            let _guard = WatcherActiveGuard {
+                account_id: rec_clone.id.clone(),
+                watcher_gen: my_gen,
             };
             let deadline = Instant::now() + Duration::from_secs(300);
             let mut detected_login = false;
+            let mut last_hint = String::new();
             let mut dom_ok_streak: u8 = 0;
             let mut cookie_ok_streak: u8 = 0;
 
-            while Instant::now() < deadline && LOGIN_WATCHER_GEN.load(Ordering::SeqCst) == my_gen {
+            while Instant::now() < deadline && current_login_watcher_gen(&rec_clone.id) == my_gen {
                 std::thread::sleep(Duration::from_millis(1200));
-                if LOGIN_WATCHER_GEN.load(Ordering::SeqCst) != my_gen {
+                if current_login_watcher_gen(&rec_clone.id) != my_gen {
                     return;
                 }
                 if embedded {
-                    if !crate::embedded_browser::has_session(&app_clone, EMBEDDED_SESSION_ID)
-                        || crate::embedded_browser::user_hide_seq(EMBEDDED_SESSION_ID) != initial_hide_seq
-                        || !crate::embedded_browser::is_session_visible(&app_clone, EMBEDDED_SESSION_ID)
+                    if !crate::embedded_browser::has_session(&app_clone, &rec_clone.session_id)
+                        || crate::embedded_browser::user_hide_seq(&rec_clone.session_id) != initial_hide_seq
+                        || !crate::embedded_browser::is_session_visible(&app_clone, &rec_clone.session_id)
                     {
                         break;
                     }
                 }
-                let (alive, logged_in, _, _) = probe_cdp_worker(cfg.cdp_port);
-                if !alive {
-                    // 用户手动关闭了登录窗口
+                let probe = probe_cdp_worker_detail(rec_clone.cdp_port);
+                if !probe.cdp_alive {
                     break;
                 }
-                if logged_in == Some(true) {
+                if probe.logged_in == Some(true) && !probe.has_verification {
+                    if !probe.account_hint.is_empty() {
+                        last_hint = probe.account_hint;
+                    }
                     dom_ok_streak = dom_ok_streak.saturating_add(1);
-                    let auth_cnt = count_auth_cookies(&snapshot_doubao_cookies(cfg.cdp_port));
+                    let auth_cnt = count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port));
                     if auth_cnt > 0 {
                         cookie_ok_streak = cookie_ok_streak.saturating_add(1);
                     } else {
                         cookie_ok_streak = 0;
                     }
-                    // 优先要求：认证 Cookie + DOM 连续 2 次确认；若豆包改名 Cookie 则 DOM 连续稳定 5 次后也放行
                     if cookie_ok_streak >= 2 || dom_ok_streak >= 5 {
                         detected_login = true;
                         break;
@@ -1054,7 +1336,7 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
                 }
             }
 
-            if LOGIN_WATCHER_GEN.load(Ordering::SeqCst) != my_gen {
+            if current_login_watcher_gen(&rec_clone.id) != my_gen {
                 return;
             }
 
@@ -1062,23 +1344,29 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
                 if detected_login {
                     std::thread::sleep(Duration::from_millis(1500));
                 }
-                if LOGIN_WATCHER_GEN.load(Ordering::SeqCst) != my_gen {
+                if current_login_watcher_gen(&rec_clone.id) != my_gen {
                     return;
                 }
-                if crate::embedded_browser::has_session(&app_clone, EMBEDDED_SESSION_ID) {
-                    let _ = crate::embedded_browser::hide_session(&app_clone, EMBEDDED_SESSION_ID);
+                if crate::embedded_browser::has_session(&app_clone, &rec_clone.session_id) {
+                    let _ = crate::embedded_browser::hide_session(&app_clone, &rec_clone.session_id);
                     if let Ok(dd) = store::data_dir(&app_clone) {
-                        store::write_worker_mode_in(&dd, "headless");
+                        store::write_account_worker_mode_in(&dd, &rec_clone.id, "headless");
+                        if detected_login {
+                            let hint = (!last_hint.is_empty()).then_some(last_hint.as_str());
+                            store::mark_doubao_account_healthy_in(&dd, &rec_clone.id, hint);
+                        }
                     }
                 }
                 if detected_login {
-                    let final_auth_cnt = count_auth_cookies(&snapshot_doubao_cookies(cfg.cdp_port));
+                    let final_auth_cnt =
+                        count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port));
                     set_last_error(None);
                     push_activity(
                         "success",
                         "worker",
                         format!(
-                            "豆包登录成功并已持久化到独立 WKWebsiteDataStore（认证 Cookie {final_auth_cnt} 条），已无感隐藏回后台静默运行"
+                            "账号「{}」(CDP {}) 登录成功并已持久化到独立分舱（认证 Cookie {final_auth_cnt} 条），已无感隐藏回后台静默运行",
+                            rec_clone.label, rec_clone.cdp_port
                         ),
                         None,
                     );
@@ -1086,7 +1374,10 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
                     push_activity(
                         "info",
                         "worker",
-                        "内置登录窗口已收起，继续保持后台静默运行",
+                        format!(
+                            "账号「{}」内置登录窗口已收起，继续保持后台静默运行",
+                            rec_clone.label
+                        ),
                         None,
                     );
                 }
@@ -1094,44 +1385,61 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
                 return;
             }
 
-            // 外部浏览器兼容分支：等待落盘并快照 Cookie 后重启为无头模式
+            // 外部浏览器兼容分支
             let mut saved_cookies: Vec<Value> = Vec::new();
             if detected_login {
                 std::thread::sleep(Duration::from_millis(2500));
-                if LOGIN_WATCHER_GEN.load(Ordering::SeqCst) != my_gen {
+                if current_login_watcher_gen(&rec_clone.id) != my_gen {
                     return;
                 }
-                saved_cookies = snapshot_doubao_cookies(cfg.cdp_port);
+                saved_cookies = snapshot_doubao_cookies(rec_clone.cdp_port);
             }
 
-            // 优雅发送 Browser.close 退出前台窗口，让 Chrome 完整 flush SQLite Cookies
-            let _ = stop_worker_inner(&app_clone, false);
-            if LOGIN_WATCHER_GEN.load(Ordering::SeqCst) != my_gen {
+            let Ok(dd) = store::data_dir(&app_clone) else {
+                return;
+            };
+            let Ok(latest_cfg) = store::load_config(&app_clone) else {
+                return;
+            };
+            let _ = stop_account_worker_record(&app_clone, &dd, &rec_clone, false);
+            if current_login_watcher_gen(&rec_clone.id) != my_gen {
                 return;
             }
-            if let Err(e) = start_worker(&app_clone, false) {
-                set_last_error(Some(format!("登录后切回无头模式失败：{e}")));
-                push_activity("error", "worker", format!("切回无头静默失败：{e}"), None);
+            if let Err(e) =
+                start_account_worker_record(&app_clone, &latest_cfg, &dd, &rec_clone, false)
+            {
+                set_last_error(Some(format!("账号「{}」登录后切回无头模式失败：{e}", rec_clone.label)));
+                push_activity(
+                    "error",
+                    "worker",
+                    format!("账号「{}」切回无头静默失败：{e}", rec_clone.label),
+                    None,
+                );
                 emit_updated(&app_clone);
                 return;
             }
 
             if detected_login {
-                // 检查重启无头后是否有 session 认证 Cookie 丢失，有则内存回填并刷新页面
-                let restored = restore_missing_auth_cookies(cfg.cdp_port, &saved_cookies);
+                let restored = restore_missing_auth_cookies(rec_clone.cdp_port, &saved_cookies);
                 let mut headless_logged_in = false;
                 let verify_deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < verify_deadline {
-                    let (_, ok, _, _) = probe_cdp_worker(cfg.cdp_port);
-                    if ok == Some(true) {
+                    let probe = probe_cdp_worker_detail(rec_clone.cdp_port);
+                    if probe.logged_in == Some(true) {
                         headless_logged_in = true;
+                        if !probe.account_hint.is_empty() {
+                            last_hint = probe.account_hint;
+                        }
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(600));
                 }
-                let final_auth_cnt = count_auth_cookies(&snapshot_doubao_cookies(cfg.cdp_port));
+                let final_auth_cnt =
+                    count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port));
                 if headless_logged_in {
                     set_last_error(None);
+                    let hint = (!last_hint.is_empty()).then_some(last_hint.as_str());
+                    store::mark_doubao_account_healthy_in(&dd, &rec_clone.id, hint);
                     let extra = if restored > 0 {
                         format!("（已自动补种 {restored} 条会话 Cookie）")
                     } else {
@@ -1141,7 +1449,8 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
                         "success",
                         "worker",
                         format!(
-                            "豆包登录成功并已持久落盘（认证 Cookie {final_auth_cnt} 条）{extra}，已切回纯后台无头静默模式"
+                            "账号「{}」登录成功并已持久落盘（认证 Cookie {final_auth_cnt} 条）{extra}，已切回纯后台无头静默模式",
+                            rec_clone.label
                         ),
                         None,
                     );
@@ -1150,7 +1459,8 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
                         "warn",
                         "worker",
                         format!(
-                            "已切回无头模式，但登录态复检尚未通过（认证 Cookie {final_auth_cnt} 条，原快照 {} 条）；如仍提示待登录请重新扫码",
+                            "账号「{}」已切回无头模式，但登录态复检尚未通过（认证 Cookie {final_auth_cnt} 条，原快照 {} 条）；如仍提示待登录请重新扫码",
+                            rec_clone.label,
                             count_auth_cookies(&saved_cookies)
                         ),
                         None,
@@ -1160,7 +1470,7 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
                 push_activity(
                     "info",
                     "worker",
-                    "登录窗口已关闭，已自动恢复隔离工位后台静默运行",
+                    format!("账号「{}」登录窗口已关闭，已自动恢复后台静默运行", rec_clone.label),
                     None,
                 );
             }
@@ -1169,6 +1479,11 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
         .ok();
 
     Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
+    start_account_login_flow(app, None)
 }
 
 /// 探测本地 HTTP 网关 `/v1/health`。
@@ -1218,15 +1533,50 @@ pub(crate) fn start_gateway(app: &AppHandle) -> Result<(), String> {
     if !env.node_ready {
         return Err("未检测到可用的 Node.js（需要 Node >= 22），请先安装 Node.js 或在配置中指定路径".to_string());
     }
-    if probe_gateway_health(cfg.gateway_port).is_some() {
+    let server_script = PathBuf::from(&env.engine_dir).join("media_api_server.mjs");
+    let expected_script = server_script.display().to_string();
+    // 无论 /v1/health 是否暂时超时，先核对进程表中的 media_api_server.mjs 是否来自当前脚本路径
+    let (has_any_gw_proc, has_foreign_gw_proc) = Command::new("/bin/ps")
+        .args(["-ax", "-o", "command="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .map(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let gw_lines: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("media_api_server.mjs"))
+                .collect();
+            let foreign = gw_lines.iter().any(|l| !l.contains(&expected_script));
+            (!gw_lines.is_empty(), foreign)
+        })
+        .unwrap_or((false, false));
+
+    let health_now = probe_gateway_health(cfg.gateway_port);
+    let supports_multi_account = health_now
+        .as_ref()
+        .and_then(|h| h.pointer("/providers/doubaoAccounts"))
+        .is_some();
+
+    if health_now.is_some() && supports_multi_account && !has_foreign_gw_proc && has_any_gw_proc {
         set_last_error(None);
         return Ok(());
+    }
+
+    if has_foreign_gw_proc || (health_now.is_some() && !supports_multi_account) {
+        // 检测到旧版或其他路径的本地媒体网关仍在运行，自动平滑替换为当前版本
+        let _ = stop_gateway(app);
+        let release_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < release_deadline
+            && TcpListener::bind(("127.0.0.1", cfg.gateway_port)).is_err()
+        {
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     let data_dir = store::data_dir(app)?;
     store::sync_env_with_config(&data_dir, &cfg)?;
 
-    let server_script = PathBuf::from(&env.engine_dir).join("media_api_server.mjs");
     let mut cmd = Command::new(&env.node_bin);
     cmd.arg(&server_script)
         .env("DOUBAO_MEDIA_DATA_DIR", &env.data_dir)
@@ -1246,13 +1596,24 @@ pub(crate) fn start_gateway(app: &AppHandle) -> Result<(), String> {
         cmd.env("FFMPEG_BIN", &env.ffmpeg_bin);
     }
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("启动本地媒体网关进程失败：{e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
-        if probe_gateway_health(cfg.gateway_port).is_some() {
+        if let Ok(Some(status)) = child.try_wait() {
+            let err = format!(
+                "本地媒体网关进程提前退出（exit={status}），请检查端口 {} 是否被其他程序占用",
+                cfg.gateway_port
+            );
+            set_last_error(Some(err.clone()));
+            return Err(err);
+        }
+        if let Some(h) = probe_gateway_health(cfg.gateway_port)
+            && h.pointer("/providers/doubaoAccounts").is_some()
+        {
             set_last_error(None);
             let msg = format!("本地媒体网关已启动（http://127.0.0.1:{}）", cfg.gateway_port);
             store::append_boot_log_in(&data_dir, &msg);
@@ -1648,53 +2009,71 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// 隔离与进程树自检。
+/// 隔离与进程树自检（覆盖账号池内全部隔离工位）。
 pub(crate) fn check_isolation(app: &AppHandle) -> Result<IsolationReport, String> {
     let cfg = store::load_config(app)?;
     let data_dir = store::data_dir(app)?;
+    let pool = store::load_accounts_pool_file_in(&data_dir, &cfg);
     let profile_dir = store::profile_dir_in(&data_dir);
-    let snap = inspect_process_tree(&profile_dir, cfg.cdp_port);
-    let embedded_alive = crate::embedded_browser::has_session(app, EMBEDDED_SESSION_ID);
-    let embedded_visible = crate::embedded_browser::is_session_visible(app, EMBEDDED_SESSION_ID);
-    let total_worker_count = snap.worker_pids.len() + usize::from(embedded_alive);
+
+    let mut all_worker_pids: HashSet<i32> = HashSet::new();
+    let mut embedded_alive_count = 0usize;
+    let mut visible_windows = 0usize;
+    let mut personal_doubao_count = 0usize;
+    let mut personal_browser_count = 0usize;
+
+    for (idx, rec) in pool.accounts.iter().enumerate() {
+        let pdir = store::account_profile_dir_in(&data_dir, rec);
+        let snap = inspect_process_tree(&pdir, rec.cdp_port);
+        for pid in snap.worker_pids {
+            all_worker_pids.insert(pid);
+        }
+        if idx == 0 {
+            personal_doubao_count = snap.personal_doubao_count;
+            personal_browser_count = snap.personal_browser_count;
+        }
+        let emb_alive = crate::embedded_browser::has_session(app, &rec.session_id);
+        let emb_vis = crate::embedded_browser::is_session_visible(app, &rec.session_id);
+        if emb_alive {
+            embedded_alive_count += 1;
+            if emb_vis {
+                visible_windows += 1;
+            }
+        } else {
+            let m = store::read_account_worker_mode_in(&data_dir, &rec.id);
+            if (m == "visible" || m == "logging_in") && !inspect_process_tree(&pdir, rec.cdp_port).worker_pids.is_empty() {
+                visible_windows += 1;
+            }
+        }
+    }
+
+    let total_worker_count = all_worker_pids.len() + embedded_alive_count;
     let mode = if total_worker_count == 0 {
         "stopped".to_string()
-    } else if LOGIN_WATCHER_ACTIVE.load(Ordering::SeqCst) {
+    } else if any_account_logging_in() {
         "logging_in".to_string()
-    } else if embedded_alive {
-        if embedded_visible {
-            "visible".to_string()
-        } else {
-            "headless".to_string()
-        }
+    } else if visible_windows > 0 {
+        "visible".to_string()
     } else {
-        store::read_worker_mode_in(&data_dir)
-    };
-    let visible_windows = if embedded_alive {
-        usize::from(embedded_visible)
-    } else if mode == "visible" || mode == "logging_in" {
-        1
-    } else {
-        0
+        "headless".to_string()
     };
     let gw_running = probe_gateway_health(cfg.gateway_port).is_some();
-    let engine_note = if embedded_alive {
-        "内置 WKWebView（独立持久化分舱，零 Dock 占用）"
+    let engine_note = if embedded_alive_count > 0 {
+        "内置 WKWebView（多账号独立持久化分舱，零 Dock 占用）"
     } else {
         "外部隔离浏览器"
     };
     let summary = format!(
-        "隔离自检通过（{engine_note}）：隔离工位实例 {total_worker_count} 个（可见窗口 {visible_windows} 个），日常个人豆包进程 {} 个、个人浏览器主进程 {} 个，完全互不干扰。",
-        snap.personal_doubao_count,
-        snap.personal_browser_count
+        "隔离自检通过（{engine_note}）：配置账号 {} 个，隔离工位实例 {total_worker_count} 个（可见窗口 {visible_windows} 个），日常个人豆包进程 {personal_doubao_count} 个、个人浏览器主进程 {personal_browser_count} 个，完全互不干扰。",
+        pool.accounts.len()
     );
     push_activity("info", "isolation", summary.clone(), None);
     Ok(IsolationReport {
         worker_mode: mode,
         worker_process_count: total_worker_count,
         visible_window_count: visible_windows,
-        personal_doubao_count: snap.personal_doubao_count,
-        personal_browser_count: snap.personal_browser_count,
+        personal_doubao_count,
+        personal_browser_count,
         profile_dir: profile_dir.display().to_string(),
         cdp_port: cfg.cdp_port,
         gateway_running: gw_running,
@@ -1756,79 +2135,275 @@ pub(crate) fn sync_autostart_if_enabled(app: &AppHandle) {
     }
 }
 
-/// 组装完整的 `WorkerStatus` 与 `GatewayStatus`。
+/// 组装完整的 `WorkerStatus`、`GatewayStatus` 与 `DoubaoAccountPoolState`。
 pub(crate) fn inspect_live_statuses(
     app: &AppHandle,
     data_dir: &Path,
     cfg: &DoubaoMediaConfig,
     ark_pool: &ArkPoolState,
     voice_configured: bool,
-) -> (WorkerStatus, GatewayStatus) {
-    let profile_dir = store::profile_dir_in(data_dir);
-    let procs = inspect_process_tree(&profile_dir, cfg.cdp_port);
-    let embedded_alive = crate::embedded_browser::has_session(app, EMBEDDED_SESSION_ID);
-    let embedded_visible = crate::embedded_browser::is_session_visible(app, EMBEDDED_SESSION_ID);
-    let worker_count = procs.worker_pids.len() + usize::from(embedded_alive);
+) -> (WorkerStatus, GatewayStatus, DoubaoAccountPoolState) {
+    let pool_file = store::load_accounts_pool_file_in(data_dir, cfg);
+    let session_counts = store::count_sessions_by_account(data_dir);
     let health_opt = probe_gateway_health(cfg.gateway_port);
+    let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let (cdp_alive, logged_in, href, worker_err) = if let Some(ref h) = health_opt {
-        let d = h.pointer("/providers/doubaoCdp");
-        let alive = d.and_then(|v| v.get("cdpAlive")).and_then(Value::as_bool).unwrap_or(false);
-        let li = d.and_then(|v| v.get("loggedIn")).and_then(Value::as_bool);
-        let u = d
-            .and_then(|v| v.get("href"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let err = d
-            .and_then(|v| v.get("error"))
-            .and_then(Value::as_str)
-            .map(|s| s.to_string());
-        (alive, li, u, err)
+    // 若网关在线，优先复用 /v1/health 返回的 doubaoAccounts 实时快照，避免重复 CDP 探测
+    let mut gw_live_map: HashMap<String, &Value> = HashMap::new();
+    if let Some(ref h) = health_opt
+        && let Some(arr) = h.pointer("/providers/doubaoAccounts/accounts").and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                gw_live_map.insert(id.to_string(), item);
+            }
+        }
+    }
+
+    // 对网关快照未覆盖到的账号（如旧版网关或刚新增的账号）并发执行直连 CDP 探测
+    let missing_accounts: Vec<(String, u16)> = pool_file
+        .accounts
+        .iter()
+        .filter(|rec| !gw_live_map.contains_key(&rec.id))
+        .map(|rec| (rec.id.clone(), rec.cdp_port))
+        .collect();
+    let fallback_probes: HashMap<String, CdpProbeDetail> = if !missing_accounts.is_empty() {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = missing_accounts
+                .into_iter()
+                .map(|(id, port)| scope.spawn(move || (id, probe_cdp_worker_detail(port))))
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        })
     } else {
-        probe_cdp_worker(cfg.cdp_port)
+        HashMap::new()
     };
 
-    let worker_mode = if !cdp_alive && worker_count == 0 {
+    let pending_map = health_opt
+        .as_ref()
+        .and_then(|h| h.pointer("/queue/byAccount"))
+        .and_then(Value::as_object);
+
+    let mut entries = Vec::with_capacity(pool_file.accounts.len());
+    let mut summary = DoubaoAccountPoolSummary::default();
+    let mut total_proc_count = 0usize;
+    let mut total_visible_windows = 0usize;
+    let mut personal_doubao_count = 0usize;
+
+    for (idx, rec) in pool_file.accounts.iter().enumerate() {
+        let pdir = store::account_profile_dir_in(data_dir, rec);
+        let procs = inspect_process_tree(&pdir, rec.cdp_port);
+        if idx == 0 {
+            personal_doubao_count = procs.personal_doubao_count;
+        }
+        let emb_alive = crate::embedded_browser::has_session(app, &rec.session_id);
+        let emb_visible = crate::embedded_browser::is_session_visible(app, &rec.session_id);
+        let acc_proc_count = procs.worker_pids.len() + usize::from(emb_alive);
+        total_proc_count += acc_proc_count;
+
+        let (cdp_alive, logged_in, has_verification, href, live_hint) =
+            if let Some(item) = gw_live_map.get(&rec.id) {
+                (
+                    item.get("cdpAlive").and_then(Value::as_bool).unwrap_or(false),
+                    item.get("loggedIn").and_then(Value::as_bool),
+                    item.get("hasVerification").and_then(Value::as_bool).unwrap_or(false),
+                    item.get("href").and_then(Value::as_str).unwrap_or("").to_string(),
+                    item.get("accountHint").and_then(Value::as_str).unwrap_or("").to_string(),
+                )
+            } else if let Some(p) = fallback_probes.get(&rec.id) {
+                (
+                    p.cdp_alive,
+                    p.logged_in,
+                    p.has_verification,
+                    p.href.clone(),
+                    p.account_hint.clone(),
+                )
+            } else {
+                (false, None, false, String::new(), String::new())
+            };
+
+        let acc_mode = if !cdp_alive && acc_proc_count == 0 {
+            "stopped".to_string()
+        } else if is_account_logging_in(&rec.id) {
+            "logging_in".to_string()
+        } else if emb_alive {
+            if emb_visible {
+                "visible".to_string()
+            } else {
+                "headless".to_string()
+            }
+        } else {
+            let saved = store::read_account_worker_mode_in(data_dir, &rec.id);
+            if saved == "stopped" && cdp_alive {
+                "headless".to_string()
+            } else {
+                saved
+            }
+        };
+
+        let acc_visible_windows = if emb_alive {
+            usize::from(emb_visible)
+        } else if acc_mode == "visible" || acc_mode == "logging_in" {
+            1
+        } else {
+            0
+        };
+        total_visible_windows += acc_visible_windows;
+
+        let rem_sec = if rec.cooldown_until > now_ms {
+            ((rec.cooldown_until - now_ms + 999) / 1000) as u64
+        } else {
+            0
+        };
+        let cooling = rem_sec > 0;
+        let effective_status = if !rec.enabled {
+            "disabled".to_string()
+        } else if has_verification || rec.status == "needs_verify" {
+            "needs_verify".to_string()
+        } else if logged_in == Some(false) || (rec.status == "login_required" && logged_in != Some(true)) {
+            "login_required".to_string()
+        } else if cooling {
+            if rec.status.is_empty() {
+                "error".to_string()
+            } else {
+                rec.status.clone()
+            }
+        } else if !cdp_alive {
+            "offline".to_string()
+        } else {
+            "healthy".to_string()
+        };
+
+        let healthy_now = rec.enabled
+            && !cooling
+            && effective_status == "healthy"
+            && cdp_alive
+            && logged_in == Some(true)
+            && !has_verification;
+
+        let pending = pending_map
+            .and_then(|m| m.get(&rec.id))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                gw_live_map
+                    .get(&rec.id)
+                    .and_then(|item| item.get("pending"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
+
+        summary.total += 1;
+        summary.total_pending += pending;
+        if rec.enabled {
+            summary.enabled += 1;
+            if cdp_alive {
+                summary.online += 1;
+                if logged_in == Some(true) {
+                    summary.logged_in += 1;
+                }
+            }
+            if healthy_now {
+                summary.healthy += 1;
+            }
+            if cooling {
+                summary.cooling_down += 1;
+            }
+            if effective_status == "exhausted" {
+                summary.exhausted += 1;
+            } else if effective_status == "needs_verify" {
+                summary.needs_verify += 1;
+            } else if effective_status == "login_required" {
+                summary.login_required += 1;
+            }
+        }
+
+        let account_hint = if !live_hint.is_empty() {
+            live_hint
+        } else {
+            rec.account_hint.clone()
+        };
+
+        entries.push(DoubaoAccountEntry {
+            id: rec.id.clone(),
+            label: rec.label.clone(),
+            cdp_port: rec.cdp_port,
+            cdp_url: format!("http://127.0.0.1:{}", rec.cdp_port),
+            session_id: rec.session_id.clone(),
+            profile_dir: pdir.display().to_string(),
+            is_default: rec.id == DEFAULT_ACCOUNT_ID,
+            enabled: rec.enabled,
+            status: effective_status,
+            healthy_now,
+            cooldown_remaining_sec: rem_sec,
+            running: cdp_alive || acc_proc_count > 0,
+            cdp_alive,
+            logged_in,
+            has_verification,
+            mode: acc_mode,
+            href,
+            pending,
+            worker_process_count: acc_proc_count,
+            visible_window_count: acc_visible_windows,
+            session_count: *session_counts.get(&rec.id).unwrap_or(&0),
+            success_count: rec.success_count,
+            fail_count: rec.fail_count,
+            consecutive_fails: rec.consecutive_fails,
+            last_used_at: rec.last_used_at.clone(),
+            last_error: rec.last_error.clone(),
+            last_error_code: rec.last_error_code.clone(),
+            account_hint,
+            created_at: rec.created_at.clone(),
+        });
+    }
+
+    // 合成兼容单工位摘要（优先展示已健康账号，否则回退默认主账号）
+    let primary = entries
+        .iter()
+        .find(|e| e.healthy_now)
+        .or_else(|| entries.iter().find(|e| e.is_default))
+        .or_else(|| entries.first());
+    let any_running = entries.iter().any(|e| e.running);
+    let any_cdp_alive = entries.iter().any(|e| e.cdp_alive);
+    let agg_logged_in = if entries.iter().any(|e| e.enabled && e.cdp_alive && e.logged_in == Some(true)) {
+        Some(true)
+    } else if entries.iter().any(|e| e.enabled && e.cdp_alive && e.logged_in == Some(false)) {
+        Some(false)
+    } else {
+        primary.and_then(|p| p.logged_in)
+    };
+    let agg_mode = if !any_running && !any_cdp_alive {
         "stopped".to_string()
-    } else if LOGIN_WATCHER_ACTIVE.load(Ordering::SeqCst) {
+    } else if entries.iter().any(|e| e.mode == "logging_in") {
         "logging_in".to_string()
-    } else if embedded_alive {
-        if embedded_visible {
-            "visible".to_string()
-        } else {
-            "headless".to_string()
-        }
+    } else if total_visible_windows > 0 {
+        "visible".to_string()
     } else {
-        let saved = store::read_worker_mode_in(data_dir);
-        if saved == "stopped" && cdp_alive {
-            "headless".to_string()
-        } else {
-            saved
-        }
-    };
-
-    let visible_windows = if embedded_alive {
-        usize::from(embedded_visible)
-    } else if worker_mode == "visible" || worker_mode == "logging_in" {
-        1
-    } else {
-        0
+        "headless".to_string()
     };
 
     let worker = WorkerStatus {
-        running: cdp_alive || worker_count > 0,
-        cdp_alive,
-        logged_in,
-        mode: worker_mode,
-        port: cfg.cdp_port,
-        cdp_url: format!("http://127.0.0.1:{}", cfg.cdp_port),
-        href,
-        worker_process_count: worker_count,
-        visible_window_count: visible_windows,
-        personal_doubao_count: procs.personal_doubao_count,
-        error: worker_err,
+        running: any_running,
+        cdp_alive: any_cdp_alive,
+        logged_in: agg_logged_in,
+        mode: agg_mode,
+        port: primary.map(|p| p.cdp_port).unwrap_or(cfg.cdp_port),
+        cdp_url: format!(
+            "http://127.0.0.1:{}",
+            primary.map(|p| p.cdp_port).unwrap_or(cfg.cdp_port)
+        ),
+        href: primary.map(|p| p.href.clone()).unwrap_or_default(),
+        worker_process_count: total_proc_count,
+        visible_window_count: total_visible_windows,
+        personal_doubao_count,
+        error: primary
+            .filter(|p| !p.last_error.is_empty())
+            .map(|p| p.last_error.clone()),
     };
+
+    let computed_image_ready = summary.healthy > 0;
 
     let gateway = if let Some(h) = health_opt {
         let s = h.get("stats");
@@ -1839,11 +2414,11 @@ pub(crate) fn inspect_live_statuses(
             doubao_pending: h
                 .pointer("/queue/doubaoPending")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
+                .unwrap_or(summary.total_pending),
             image_ready: h
                 .get("imageReady")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(computed_image_ready),
             image_recovery_hint: h
                 .get("imageRecoveryHint")
                 .and_then(Value::as_str)
@@ -1889,8 +2464,10 @@ pub(crate) fn inspect_live_statuses(
             port: cfg.gateway_port,
             base_url: format!("http://127.0.0.1:{}", cfg.gateway_port),
             doubao_pending: 0,
-            image_ready: worker.cdp_alive && worker.logged_in == Some(true),
-            image_recovery_hint: if !worker.cdp_alive {
+            image_ready: computed_image_ready,
+            image_recovery_hint: if summary.needs_verify > 0 && summary.healthy == 0 {
+                Some("有豆包账号触发人机/安全验证，请前往「账号池」打开对应前台窗口手动完成验证。".to_string())
+            } else if !worker.cdp_alive {
                 Some("独立静默豆包工位未启动，点击「一键启动」即可后台静默运行。".to_string())
             } else if worker.logged_in == Some(false) {
                 Some("独立静默豆包工位尚未登录，点击「扫码登录豆包」完成一次登录即可。".to_string())
@@ -1916,5 +2493,12 @@ pub(crate) fn inspect_live_statuses(
         }
     };
 
-    (worker, gateway)
+    let account_pool = DoubaoAccountPoolState {
+        strategy: pool_file.strategy,
+        last_account_id: pool_file.last_account_id,
+        summary,
+        accounts: entries,
+    };
+
+    (worker, gateway, account_pool)
 }

@@ -1,6 +1,6 @@
 /** 豆包媒体网关纯函数格式化与状态映射工具。 */
 
-import type { ArkKeyEntry, WorkerStatus } from "../../types/doubaoMedia";
+import type { ArkKeyEntry, DoubaoAccountEntry, WorkerStatus } from "../../types/doubaoMedia";
 
 export function extractErrorMessage(cause: unknown): string {
   if (typeof cause === "string") return cause;
@@ -117,6 +117,44 @@ export function arkKeyBadge(entry: ArkKeyEntry): {
     return { color: "orange", text: `异常冷却 · ${cd}` };
   }
   return { color: "green", text: "正常可用" };
+}
+
+/** 单条豆包多账号工位状态徽标映射。 */
+export function doubaoAccountBadge(entry: DoubaoAccountEntry): {
+  type: "default" | "info" | "success" | "warning" | "error";
+  text: string;
+} {
+  if (!entry.enabled) return { type: "default", text: "已停用" };
+  if (entry.mode === "logging_in") return { type: "info", text: "登录中" };
+  if (entry.hasVerification || entry.status === "needs_verify") {
+    return { type: "error", text: "需手动验证" };
+  }
+  const cd = formatCooldown(entry.cooldownRemainingSec);
+  if (entry.status === "exhausted") {
+    return { type: "error", text: cd ? `额度耗尽 · ${cd}` : "额度耗尽" };
+  }
+  if (entry.status === "rate_limited") {
+    return { type: "warning", text: cd ? `限流 · ${cd}` : "限流冷却" };
+  }
+  if (entry.cooldownRemainingSec > 0) {
+    return { type: "warning", text: `冷却 · ${cd}` };
+  }
+  if (!entry.cdpAlive && !entry.running) {
+    return { type: "default", text: "未启动" };
+  }
+  if (!entry.cdpAlive) {
+    return { type: "warning", text: "启动中" };
+  }
+  if (entry.loggedIn === false || entry.status === "login_required") {
+    return { type: "warning", text: "待登录" };
+  }
+  if (entry.mode === "visible") {
+    return { type: "info", text: entry.loggedIn === true ? "前台已登录" : "前台可见" };
+  }
+  if (entry.loggedIn === true) {
+    return { type: "success", text: "正常可用" };
+  }
+  return { type: "info", text: "检测中" };
 }
 
 /** 将粘贴的多行/逗号/分号密钥文本拆解为去重后的添加列表。 */

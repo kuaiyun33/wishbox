@@ -1,6 +1,6 @@
 //! 豆包媒体网关配置、凭据与日志文件持久化（独立数据目录，原子写盘，0o600 权限）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -9,8 +9,10 @@ use serde_json::{Value, json};
 use tauri::{AppHandle, Manager};
 
 use super::models::{
-    DEFAULT_GATEWAY_PORT, DoubaoMediaConfig, LegacyImportResult, LogEntry, UpdateConfigInput,
-    UpdateCredentialsInput, VoiceCredentialsSummary,
+    DEFAULT_ACCOUNT_ID, DEFAULT_EMBEDDED_SESSION_ID, DEFAULT_GATEWAY_PORT,
+    DEFAULT_PROFILE_DIR_NAME, DoubaoAccountPoolFile, DoubaoAccountRecord, DoubaoMediaConfig,
+    LegacyImportResult, LogEntry, UpdateConfigInput, UpdateCredentialsInput,
+    VoiceCredentialsSummary,
 };
 
 static STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -47,6 +49,466 @@ pub(crate) fn env_path_in(dir: &Path) -> PathBuf {
 
 pub(crate) fn ark_keys_path_in(dir: &Path) -> PathBuf {
     dir.join("ark_keys.json")
+}
+
+pub(crate) fn doubao_accounts_path_in(dir: &Path) -> PathBuf {
+    dir.join("doubao_accounts.json")
+}
+
+pub(crate) fn sessions_ledger_path_in(dir: &Path) -> PathBuf {
+    dir.join("doubao_sessions.json")
+}
+
+pub(crate) fn account_profile_dir_in(dir: &Path, rec: &DoubaoAccountRecord) -> PathBuf {
+    if rec.id == DEFAULT_ACCOUNT_ID {
+        return profile_dir_in(dir);
+    }
+    let rel = rec.profile_dir_name.trim();
+    if rel.is_empty() {
+        dir.join("chrome-profiles").join(&rec.id)
+    } else {
+        let p = PathBuf::from(rel);
+        if p.is_absolute() { p } else { dir.join(p) }
+    }
+}
+
+pub(crate) fn sanitize_account_id(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect()
+}
+
+pub(crate) fn account_worker_mode_path_in(dir: &Path, account_id: &str) -> PathBuf {
+    let id = sanitize_account_id(account_id);
+    if id.is_empty() || id == DEFAULT_ACCOUNT_ID {
+        worker_mode_path_in(dir)
+    } else {
+        dir.join(format!("silent_worker_mode_{id}.txt"))
+    }
+}
+
+pub(crate) fn read_account_worker_mode_in(dir: &Path, account_id: &str) -> String {
+    fs::read_to_string(account_worker_mode_path_in(dir, account_id))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "headless".to_string())
+}
+
+pub(crate) fn write_account_worker_mode_in(dir: &Path, account_id: &str, mode: &str) {
+    let _ = write_atomic_private(&account_worker_mode_path_in(dir, account_id), mode);
+}
+
+fn is_valid_account_strategy(s: &str) -> bool {
+    matches!(s, "round-robin" | "least-used" | "random")
+}
+
+fn pick_next_cdp_port(used: &HashSet<u16>, gateway_port: u16, start_from: u16, check_bind: bool) -> u16 {
+    let mut cand = start_from.max(1024);
+    for _ in 0..4000 {
+        if cand != gateway_port && !used.contains(&cand) {
+            if !check_bind || std::net::TcpListener::bind(("127.0.0.1", cand)).is_ok() {
+                return cand;
+            }
+        }
+        cand = if cand >= 65535 { 10000 } else { cand + 1 };
+    }
+    // 兜底：若 bind 检测全部失败则退回仅做配置去重
+    let mut fallback = start_from.max(1024);
+    for _ in 0..4000 {
+        if fallback != gateway_port && !used.contains(&fallback) {
+            return fallback;
+        }
+        fallback = if fallback >= 65535 { 10000 } else { fallback + 1 };
+    }
+    9226
+}
+
+fn default_account_record(cdp_port: u16) -> DoubaoAccountRecord {
+    DoubaoAccountRecord {
+        id: DEFAULT_ACCOUNT_ID.to_string(),
+        label: "主账号 #1".to_string(),
+        cdp_port,
+        session_id: DEFAULT_EMBEDDED_SESSION_ID.to_string(),
+        profile_dir_name: DEFAULT_PROFILE_DIR_NAME.to_string(),
+        enabled: true,
+        status: "healthy".to_string(),
+        cooldown_until: 0,
+        success_count: 0,
+        fail_count: 0,
+        consecutive_fails: 0,
+        last_used_at: String::new(),
+        last_error: String::new(),
+        last_error_code: String::new(),
+        account_hint: String::new(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
+fn normalize_accounts_pool(mut pool: DoubaoAccountPoolFile, cfg: &DoubaoMediaConfig) -> DoubaoAccountPoolFile {
+    pool.version = 1;
+    let strat = pool.strategy.trim().to_ascii_lowercase();
+    pool.strategy = if is_valid_account_strategy(&strat) {
+        strat
+    } else {
+        "round-robin".to_string()
+    };
+
+    let mut used_ports: HashSet<u16> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (idx, mut rec) in pool.accounts.into_iter().enumerate() {
+        let mut id = sanitize_account_id(&rec.id);
+        if id.is_empty() {
+            id = if idx == 0 {
+                DEFAULT_ACCOUNT_ID.to_string()
+            } else {
+                format!("acc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+            };
+        }
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let is_default = id == DEFAULT_ACCOUNT_ID;
+        rec.id = id.clone();
+        if rec.label.trim().is_empty() {
+            rec.label = if is_default {
+                "主账号 #1".to_string()
+            } else {
+                format!("豆包账号 #{}", out.len() + 1)
+            };
+        } else {
+            rec.label = rec.label.trim().to_string();
+        }
+        if rec.cdp_port < 1024 || rec.cdp_port == cfg.gateway_port || used_ports.contains(&rec.cdp_port) {
+            let start = if is_default {
+                cfg.cdp_port
+            } else {
+                cfg.cdp_port.saturating_add((out.len() + 1) as u16)
+            };
+            rec.cdp_port = pick_next_cdp_port(&used_ports, cfg.gateway_port, start, false);
+        }
+        used_ports.insert(rec.cdp_port);
+        if rec.session_id.trim().is_empty() {
+            rec.session_id = if is_default {
+                DEFAULT_EMBEDDED_SESSION_ID.to_string()
+            } else {
+                format!("doubao-media-{id}")
+            };
+        }
+        if rec.profile_dir_name.trim().is_empty() {
+            rec.profile_dir_name = if is_default {
+                DEFAULT_PROFILE_DIR_NAME.to_string()
+            } else {
+                format!("chrome-profiles/{id}")
+            };
+        }
+        if rec.status.trim().is_empty() {
+            rec.status = "healthy".to_string();
+        }
+        if rec.created_at.trim().is_empty() {
+            rec.created_at = chrono::Utc::now().to_rfc3339();
+        }
+        out.push(rec);
+    }
+
+    if out.is_empty() {
+        out.push(default_account_record(cfg.cdp_port));
+    }
+    if pool.last_account_id.trim().is_empty() || !out.iter().any(|a| a.id == pool.last_account_id) {
+        pool.last_account_id = out[0].id.clone();
+    }
+    pool.accounts = out;
+    pool
+}
+
+/// 读取并归一化 `doubao_accounts.json`（文件缺失时自动以 `cfg.cdp_port` 引导默认主账号，零迁移升级）。
+pub(crate) fn load_accounts_pool_file_in(dir: &Path, cfg: &DoubaoMediaConfig) -> DoubaoAccountPoolFile {
+    let path = doubao_accounts_path_in(dir);
+    let parsed = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DoubaoAccountPoolFile>(&raw).ok())
+        .unwrap_or_else(|| DoubaoAccountPoolFile {
+            version: 1,
+            strategy: "round-robin".to_string(),
+            rr_cursor: 0,
+            last_rr_account_id: String::new(),
+            last_account_id: DEFAULT_ACCOUNT_ID.to_string(),
+            accounts: vec![default_account_record(cfg.cdp_port)],
+        });
+    normalize_accounts_pool(parsed, cfg)
+}
+
+pub(crate) fn save_accounts_pool_file_in(
+    dir: &Path,
+    pool: &DoubaoAccountPoolFile,
+) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(pool)
+        .map_err(|e| format!("序列化豆包账号池失败：{e}"))?;
+    write_atomic_private(&doubao_accounts_path_in(dir), &text)
+}
+
+pub(crate) fn find_account_record(
+    dir: &Path,
+    cfg: &DoubaoMediaConfig,
+    account_id: Option<&str>,
+) -> Result<DoubaoAccountRecord, String> {
+    let pool = load_accounts_pool_file_in(dir, cfg);
+    let target = account_id.map(sanitize_account_id).unwrap_or_default();
+    if target.is_empty() {
+        return pool
+            .accounts
+            .iter()
+            .find(|a| a.id == DEFAULT_ACCOUNT_ID)
+            .or_else(|| pool.accounts.first())
+            .cloned()
+            .ok_or_else(|| "豆包账号池为空".to_string());
+    }
+    pool.accounts
+        .into_iter()
+        .find(|a| a.id == target)
+        .ok_or_else(|| format!("未找到豆包账号 ID：{target}"))
+}
+
+pub(crate) fn add_doubao_account_in(
+    dir: &Path,
+    label: &str,
+    cdp_port: Option<u16>,
+    enabled: bool,
+) -> Result<DoubaoAccountRecord, String> {
+    let _g = lock_store();
+    let cfg = load_config_from_dir(dir);
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    let used: HashSet<u16> = pool.accounts.iter().map(|a| a.cdp_port).collect();
+
+    let port = if let Some(p) = cdp_port {
+        if p < 1024 {
+            return Err(format!("CDP 端口无效：{p}（需在 1024~65535 之间）"));
+        }
+        if p == cfg.gateway_port {
+            return Err(format!("CDP 端口 {p} 与本地 HTTP 网关端口冲突"));
+        }
+        if let Some(dup) = pool.accounts.iter().find(|a| a.cdp_port == p) {
+            return Err(format!("CDP 端口 {p} 已被账号「{}」占用", dup.label));
+        }
+        p
+    } else {
+        let max_port = pool.accounts.iter().map(|a| a.cdp_port).max().unwrap_or(cfg.cdp_port);
+        pick_next_cdp_port(&used, cfg.gateway_port, max_port.saturating_add(1), true)
+    };
+
+    let mut id = format!("acc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    while pool.accounts.iter().any(|a| a.id == id) {
+        id = format!("acc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    }
+    let clean_label = label.trim();
+    let final_label = if clean_label.is_empty() {
+        format!("豆包账号 #{}", pool.accounts.len() + 1)
+    } else {
+        clean_label.to_string()
+    };
+
+    let rec = DoubaoAccountRecord {
+        id: id.clone(),
+        label: final_label,
+        cdp_port: port,
+        session_id: format!("doubao-media-{id}"),
+        profile_dir_name: format!("chrome-profiles/{id}"),
+        enabled,
+        status: "healthy".to_string(),
+        cooldown_until: 0,
+        success_count: 0,
+        fail_count: 0,
+        consecutive_fails: 0,
+        last_used_at: String::new(),
+        last_error: String::new(),
+        last_error_code: String::new(),
+        account_hint: String::new(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    pool.accounts.push(rec.clone());
+    save_accounts_pool_file_in(dir, &pool)?;
+    Ok(rec)
+}
+
+pub(crate) fn update_doubao_account_in(
+    dir: &Path,
+    id: &str,
+    label: Option<String>,
+    enabled: Option<bool>,
+    cdp_port: Option<u16>,
+) -> Result<(DoubaoAccountRecord, DoubaoAccountRecord), String> {
+    let _g = lock_store();
+    let mut cfg = load_config_from_dir(dir);
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    let target = sanitize_account_id(id);
+    let Some(idx) = pool.accounts.iter().position(|a| a.id == target) else {
+        return Err(format!("未找到豆包账号 ID：{id}"));
+    };
+    let prev = pool.accounts[idx].clone();
+
+    if let Some(p) = cdp_port {
+        if p < 1024 {
+            return Err(format!("CDP 端口无效：{p}（需在 1024~65535 之间）"));
+        }
+        if p == cfg.gateway_port {
+            return Err(format!("CDP 端口 {p} 与本地 HTTP 网关端口冲突"));
+        }
+        if let Some(dup) = pool.accounts.iter().find(|a| a.id != target && a.cdp_port == p) {
+            return Err(format!("CDP 端口 {p} 已被账号「{}」占用", dup.label));
+        }
+        pool.accounts[idx].cdp_port = p;
+        if target == DEFAULT_ACCOUNT_ID && cfg.cdp_port != p {
+            cfg.cdp_port = p;
+            save_config_to_dir(dir, &cfg)?;
+        }
+    }
+    if let Some(l) = label {
+        let trimmed = l.trim();
+        if !trimmed.is_empty() {
+            pool.accounts[idx].label = trimmed.to_string();
+        }
+    }
+    if let Some(en) = enabled {
+        pool.accounts[idx].enabled = en;
+    }
+
+    let next = pool.accounts[idx].clone();
+    save_accounts_pool_file_in(dir, &pool)?;
+    Ok((prev, next))
+}
+
+pub(crate) fn delete_doubao_account_in(dir: &Path, id: &str) -> Result<DoubaoAccountRecord, String> {
+    let _g = lock_store();
+    let cfg = load_config_from_dir(dir);
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    let target = sanitize_account_id(id);
+    if target == DEFAULT_ACCOUNT_ID {
+        return Err("默认主账号不可删除（如暂不参与轮询，可关闭其「启用」开关）".to_string());
+    }
+    let Some(idx) = pool.accounts.iter().position(|a| a.id == target) else {
+        return Err(format!("未找到豆包账号 ID：{id}"));
+    };
+    if pool.accounts.len() <= 1 {
+        return Err("至少需要保留 1 个豆包账号".to_string());
+    }
+    let removed = pool.accounts.remove(idx);
+    if pool.last_account_id == target {
+        pool.last_account_id = pool
+            .accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_string());
+    }
+    if pool.last_rr_account_id == target {
+        pool.last_rr_account_id.clear();
+    }
+    save_accounts_pool_file_in(dir, &pool)?;
+    let _ = fs::remove_file(account_worker_mode_path_in(dir, &target));
+    Ok(removed)
+}
+
+pub(crate) fn set_doubao_account_strategy_in(dir: &Path, strategy: &str) -> Result<String, String> {
+    let s = strategy.trim().to_ascii_lowercase();
+    if !is_valid_account_strategy(&s) {
+        return Err(format!("不支持的调度策略：{strategy}（可选 round-robin / least-used / random）"));
+    }
+    let _g = lock_store();
+    let cfg = load_config_from_dir(dir);
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    pool.strategy = s.clone();
+    save_accounts_pool_file_in(dir, &pool)?;
+    Ok(s)
+}
+
+pub(crate) fn reset_doubao_account_in(dir: &Path, id: Option<&str>) -> Result<usize, String> {
+    let _g = lock_store();
+    let cfg = load_config_from_dir(dir);
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    let target = id.map(sanitize_account_id).unwrap_or_default();
+    let mut count = 0usize;
+    for acc in &mut pool.accounts {
+        if target.is_empty() || acc.id == target {
+            acc.status = "healthy".to_string();
+            acc.cooldown_until = 0;
+            acc.consecutive_fails = 0;
+            acc.last_error.clear();
+            acc.last_error_code.clear();
+            count += 1;
+        }
+    }
+    save_accounts_pool_file_in(dir, &pool)?;
+    Ok(count)
+}
+
+/// 当登录监听或手动验证后确认该账号已登录且无验证浮层时，更新其健康态与昵称提示。
+pub(crate) fn mark_doubao_account_healthy_in(
+    dir: &Path,
+    account_id: &str,
+    account_hint: Option<&str>,
+) {
+    let _g = lock_store();
+    let cfg = load_config_from_dir(dir);
+    let path = doubao_accounts_path_in(dir);
+    if !path.is_file() && account_id == DEFAULT_ACCOUNT_ID && account_hint.unwrap_or("").is_empty() {
+        return;
+    }
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    let target = sanitize_account_id(account_id);
+    if let Some(acc) = pool.accounts.iter_mut().find(|a| a.id == target) {
+        let mut changed = false;
+        if matches!(acc.status.as_str(), "login_required" | "needs_verify" | "offline") {
+            acc.status = "healthy".to_string();
+            acc.cooldown_until = 0;
+            acc.consecutive_fails = 0;
+            acc.last_error.clear();
+            acc.last_error_code.clear();
+            changed = true;
+        }
+        if let Some(h) = account_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let clipped: String = h.chars().take(48).collect();
+            if acc.account_hint != clipped {
+                acc.account_hint = clipped;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = save_accounts_pool_file_in(dir, &pool);
+        }
+    }
+}
+
+/// 统计 `doubao_sessions.json` 中每个账号绑定的会话数（升级前未写 `accountId` 的旧记录归入默认主账号）。
+pub(crate) fn count_sessions_by_account(dir: &Path) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    let Ok(raw) = fs::read_to_string(sessions_ledger_path_in(dir)) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("sessions").and_then(Value::as_array));
+    let Some(items) = arr else {
+        return map;
+    };
+    for item in items {
+        let raw_id = item
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(sanitize_account_id)
+            .unwrap_or_default();
+        let key = if raw_id.is_empty() {
+            DEFAULT_ACCOUNT_ID.to_string()
+        } else {
+            raw_id
+        };
+        *map.entry(key).or_insert(0) += 1;
+    }
+    map
 }
 
 pub(crate) fn api_log_path_in(dir: &Path) -> PathBuf {
@@ -190,6 +652,17 @@ pub(crate) fn update_config(app: &AppHandle, input: UpdateConfigInput) -> Result
         cfg.gateway_port = p;
     }
     if let Some(p) = input.cdp_port {
+        let accounts_path = doubao_accounts_path_in(&dir);
+        if accounts_path.is_file() {
+            let mut pool = load_accounts_pool_file_in(&dir, &cfg);
+            if let Some(dup) = pool.accounts.iter().find(|a| a.id != DEFAULT_ACCOUNT_ID && a.cdp_port == p) {
+                return Err(format!("主账号 CDP 端口 {p} 与账号「{}」冲突", dup.label));
+            }
+            if let Some(def) = pool.accounts.iter_mut().find(|a| a.id == DEFAULT_ACCOUNT_ID) {
+                def.cdp_port = p;
+                save_accounts_pool_file_in(&dir, &pool)?;
+            }
+        }
         cfg.cdp_port = p;
     }
     if let Some(v) = input.stop_on_exit {
@@ -566,14 +1039,6 @@ pub(crate) fn append_boot_log_in(dir: &Path, message: &str) {
     }
 }
 
-pub(crate) fn read_worker_mode_in(dir: &Path) -> String {
-    fs::read_to_string(worker_mode_path_in(dir))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "headless".to_string())
-}
-
 pub(crate) fn write_worker_mode_in(dir: &Path, mode: &str) {
     let _ = write_atomic_private(&worker_mode_path_in(dir), mode);
 }
@@ -609,21 +1074,39 @@ pub(crate) fn read_request_logs(dir: &Path, limit: usize) -> Vec<LogEntry> {
                     "本地网关已就绪（{}）",
                     val.get("url").and_then(|v| v.as_str()).unwrap_or("")
                 ),
-                "image_ok" => format!(
-                    "生图成功 · {} · {:.1}s{}",
-                    val.get("model").and_then(|v| v.as_str()).unwrap_or("seedream-5-5"),
-                    val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    if val.get("hasAlpha").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        " · 透明通道"
-                    } else {
-                        ""
-                    }
-                ),
-                "continue_ok" => format!(
-                    "会话续接完成 · #{} · {:.1}s",
-                    val.get("conversationId").and_then(|v| v.as_str()).unwrap_or("-"),
-                    val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0)
-                ),
+                "image_ok" => {
+                    let acc_tag = val
+                        .get("accountLabel")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" · [{s}]"))
+                        .unwrap_or_default();
+                    format!(
+                        "生图成功{acc_tag} · {} · {:.1}s{}",
+                        val.get("model").and_then(|v| v.as_str()).unwrap_or("seedream-5-5"),
+                        val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        if val.get("hasAlpha").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            " · 透明通道"
+                        } else {
+                            ""
+                        }
+                    )
+                }
+                "continue_ok" => {
+                    let acc_tag = val
+                        .get("accountLabel")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" · [{s}]"))
+                        .unwrap_or_default();
+                    format!(
+                        "会话续接完成{acc_tag} · #{} · {:.1}s",
+                        val.get("conversationId").and_then(|v| v.as_str()).unwrap_or("-"),
+                        val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                    )
+                }
                 "audio_ok" => format!(
                     "音频生成成功 · {} · {:.1}s",
                     val.get("provider").and_then(|v| v.as_str()).unwrap_or(""),

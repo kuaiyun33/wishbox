@@ -58,46 +58,253 @@ pub(crate) async fn doubao_media_stop_all(app: AppHandle) -> Result<DoubaoMediaS
 }
 
 #[tauri::command]
-pub(crate) async fn doubao_media_start_worker(app: AppHandle) -> Result<DoubaoMediaState, String> {
+pub(crate) async fn doubao_media_start_worker(
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<DoubaoMediaState, String> {
     blocking(move || {
-        runtime::start_worker(&app, false)?;
+        match account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => runtime::start_account_worker(&app, Some(id), false)?,
+            None => runtime::start_worker(&app, false)?,
+        }
         build_state(&app)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn doubao_media_stop_worker(app: AppHandle) -> Result<DoubaoMediaState, String> {
+pub(crate) async fn doubao_media_stop_worker(
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<DoubaoMediaState, String> {
     blocking(move || {
-        runtime::stop_worker(&app)?;
+        match account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                runtime::stop_account_worker(&app, id)?;
+            }
+            None => {
+                runtime::stop_worker(&app)?;
+            }
+        }
         build_state(&app)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn doubao_media_restart_worker(app: AppHandle) -> Result<DoubaoMediaState, String> {
+pub(crate) async fn doubao_media_restart_worker(
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<DoubaoMediaState, String> {
     blocking(move || {
-        let _ = runtime::stop_worker(&app);
-        runtime::start_worker(&app, false)?;
+        match account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let _ = runtime::stop_account_worker(&app, id);
+                runtime::start_account_worker(&app, Some(id), false)?;
+            }
+            None => {
+                let _ = runtime::stop_worker(&app);
+                runtime::start_worker(&app, false)?;
+            }
+        }
         build_state(&app)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn doubao_media_login_worker(app: AppHandle) -> Result<DoubaoMediaState, String> {
+pub(crate) async fn doubao_media_login_worker(
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<DoubaoMediaState, String> {
     blocking(move || {
-        runtime::start_login_flow(&app)?;
+        runtime::start_account_login_flow(
+            &app,
+            account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )?;
         build_state(&app)
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn doubao_media_show_worker(app: AppHandle) -> Result<DoubaoMediaState, String> {
+pub(crate) async fn doubao_media_show_worker(
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<DoubaoMediaState, String> {
     blocking(move || {
-        runtime::start_worker(&app, true)?;
+        runtime::start_account_worker(
+            &app,
+            account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            true,
+        )?;
+        build_state(&app)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_hide_worker(
+    app: AppHandle,
+    account_id: Option<String>,
+) -> Result<DoubaoMediaState, String> {
+    blocking(move || {
+        match account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => runtime::hide_account_worker(&app, Some(id))?,
+            None => {
+                let cfg = store::load_config(&app)?;
+                let data_dir = store::data_dir(&app)?;
+                let pool = store::load_accounts_pool_file_in(&data_dir, &cfg);
+                for rec in &pool.accounts {
+                    if crate::embedded_browser::is_session_visible(&app, &rec.session_id)
+                        || store::read_account_worker_mode_in(&data_dir, &rec.id) == "visible"
+                        || store::read_account_worker_mode_in(&data_dir, &rec.id) == "logging_in"
+                    {
+                        let _ = runtime::hide_account_worker(&app, Some(&rec.id));
+                    }
+                }
+            }
+        }
+        build_state(&app)
+    })
+    .await
+}
+
+// ---------------- 豆包多账号工位池管理（独立持久化分舱 + 轮询调度） ----------------
+
+#[tauri::command]
+pub(crate) async fn doubao_media_accounts_add(
+    app: AppHandle,
+    label: String,
+    cdp_port: Option<u16>,
+    auto_login: Option<bool>,
+) -> Result<DoubaoMediaState, String> {
+    blocking(move || {
+        let data_dir = store::data_dir(&app)?;
+        let rec = store::add_doubao_account_in(&data_dir, &label, cdp_port, true)?;
+        runtime::push_activity(
+            "success",
+            "account-pool",
+            format!("已新增豆包账号「{}」（独立 CDP {}）", rec.label, rec.cdp_port),
+            None,
+        );
+        if auto_login.unwrap_or(false) {
+            runtime::start_account_login_flow(&app, Some(&rec.id))?;
+        }
+        runtime::emit_updated(&app);
+        build_state(&app)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_accounts_update(
+    app: AppHandle,
+    id: String,
+    label: Option<String>,
+    enabled: Option<bool>,
+    cdp_port: Option<u16>,
+) -> Result<DoubaoMediaState, String> {
+    blocking(move || {
+        let data_dir = store::data_dir(&app)?;
+        let (prev, next) = store::update_doubao_account_in(&data_dir, &id, label, enabled, cdp_port)?;
+        if prev.cdp_port != next.cdp_port {
+            let was_running = crate::embedded_browser::has_session(&app, &prev.session_id)
+                || !runtime::inspect_process_tree(
+                    &store::account_profile_dir_in(&data_dir, &prev),
+                    prev.cdp_port,
+                )
+                .worker_pids
+                .is_empty();
+            if was_running {
+                let _ = runtime::stop_account_worker_record(&app, &data_dir, &prev, true);
+                let cfg = store::load_config(&app)?;
+                let _ = runtime::start_account_worker_record(&app, &cfg, &data_dir, &next, false);
+            }
+            if next.id == DEFAULT_ACCOUNT_ID {
+                runtime::sync_autostart_if_enabled(&app);
+            }
+        }
+        runtime::push_activity(
+            "info",
+            "account-pool",
+            format!(
+                "已更新豆包账号「{}」(CDP {}，{})",
+                next.label,
+                next.cdp_port,
+                if next.enabled { "已启用" } else { "已停用" }
+            ),
+            None,
+        );
+        runtime::emit_updated(&app);
+        build_state(&app)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_accounts_delete(
+    app: AppHandle,
+    id: String,
+) -> Result<DoubaoMediaState, String> {
+    blocking(move || {
+        let data_dir = store::data_dir(&app)?;
+        let cfg = store::load_config(&app)?;
+        let rec = store::find_account_record(&data_dir, &cfg, Some(&id))?;
+        let _ = runtime::stop_account_worker_record(&app, &data_dir, &rec, true);
+        let removed = store::delete_doubao_account_in(&data_dir, &id)?;
+        runtime::push_activity(
+            "warn",
+            "account-pool",
+            format!("已移除豆包账号「{}」(CDP {})", removed.label, removed.cdp_port),
+            None,
+        );
+        runtime::emit_updated(&app);
+        build_state(&app)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_accounts_strategy(
+    app: AppHandle,
+    strategy: String,
+) -> Result<DoubaoMediaState, String> {
+    blocking(move || {
+        let data_dir = store::data_dir(&app)?;
+        let next = store::set_doubao_account_strategy_in(&data_dir, &strategy)?;
+        runtime::push_activity(
+            "info",
+            "account-pool",
+            format!("豆包多账号调度策略已切换为 {next}（实时热生效）"),
+            None,
+        );
+        runtime::emit_updated(&app);
+        build_state(&app)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_accounts_reset(
+    app: AppHandle,
+    id: Option<String>,
+) -> Result<DoubaoMediaState, String> {
+    blocking(move || {
+        let data_dir = store::data_dir(&app)?;
+        let target = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let cnt = store::reset_doubao_account_in(&data_dir, target)?;
+        runtime::push_activity(
+            "success",
+            "account-pool",
+            if let Some(aid) = target {
+                format!("已恢复豆包账号 {aid} 为可用状态（已清除冷却/验证暂停标记）")
+            } else {
+                format!("已重置全部 {cnt} 个豆包账号为可用状态")
+            },
+            None,
+        );
+        runtime::emit_updated(&app);
         build_state(&app)
     })
     .await
@@ -194,14 +401,31 @@ pub(crate) async fn doubao_media_update_config(
         }
         if prev.cdp_port != next.cdp_port || prev.browser_bin != next.browser_bin {
             let data_dir = store::data_dir(&app)?;
-            let was_embedded = crate::embedded_browser::has_session(&app, runtime::EMBEDDED_SESSION_ID);
-            let snap = runtime::inspect_process_tree(&store::profile_dir_in(&data_dir), prev.cdp_port);
-            if was_embedded || !snap.worker_pids.is_empty() {
-                let _ = crate::embedded_browser::close_session(&app, runtime::EMBEDDED_SESSION_ID);
-                for pid in snap.worker_pids {
-                    unsafe { libc::kill(pid, libc::SIGTERM); }
+            if prev.browser_bin != next.browser_bin {
+                let pool = store::load_accounts_pool_file_in(&data_dir, &prev);
+                let any_running = pool.accounts.iter().any(|rec| {
+                    crate::embedded_browser::has_session(&app, &rec.session_id)
+                        || !runtime::inspect_process_tree(
+                            &store::account_profile_dir_in(&data_dir, rec),
+                            rec.cdp_port,
+                        )
+                        .worker_pids
+                        .is_empty()
+                });
+                if any_running {
+                    let _ = runtime::stop_worker(&app);
+                    let _ = runtime::start_worker(&app, false);
                 }
-                let _ = runtime::start_worker(&app, false);
+            } else {
+                let was_embedded = crate::embedded_browser::has_session(&app, runtime::EMBEDDED_SESSION_ID);
+                let snap = runtime::inspect_process_tree(&store::profile_dir_in(&data_dir), prev.cdp_port);
+                if was_embedded || !snap.worker_pids.is_empty() {
+                    let _ = crate::embedded_browser::close_session(&app, runtime::EMBEDDED_SESSION_ID);
+                    for pid in snap.worker_pids {
+                        unsafe { libc::kill(pid, libc::SIGTERM); }
+                    }
+                    let _ = runtime::start_account_worker(&app, Some(DEFAULT_ACCOUNT_ID), false);
+                }
             }
         }
         if prev.gateway_port != next.gateway_port
@@ -468,27 +692,77 @@ pub(crate) async fn doubao_media_list_conversations(
     app: AppHandle,
     limit: Option<usize>,
     live: Option<bool>,
+    account_id: Option<String>,
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        let lim = limit.unwrap_or(30).clamp(1, 60);
+        let lim = limit.unwrap_or(50).clamp(1, 120);
         let live_flag = if live.unwrap_or(true) { "1" } else { "0" };
+        let filter_acc = account_id
+            .as_deref()
+            .map(store::sanitize_account_id)
+            .unwrap_or_default();
         if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+            let acc_qs = if filter_acc.is_empty() {
+                String::new()
+            } else {
+                format!("&account_id={}", urlencoding::encode(&filter_acc))
+            };
             return runtime::gateway_get_json(
                 cfg.gateway_port,
-                &format!("/v1/doubao/conversations?limit={lim}&live={live_flag}"),
+                &format!("/v1/doubao/conversations?limit={lim}&live={live_flag}{acc_qs}"),
                 30,
             );
         }
         // 离线时直接读本地会话账本
         let data_dir = store::data_dir(&app)?;
-        let ledger_path = data_dir.join("doubao_sessions.json");
+        let pool = store::load_accounts_pool_file_in(&data_dir, &cfg);
+        let ledger_path = store::sessions_ledger_path_in(&data_dir);
         let sessions: Value = std::fs::read_to_string(&ledger_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!([]));
         let arr = sessions.as_array().cloned().unwrap_or_default();
-        let trimmed: Vec<Value> = arr.into_iter().take(lim).collect();
+        let trimmed: Vec<Value> = arr
+            .into_iter()
+            .filter(|item| {
+                if filter_acc.is_empty() {
+                    return true;
+                }
+                let aid = item
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .map(store::sanitize_account_id)
+                    .unwrap_or_default();
+                let effective = if aid.is_empty() {
+                    DEFAULT_ACCOUNT_ID.to_string()
+                } else {
+                    aid
+                };
+                effective == filter_acc
+            })
+            .map(|mut item| {
+                if let Some(obj) = item.as_object_mut() {
+                    let aid = obj
+                        .get("accountId")
+                        .and_then(Value::as_str)
+                        .map(store::sanitize_account_id)
+                        .unwrap_or_default();
+                    let resolved_id = if aid.is_empty() && pool.accounts.len() == 1 {
+                        pool.accounts[0].id.clone()
+                    } else {
+                        aid
+                    };
+                    if let Some(acc) = pool.accounts.iter().find(|a| a.id == resolved_id) {
+                        obj.insert("accountId".to_string(), json!(acc.id));
+                        obj.insert("accountLabel".to_string(), json!(acc.label));
+                        obj.insert("cdpPort".to_string(), json!(acc.cdp_port));
+                    }
+                }
+                item
+            })
+            .take(lim)
+            .collect();
         Ok(json!({
             "ok": true,
             "count": trimmed.len(),
@@ -505,6 +779,7 @@ pub(crate) async fn doubao_media_read_conversation(
     app: AppHandle,
     conversation_id: String,
     turns: Option<usize>,
+    account_id: Option<String>,
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
@@ -513,9 +788,15 @@ pub(crate) async fn doubao_media_read_conversation(
             runtime::start_gateway(&app)?;
         }
         let encoded = urlencoding::encode(conversation_id.trim());
+        let acc_qs = account_id
+            .as_deref()
+            .map(store::sanitize_account_id)
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("&account_id={}", urlencoding::encode(&id)))
+            .unwrap_or_default();
         runtime::gateway_get_json(
             cfg.gateway_port,
-            &format!("/v1/doubao/conversation?id={encoded}&turns={t}"),
+            &format!("/v1/doubao/conversation?id={encoded}&turns={t}{acc_qs}"),
             45,
         )
     })
@@ -745,7 +1026,20 @@ pub(crate) async fn doubao_media_open_target(
         let data_dir = store::data_dir(&app)?;
         let target = match kind.as_str() {
             "data" => data_dir.display().to_string(),
-            "profile" => store::profile_dir_in(&data_dir).display().to_string(),
+            "profile" => {
+                let p = if let Some(aid) = path_override
+                    .as_deref()
+                    .map(store::sanitize_account_id)
+                    .filter(|s| !s.is_empty())
+                {
+                    let rec = store::find_account_record(&data_dir, &cfg, Some(&aid))?;
+                    store::account_profile_dir_in(&data_dir, &rec)
+                } else {
+                    store::profile_dir_in(&data_dir)
+                };
+                store::ensure_private_dir(&p)?;
+                p.display().to_string()
+            }
             "outputs" => {
                 let out_dir = data_dir.join("api_out");
                 store::ensure_private_dir(&out_dir)?;

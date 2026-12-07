@@ -159,11 +159,77 @@ export interface DoubaoLogsResponse {
   boot: string[];
 }
 
+export type DoubaoAccountStrategy = "round-robin" | "least-used" | "random";
+
+export type DoubaoAccountStatus =
+  | "healthy"
+  | "rate_limited"
+  | "exhausted"
+  | "needs_verify"
+  | "login_required"
+  | "offline"
+  | "error"
+  | "disabled"
+  | string;
+
+export interface DoubaoAccountEntry {
+  id: string;
+  label: string;
+  cdpPort: number;
+  cdpUrl: string;
+  sessionId: string;
+  profileDir: string;
+  isDefault: boolean;
+  enabled: boolean;
+  status: DoubaoAccountStatus;
+  healthyNow: boolean;
+  cooldownRemainingSec: number;
+  running: boolean;
+  cdpAlive: boolean;
+  loggedIn: boolean | null;
+  hasVerification: boolean;
+  mode: WorkerMode;
+  href: string;
+  pending: number;
+  workerProcessCount: number;
+  visibleWindowCount: number;
+  sessionCount: number;
+  successCount: number;
+  failCount: number;
+  consecutiveFails: number;
+  lastUsedAt: string;
+  lastError: string;
+  lastErrorCode: string;
+  accountHint: string;
+  createdAt: string;
+}
+
+export interface DoubaoAccountPoolSummary {
+  total: number;
+  enabled: number;
+  online: number;
+  loggedIn: number;
+  healthy: number;
+  coolingDown: number;
+  exhausted: number;
+  needsVerify: number;
+  loginRequired: number;
+  totalPending: number;
+}
+
+export interface DoubaoAccountPoolState {
+  strategy: DoubaoAccountStrategy | string;
+  lastAccountId: string;
+  summary: DoubaoAccountPoolSummary;
+  accounts: DoubaoAccountEntry[];
+}
+
 export interface DoubaoMediaState {
   config: DoubaoMediaConfig;
   voiceCredentials: VoiceCredentialsSummary;
   env: RuntimeEnvInfo;
   worker: WorkerStatus;
+  accountPool?: DoubaoAccountPoolState;
   gateway: GatewayStatus;
   arkPool: ArkPoolState;
   autostartEnabled: boolean;
@@ -223,6 +289,9 @@ export interface SfxPresetItem {
 export interface ConversationItem {
   conversationId: string;
   title?: string;
+  accountId?: string;
+  accountLabel?: string;
+  cdpPort?: number | null;
   active?: boolean;
   lastOutFile?: string;
   lastPrompt?: string;
@@ -250,6 +319,9 @@ export interface ConversationDetail {
   ok: boolean;
   conversationId: string;
   conversationTitle?: string;
+  accountId?: string;
+  accountLabel?: string;
+  cdpPort?: number | null;
   totalMessages?: number;
   messages: ConversationMessage[];
   ledger?: ConversationItem | null;
@@ -275,6 +347,8 @@ export type StudioMode = "image" | "audio" | "voice" | "sfx";
 export interface StudioPrefill {
   mode: StudioMode;
   conversationId?: string;
+  accountId?: string;
+  accountLabel?: string;
   voice?: string;
   sfxPreset?: string;
   prompt?: string;

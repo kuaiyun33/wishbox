@@ -28,6 +28,7 @@ const emit = defineEmits<{
   openConfig: [];
   openConnect: [];
   openStudio: [prefill: StudioPrefill];
+  openAccounts: [];
   loginWorker: [];
   showWorker: [];
   restartWorker: [];
@@ -37,6 +38,7 @@ const emit = defineEmits<{
 
 const store = useDoubaoMediaStore();
 const state = computed(() => store.state);
+const accountPool = computed(() => state.value?.accountPool ?? null);
 const workerMeta = computed(() => workerStatusMeta(state.value?.worker));
 const installedMcpClients = computed(() => (state.value?.mcpClients ?? []).filter((c) => c.installed));
 
@@ -120,7 +122,12 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
           <span class="dm-kpi-card__port">:{{ state.worker.port }}</span>
         </div>
         <span class="dm-kpi-card__sub">
-          {{ workerMeta.modeText }} · 进程 {{ state.worker.workerProcessCount }} · 窗口 {{ state.worker.visibleWindowCount }}
+          <template v-if="accountPool && accountPool.summary.total > 1">
+            账号 {{ accountPool.summary.healthy }}/{{ accountPool.summary.total }} 可用 · {{ strategyLabel(accountPool.strategy) }}
+          </template>
+          <template v-else>
+            {{ workerMeta.modeText }} · 进程 {{ state.worker.workerProcessCount }} · 窗口 {{ state.worker.visibleWindowCount }}
+          </template>
         </span>
       </div>
 
@@ -213,6 +220,9 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
         <div class="dm-panel__head">
           <h2><Monitor :size="15" /> 隔离浏览器工位</h2>
           <div class="dm-panel__actions">
+            <Button size="small" variant="soft" tone="neutral" :disabled="busy" @click="emit('openAccounts')">
+              多号池 ({{ accountPool?.summary.total ?? 1 }})
+            </Button>
             <Button size="small" variant="soft" tone="neutral" :disabled="busy" @click="emit('loginWorker')">
               登录 / 切号
             </Button>
@@ -242,13 +252,17 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
             </span>
           </div>
           <div class="dm-kv-row">
-            <span class="dm-kv-row__label">登录状态</span>
+            <span class="dm-kv-row__label">多账号轮询池</span>
             <span class="dm-kv-row__val">
               <Status
                 size="small"
                 icon
-                :type="workerCardBadge.type"
-                :text="state.worker.loggedIn === true ? '已登录' : state.worker.loggedIn === false ? '待登录' : '未连接'"
+                :type="accountPool && accountPool.summary.needsVerify > 0 && accountPool.summary.healthy === 0 ? 'error' : workerCardBadge.type"
+                :text="
+                  accountPool && accountPool.summary.total > 1
+                    ? `${accountPool.summary.healthy}/${accountPool.summary.total} 可用 · ${strategyLabel(accountPool.strategy)}`
+                    : state.worker.loggedIn === true ? '已登录（单号）' : state.worker.loggedIn === false ? '待登录' : '未连接'
+                "
               />
             </span>
           </div>
@@ -356,7 +370,7 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
     <section class="dm-panel">
       <div class="dm-panel__head">
         <h2>多模态生产通道</h2>
-        <span class="dm-hint">兼容 OpenAI 风格本地接口与 10 个标准 MCP Tools，离线自动降级直连</span>
+        <span class="dm-hint">兼容 OpenAI 风格本地接口与 11 个标准 MCP Tools，离线自动降级直连</span>
       </div>
 
       <div class="dm-grid-four">
