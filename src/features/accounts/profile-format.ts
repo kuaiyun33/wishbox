@@ -1,4 +1,5 @@
 import type { AuthSummary, DetectedLimit, AccountProfileView } from "../../types/accounts";
+import { formatChineseDuration } from "../shared/duration-format.ts";
 /** 账号状态与额度文案 */
 export const labels = {
   authInvalid: "认证失效",
@@ -92,37 +93,94 @@ export function planBadge(profile: AccountProfileView, t: I18n = labels) {
   return plan ? plan.toUpperCase().replace(/_/g, " ") : t.pendingPlan;
 }
 
+export type PlanBadgeColor = "deepPurple" | "orange" | "cyan" | "purple" | "blue" | "neutral";
+
 /**
- * 计算订阅剩余秒数与过期状态
+ * 判断套餐字段是否代表非会员的 API Key 供应商标识
+ *
+ * @param planName 套餐原始名称，可为空
+ * @returns 是否为 API Key 标识
+ */
+export function isApiKeyPlan(planName?: string | null): boolean {
+  const normalized = planName?.trim().toLowerCase() ?? "";
+  return normalized === "api_key" || normalized === "api key";
+}
+
+/**
+ * 根据会员套餐名称返回对应的标签状态色
+ *
+ * @param planName 套餐原始名称，可为空
+ * @returns VueUI Tag 语义色名
+ */
+export function planNameBadgeColor(planName?: string | null): PlanBadgeColor {
+  const plan = planName?.trim().toLowerCase() ?? "";
+  if (plan.includes("enterprise")) return "deepPurple";
+  if (plan.includes("pro")) return "orange";
+  if (plan.includes("team") || plan.includes("business")) return "cyan";
+  if (plan.includes("plus")) return "purple";
+  if (plan.includes("edu") || plan.includes("go")) return "blue";
+  if (plan.includes("free")) return "neutral";
+  return "neutral";
+}
+
+/**
+ * 根据会员套餐类型返回对应的标签状态色
  *
  * @param profile 账号摘要、用量和规则
- * @returns 有效的到期时间、剩余秒数及过期标记
+ * @returns VueUI Tag 语义色名
  */
-export function subscriptionExpiryState(profile: AccountProfileView) {
+export function planBadgeColor(profile: AccountProfileView): PlanBadgeColor {
+  return planNameBadgeColor(profile.summary.plan);
+}
+
+/** 订阅有效期视觉状态：正常 / 3天内临期 / 已过期 / 未知 */
+export type SubscriptionValidityTone = "ok" | "warning" | "expired" | "unknown";
+
+/** 订阅临期预警阈值（3 天） */
+const SUBSCRIPTION_WARNING_SECONDS = 3 * 86400;
+
+/**
+ * 计算订阅剩余秒数、过期状态与语义色阶
+ *
+ * @param profile 账号摘要、用量和规则
+ * @param nowMs 当前毫秒时间戳，默认取系统当前时间
+ * @returns 有效的到期时间、剩余秒数、过期标记与展示色阶
+ */
+export function subscriptionExpiryState(profile: AccountProfileView, nowMs: number = Date.now()) {
   const expiresAt = profile.summary.subscriptionActiveUntil
     ? Math.floor(new Date(profile.summary.subscriptionActiveUntil).getTime() / 1000)
     : undefined;
   const validExpiresAt = expiresAt != null && Number.isFinite(expiresAt) ? expiresAt : undefined;
-  const remainingSeconds = validExpiresAt == null ? undefined : validExpiresAt - Math.floor(Date.now() / 1000);
-  return { expiresAt: validExpiresAt, remainingSeconds, expired: remainingSeconds != null && remainingSeconds <= 0 };
+  const remainingSeconds = validExpiresAt == null ? undefined : validExpiresAt - Math.floor(nowMs / 1000);
+  const expired = remainingSeconds != null && remainingSeconds <= 0;
+  const tone: SubscriptionValidityTone =
+    remainingSeconds == null
+      ? "unknown"
+      : expired
+        ? "expired"
+        : remainingSeconds <= SUBSCRIPTION_WARNING_SECONDS
+          ? "warning"
+          : "ok";
+  return { expiresAt: validExpiresAt, remainingSeconds, expired, tone };
 }
 
 /**
- * 将订阅剩余时间展示为天、小时或分钟
+ * 将订阅剩余时间展示为中文天、时、分（仅省略高位为 0 的单位）
  *
  * @param profile 账号摘要、用量和规则
  * @param t 当前界面的状态与额度文案
+ * @param nowMs 当前毫秒时间戳，默认取系统当前时间
  * @returns 订阅有效期文案
  */
-export function formatSubscriptionValidity(profile: AccountProfileView, t: I18n = labels) {
-  const { remainingSeconds, expired } = subscriptionExpiryState(profile);
+export function formatSubscriptionValidity(
+  profile: AccountProfileView,
+  t: I18n = labels,
+  nowMs: number = Date.now(),
+) {
+  const { remainingSeconds, expired } = subscriptionExpiryState(profile, nowMs);
   if (remainingSeconds == null) return "-";
   if (expired) return t.validityExpired;
-  const days = Math.floor(remainingSeconds / 86400);
-  const hours = Math.floor((remainingSeconds % 86400) / 3600);
-  if (days > 0) return `${days}d ${hours}h`;
-  const minutes = Math.max(0, Math.floor((remainingSeconds % 3600) / 60));
-  return `${hours}h ${minutes}m`;
+  return formatChineseDuration(remainingSeconds);
 }
 
 /**
@@ -303,6 +361,33 @@ export function profileUsageError(profile: AccountProfileView) {
 }
 
 /**
+ * 判断账号是否处于认证失效、探测报错、Token 异常或订阅过期等异常状态
+ *
+ * @param profile 账号摘要、用量和规则
+ * @param nowMs 当前毫秒时间戳，默认取系统当前时间
+ * @returns 是否应以柔和浅错误底色高亮该账号卡片
+ */
+export function isProfileAbnormal(profile: AccountProfileView, nowMs: number = Date.now()): boolean {
+  if (profileUsageError(profile)) return true;
+  if (profileNeedsReauthorization(profile)) return true;
+  const state = accountState(profile);
+  if (state === labels.reloginRequired || state === labels.probeFailed) return true;
+  const token = tokenState(profile);
+  if (
+    token === labels.reloginRequired ||
+    token === labels.authInvalid ||
+    token === labels.keepaliveFailed ||
+    token === labels.expired
+  ) {
+    return true;
+  }
+  if (!profile.apiConfig && subscriptionExpiryState(profile, nowMs).expired) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * 按账号 ID、用户 ID 或邮箱匹配界面中的当前身份
  *
  * @param left 保存的账号身份摘要
@@ -369,9 +454,16 @@ export function localizedLimitLabel(label: string | null, t: I18n = labels) {
     normalized.includes("1週") ||
     normalized.includes("week") ||
     normalized.includes("7day") ||
-    normalized === "1w"
+    normalized === "1w" ||
+    normalized === "7d"
   ) {
     return t.oneWeek;
+  }
+  const compactDuration = normalized.match(/^(\d+)(d|h|m|w)$/);
+  if (compactDuration) {
+    const [, amount, unit] = compactDuration;
+    const unitMap: Record<string, string> = { d: "天", h: "小时", m: "分钟", w: "周" };
+    return `${amount}${unitMap[unit]}`;
   }
   return label || "";
 }
@@ -447,9 +539,10 @@ export function formatResetDateTime(value: string) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return date.toLocaleString([], {
-    month: "numeric",
-    day: "numeric",
+    month: "2-digit",
+    day: "2-digit",
     hour: "2-digit",
-    minute: "2-digit"
+    minute: "2-digit",
+    hour12: false,
   });
 }

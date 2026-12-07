@@ -9,6 +9,7 @@ import type {
   ConversationKind,
   DataSourceKind,
 } from "../../types/antigravity";
+import { formatChineseDuration } from "../shared/duration-format.ts";
 
 export type TierKind = "ULTRA" | "PRO" | "FREE" | "UNKNOWN";
 export type QuotaTone = "high" | "medium" | "low";
@@ -31,13 +32,13 @@ export interface ModelQuotaGroup {
 }
 
 export interface DetailedResetDisplay {
-  /** 主展示文案：例如 `11/27 02:04 · 3时27分后` 或 `今天 23:40 · 1时02分后` */
+  /** 主展示文案：例如 `11/27 02:04 · 3时27分后` 或 `12/03 15:04 · 6天16时20分后` */
   combined: string;
   /** 仅具体时间，如 `11/27 02:04` */
   absolute: string;
   /** 完整日期时间（用于 tooltip），如 `2026-11-27 02:04:00` */
   fullDateTime: string;
-  /** 仅倒计时，如 `3时27分后` */
+  /** 仅倒计时，如 `3时27分后`、`6天0时15分后`、`1分钟内` */
   countdown: string;
   /** 是否处于满额待激活冷却态 */
   waitingActivation: boolean;
@@ -171,6 +172,7 @@ export function getTierBadge(quota?: Pick<AntigravityQuotaData, "subscriptionTie
   tier: TierKind;
   label: string;
   tone: "ultra" | "pro" | "free" | "unknown";
+  color: "purple" | "orange" | "neutral";
 } {
   const tier = getSubscriptionTier(quota);
   const raw = quota?.subscriptionTier?.trim();
@@ -183,10 +185,17 @@ export function getTierBadge(quota?: Pick<AntigravityQuotaData, "subscriptionTie
         : tier === "FREE"
           ? "FREE"
           : display;
+  const color =
+    tier === "ULTRA"
+      ? "purple"
+      : tier === "PRO"
+        ? "orange"
+        : "neutral";
   return {
     tier,
     label,
     tone: tier.toLowerCase() as "ultra" | "pro" | "free" | "unknown",
+    color,
   };
 }
 
@@ -238,7 +247,7 @@ export function formatTokenHealth(
     return { label: "待自动续期", expired: false };
   }
   if (diffMin < 60) {
-    return { label: `正常（${diffMin}分后续期）`, expired: false };
+    return { label: `正常（${diffMin}分钟后续期）`, expired: false };
   }
   return { label: "正常", expired: false };
 }
@@ -320,7 +329,7 @@ export function getQuotaPoolItems(account: AntigravityAccountView): QuotaDisplay
     result.push({
       key: "gemini:5h",
       label: "Gemini 5小时窗口",
-      shortLabel: "Gemini 5h",
+      shortLabel: "Gemini 5小时",
       percentage: gemini5h.percentage,
       resetTime: gemini5h.resetTime,
       stale,
@@ -340,7 +349,7 @@ export function getQuotaPoolItems(account: AntigravityAccountView): QuotaDisplay
     result.push({
       key: "claude:5h",
       label: "Claude 5小时窗口",
-      shortLabel: "Claude 5h",
+      shortLabel: "Claude 5小时",
       percentage: claude5h?.percentage ?? 0,
       resetTime: claude5h?.resetTime ?? "",
       stale,
@@ -474,20 +483,14 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
-/** 格式化倒计时（不含后缀，如 `3时27分`、`6天16时`） */
+/** 格式化倒计时（不含后缀，如 `3时27分`、`6天16时20分`、`6天0时15分`、`不足1分钟`） */
 export function formatResetCountdown(resetTime: string, nowMs: number = Date.now()): string {
   if (!resetTime) return "";
   const ts = Date.parse(resetTime);
   if (Number.isNaN(ts)) return "";
   const diffMs = ts - nowMs;
   if (diffMs <= 0) return "已到重置点";
-  const totalMinutes = Math.floor(diffMs / 60_000);
-  const days = Math.floor(totalMinutes / (60 * 24));
-  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
-  const minutes = totalMinutes % 60;
-  if (days > 0) return `${days}天${hours > 0 ? `${hours}时` : ""}`;
-  if (hours > 0) return `${hours}时${minutes > 0 ? `${minutes}分` : ""}`;
-  return minutes > 0 ? `${minutes}分` : "<1分";
+  return formatChineseDuration(diffMs / 1000);
 }
 
 /** 格式化绝对重置时间（MM/DD HH:mm） */
@@ -508,7 +511,7 @@ export function formatDateTimeFull(value: string | number): string {
 /**
  * 同时生成「详细具体时间 + 实时倒计时」展示结构
  *
- * 例如：`今天 23:40 · 1时02分后`、`11/27 02:04 · 3时27分后`、`12/03 15:04 · 6天16时后`
+ * 例如：`今天 23:40 · 1时2分后`、`11/27 02:04 · 3时27分后`、`12/03 15:04 · 6天16时20分后`、`12/03 15:04 · 6天0时15分后`
  */
 export function formatResetDetailed(
   resetTime: string,
@@ -579,7 +582,8 @@ export function formatResetDetailed(
     };
   }
 
-  const countdown = `${formatResetCountdown(resetTime, nowMs)}后`;
+  const rawCountdown = formatResetCountdown(resetTime, nowMs);
+  const countdown = rawCountdown === "不足1分钟" ? "1分钟内" : `${rawCountdown}后`;
   return {
     combined: `${absolute} · ${countdown}`,
     absolute,
@@ -587,6 +591,24 @@ export function formatResetDetailed(
     countdown,
     waitingActivation: false,
   };
+}
+
+/** 简写 Unix 秒级时间戳（当天显示 HH:mm，跨天显示 M/D），与 Codex 账号卡探测时间对齐 */
+export function formatUnixSecondsShort(
+  ts: number | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!ts || ts <= 0) return "";
+  const date = new Date(ts * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  const nowDate = new Date(nowMs);
+  const sameDay =
+    date.getFullYear() === nowDate.getFullYear() &&
+    date.getMonth() === nowDate.getMonth() &&
+    date.getDate() === nowDate.getDate();
+  return sameDay
+    ? `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+    : `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
 /** 格式化 Unix 秒级时间戳为「具体时刻 · 相对时间」（如 `22:28 · 7分钟前`） */

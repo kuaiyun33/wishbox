@@ -1,5 +1,14 @@
 import { createRouter, createWebHashHistory } from "vue-router";
-import { accountsPath, antigravityPath, browserPath, capturePath, twofaPath } from "../features/registry";
+import {
+  accountsPath,
+  antigravityPath,
+  autoLoginPath,
+  browserPath,
+  capturePath,
+  codexServicePath,
+  doubaoMediaPath,
+  twofaPath,
+} from "../features/registry";
 
 declare module "vue-router" {
   interface RouteMeta {
@@ -16,7 +25,10 @@ const router = createRouter({
     { path: capturePath, component: () => import("../features/snaptrans/SnaptransView.vue"), meta: { title: "截图翻译" } },
     { path: browserPath, component: () => import("../features/browser/BrowserView.vue"), meta: { title: "默认浏览器" } },
     { path: accountsPath, component: () => import("../features/accounts/AccountsView.vue"), meta: { title: "Codex 账号" } },
+    { path: codexServicePath, component: () => import("../features/codex-service/CodexServiceView.vue"), meta: { title: "Codex 服务" } },
+    { path: autoLoginPath, component: () => import("../features/auto-login/AutoLoginView.vue"), meta: { title: "Codex 登录" } },
     { path: antigravityPath, component: () => import("../features/antigravity/AntigravityView.vue"), meta: { title: "Antigravity" } },
+    { path: doubaoMediaPath, component: () => import("../features/doubao-media/DoubaoMediaView.vue"), meta: { title: "豆包媒体网关" } },
     { path: twofaPath, component: () => import("../features/twofa/TwofaView.vue"), meta: { title: "2FA 验证" } },
     { path: "/settings", component: () => import("../features/settings/GeneralSettingsView.vue"), meta: { title: "通用设置" } },
     { path: "/snaptrans/overlay", component: () => import("../features/snaptrans/OverlayView.vue"), meta: { bare: true, title: "截图翻译" } },

@@ -8,6 +8,15 @@
 :where(button, input, select, textarea) { font: inherit; }
 /* 取消 VueUI 预设的最小宽度，普通按钮随内容，图标按钮保留方形点击区。 */
 :root .vui-button { min-width: 0; }
+/* 取消 VueUI 标签页预设的 738px 最大宽度，让标签栏与内容区占满父容器并自适应。 */
+:root .vui-tabs {
+  --vui-tabs-max-width: 100%;
+  inline-size: 100%;
+}
+:root .vui-tabs--liner > .vui-tabs__bar:not(.vui-tabs__bar--has-extra) > .vui-tabs__container {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
 html, body, #app { height: 100%; margin: 0; }
 html, body { overflow: hidden; }
 *, *::before, *::after { box-sizing: border-box; }
@@ -37,6 +46,12 @@ body {
   --app-success: #087c65;
   --app-warning: #95550b;
   --app-danger: #a5343e;
+  /* 账号卡片异常态：克制柔和的浅错误底色，一眼可辨但不刺眼 */
+  --app-danger-card-bg: color-mix(in srgb, #ef4444 4.5%, var(--app-surface));
+  --app-danger-card-bg-subtle: color-mix(in srgb, #ef4444 5%, var(--app-fill));
+  --app-danger-card-fill: color-mix(in srgb, #ef4444 7%, var(--app-surface));
+  --app-danger-card-border: color-mix(in srgb, #ef4444 16%, transparent);
+  --app-danger-card-border-hover: color-mix(in srgb, #ef4444 28%, transparent);
   --app-shadow-card: var(--vui-shadow-100);
   --app-radius-xs: var(--vui-radius-s);
   --app-radius-sm: var(--vui-radius-s);
@@ -68,6 +83,11 @@ body {
   --app-success: #62d2b2;
   --app-warning: #f3be7a;
   --app-danger: #faa2a9;
+  --app-danger-card-bg: color-mix(in srgb, #f87171 6.5%, var(--app-surface));
+  --app-danger-card-bg-subtle: color-mix(in srgb, #f87171 7%, var(--app-fill));
+  --app-danger-card-fill: color-mix(in srgb, #f87171 10%, var(--app-surface));
+  --app-danger-card-border: color-mix(in srgb, #f87171 18%, transparent);
+  --app-danger-card-border-hover: color-mix(in srgb, #f87171 30%, transparent);
 }
 body.app-bare { overflow: hidden; }
 
@@ -75,11 +95,12 @@ body.app-bare { overflow: hidden; }
 .wishbox-hotkey-menu-icon { display: inline-flex; align-items: center; }
 
 
-/* 两个工具页共享页首结构，页面只需要提供标题与操作。 */
+/* 工具页共享容器与页首结构，默认占满内容区可用宽度并自适应缩放。 */
 .tool-page {
-  width: min(100%, 980px);
-  margin-inline: auto;
+  width: 100%;
+  min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 .tool-header {

@@ -601,3 +601,150 @@ pub(crate) async fn accounts_format_codex_config_file(
     .await
     .map_err(display_err)?
 }
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_state(
+    app: AppHandle,
+) -> Result<auto_login::manager::AutoLoginState, String> {
+    tauri::async_runtime::spawn_blocking(move || super::auto_login::cmd_state(&app))
+        .await
+        .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_batch(
+    app: AppHandle,
+    text: String,
+    save: Option<bool>,
+    join_api_pool: Option<bool>,
+) -> Result<auto_login::manager::AutoLoginBatchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_batch(&app, text, save, join_api_pool)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_saved_list(
+    app: AppHandle,
+) -> Result<Vec<auto_login::secrets::SavedLoginRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || super::auto_login::cmd_saved_list(&app))
+        .await
+        .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_start_saved(
+    app: AppHandle,
+    email: String,
+    join_api_pool: Option<bool>,
+) -> Result<auto_login::manager::AutoLoginState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_start_saved(&app, email, join_api_pool)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_reauth(
+    app: AppHandle,
+    email: String,
+) -> Result<auto_login::manager::AutoLoginState, String> {
+    tauri::async_runtime::spawn_blocking(move || super::auto_login::cmd_reauth(&app, email))
+        .await
+        .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_provide_code(
+    app: AppHandle,
+    email: String,
+    url: Option<String>,
+    code: Option<String>,
+) -> Result<auto_login::manager::AutoLoginState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_provide_code(&app, email, url, code)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_cancel(
+    app: AppHandle,
+) -> Result<auto_login::manager::AutoLoginState, String> {
+    tauri::async_runtime::spawn_blocking(move || super::auto_login::cmd_cancel(&app))
+        .await
+        .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_remove(
+    app: AppHandle,
+    email: String,
+) -> Result<Vec<auto_login::secrets::SavedLoginRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || super::auto_login::cmd_remove(&app, email))
+        .await
+        .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_set_enabled(
+    app: AppHandle,
+    email: String,
+    enabled: bool,
+) -> Result<Vec<auto_login::secrets::SavedLoginRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_set_enabled(&app, email, enabled)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_save_settings(
+    app: AppHandle,
+    settings: auto_login::secrets::AutoLoginSettingsPatch,
+) -> Result<auto_login::manager::AutoLoginState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_save_settings(&app, settings)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_read_screenshot(
+    app: AppHandle,
+    path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_read_screenshot(&app, path)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_open_screenshot(
+    app: AppHandle,
+    path: String,
+    reveal: Option<bool>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_open_screenshot(&app, path, reveal)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_open_screenshots_dir(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        super::auto_login::cmd_open_screenshots_dir(&app)
+    })
+    .await
+    .map_err(display_err)?
+}

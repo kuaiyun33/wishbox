@@ -1,11 +1,9 @@
 <script setup lang="ts">
-import { VuiButton as Button, VuiForm as Form, VuiFormItem as FormItem, VuiInput as Input, VuiInputPassword as InputPassword, VuiInputNumber as InputNumber, VuiSpace as Space, VuiSwitch as Switch, VuiTag as Tag } from "vueui";
+import { VuiButton as Button, VuiForm as Form, VuiFormItem as FormItem, VuiInputNumber as InputNumber, VuiSpace as Space, VuiSwitch as Switch, VuiTag as Tag } from "vueui";
 import { Drawer, Message } from "../shared/account-controls";
-import { invoke } from "@tauri-apps/api/core";
 import { FolderOpen, RefreshCw, Sparkles } from "@lucide/vue";
-import { computed, reactive, ref, watch } from "vue";
+import { computed, reactive, watch } from "vue";
 import { useAntigravityStore } from "../../stores/antigravity";
-import type { AntigravityOAuthStatus } from "../../types/antigravity";
 import {
   extractErrorMessage,
   formatNextAutoRefresh,
@@ -24,43 +22,12 @@ const draft = reactive({
   lowQuotaThreshold: 20,
 });
 
-const clientId = ref("");
-const clientSecret = ref("");
-const oauthSource = ref<AntigravityOAuthStatus | "checking" | "unavailable">("checking");
-const oauthBusy = ref(false);
-
-async function updateOAuthClient(clear: boolean): Promise<void> {
-  oauthBusy.value = true;
-  try {
-    if (clear) await invoke("antigravity_clear_oauth_client");
-    else await invoke("antigravity_set_oauth_client", {
-      clientId: clientId.value.trim(), clientSecret: clientSecret.value.trim(),
-    });
-    clientId.value = "";
-    clientSecret.value = "";
-    oauthSource.value = await invoke<AntigravityOAuthStatus>("antigravity_oauth_status");
-    Message.success(clear ? "已移除保存的客户端" : "已保存到系统钥匙串");
-  } catch (err) {
-    Message.error(extractErrorMessage(err));
-  } finally {
-    oauthBusy.value = false;
-  }
-}
-
 const intervalPresets = [5, 15, 30, 60];
 
 watch(
   visible,
-  (open, _previous, onCleanup) => {
-    oauthSource.value = "checking";
+  (open) => {
     if (open) {
-      let active = true;
-      onCleanup(() => { active = false; });
-      void invoke<AntigravityOAuthStatus>("antigravity_oauth_status").then(value => {
-        if (active) oauthSource.value = value;
-      }, () => {
-        if (active) oauthSource.value = "unavailable";
-      });
       const s = store.settings;
       draft.autoRefreshEnabled = s.autoRefreshEnabled;
       draft.autoRefreshIntervalMins = s.autoRefreshIntervalMins;
@@ -68,9 +35,6 @@ watch(
       draft.restartAppOnSwitch = s.restartAppOnSwitch;
       draft.confirmBeforeSwitch = s.confirmBeforeSwitch;
       draft.lowQuotaThreshold = s.lowQuotaThreshold;
-    } else {
-      clientId.value = "";
-      clientSecret.value = "";
     }
   },
   { immediate: true },
@@ -211,24 +175,6 @@ async function handleOpenDir(target: "accounts" | "usage"): Promise<void> {
           <p class="ag-muted-xs">
             剩余额度低于或等于该阈值时，进度条将以警示色高亮，并可通过工具栏「低配额预警」快速筛出。
           </p>
-        </div>
-
-        <div class="ag-settings-card">
-          <div class="ag-settings-card__head">
-            <h4>Google 登录（高级）</h4>
-            <Tag size="small" :color="oauthSource === 'managed' || oauthSource === 'custom' ? 'green' : 'gray'">
-              {{ oauthSource === 'managed' ? "发布方已配置" : oauthSource === 'custom' ? "本机已配置" : oauthSource === 'checking' ? "正在检查" : oauthSource === 'unavailable' ? "暂时无法读取" : "未启用" }}
-            </Tag>
-          </div>
-          <p class="ag-muted-xs">发布方已配置时无需填写。这里仅供自建部署保存自有客户端，密钥保存在本机钥匙串，不随账号导出。</p>
-          <template v-if="oauthSource === 'custom' || oauthSource === 'unconfigured'">
-            <FormItem label="客户端 ID"><Input v-model:value="clientId" auto-complete="off" /></FormItem>
-            <FormItem label="客户端密钥"><InputPassword v-model:value="clientSecret" :max-length="256" :show-generate="false" /></FormItem>
-            <Space wrap>
-              <Button :loading="oauthBusy" :disabled="!clientId.trim() || !clientSecret.trim()" @click="updateOAuthClient(false)">保存 OAuth 客户端</Button>
-              <Button v-if="oauthSource === 'custom'" variant="text" tone="error" :disabled="oauthBusy" @click="updateOAuthClient(true)">移除本机保存的客户端</Button>
-            </Space>
-          </template>
         </div>
 
         <!-- 数据目录与快捷维护 -->

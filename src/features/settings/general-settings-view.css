@@ -1,3 +1,9 @@
+.general-settings-panel {
+  display: grid;
+  gap: 16px;
+  padding-top: 12px;
+}
+
 .general-settings-note {
   display: flex;
   align-items: center;

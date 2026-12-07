@@ -38,6 +38,9 @@
     "targets": [
       "app"
     ],
+    "resources": [
+      "resources/doubao-media/**/*"
+    ],
     "macOS": {
       "minimumSystemVersion": "14.0"
     },

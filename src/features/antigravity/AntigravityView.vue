@@ -2,9 +2,11 @@
 import { VuiButton as Button, VuiTabs, VuiTooltip as Tooltip } from "vueui";
 import { Message } from "../shared/account-controls";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { BadgeDollarSign } from "@lucide/vue";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useAntigravityStore } from "../../stores/antigravity";
 import { extractErrorMessage } from "./format";
+import ModelPricingDrawer from "../pricing/ModelPricingDrawer.vue";
 import AntigravityAccountsTab from "./AntigravityAccountsTab.vue";
 import AntigravityAddDrawer from "./AntigravityAddDrawer.vue";
 import AntigravitySettingsDrawer from "./AntigravitySettingsDrawer.vue";
@@ -23,10 +25,12 @@ const addDrawerVisible = ref(false);
 const settingsDrawerVisible = ref(false);
 const eventsDrawerVisible = ref(false);
 const usageSettingsDrawerVisible = ref(false);
+const pricingDrawerVisible = ref(false);
 const launchingApp = ref(false);
 
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let unlistenUpdated: UnlistenFn | null = null;
+let unlistenPricing: UnlistenFn | null = null;
 let disposed = false;
 
 async function handleRefreshAll(): Promise<void> {
@@ -89,12 +93,23 @@ onMounted(async () => {
     store.tickNow();
   }, 15_000);
 
-  // 订阅后台自动刷新与设置更新事件
+  // 订阅后台自动刷新、设置更新与全局模型定价更新事件
   try {
     const off = await listen("antigravity://accounts-updated", () => {
       if (!disposed) void store.loadAccounts(true);
     });
     if (disposed) off(); else unlistenUpdated = off;
+
+    const offPricing = await listen("model-pricing://updated", () => {
+      if (disposed) return;
+      if (store.usageBundle) {
+        void store.queryUsage();
+      }
+      if (store.detailOpen && store.detailConversationId) {
+        void store.openConversationDetail(store.detailConversationId);
+      }
+    });
+    if (disposed) offPricing(); else unlistenPricing = offPricing;
   } catch {
     // 非 Tauri 预览环境下静默跳过
   }
@@ -109,6 +124,10 @@ onBeforeUnmount(() => {
   if (unlistenUpdated) {
     unlistenUpdated();
     unlistenUpdated = null;
+  }
+  if (unlistenPricing) {
+    unlistenPricing();
+    unlistenPricing = null;
   }
 });
 </script>
@@ -164,6 +183,16 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="activeName === 'usage'">
+          <Tooltip content="管理模型单价表（支持接口一键更新与自定义）">
+            <Button
+              variant="soft" tone="neutral"
+              aria-label="模型单价表"
+              @click="pricingDrawerVisible = true"
+            >
+              <template #icon-before><BadgeDollarSign :size="14" /></template>
+              模型单价
+            </Button>
+          </Tooltip>
           <Tooltip content="数据目录、恢复钩子与扫描信息">
             <Button
               variant="soft" tone="neutral" icon="v-settings-2"
@@ -195,13 +224,21 @@ onBeforeUnmount(() => {
           @open-settings="settingsDrawerVisible = true"
           @open-events="eventsDrawerVisible = true"
         />
-        <AntigravityUsageTab v-else @open-settings="usageSettingsDrawerVisible = true" />
+        <AntigravityUsageTab
+          v-else
+          @open-settings="usageSettingsDrawerVisible = true"
+          @open-pricing="pricingDrawerVisible = true"
+        />
       </template>
     </VuiTabs>
 
     <AntigravityAddDrawer v-model:visible="addDrawerVisible" />
     <AntigravitySettingsDrawer v-model:visible="settingsDrawerVisible" />
     <AntigravityEventsDrawer v-model:visible="eventsDrawerVisible" />
-    <AntigravityUsageSettingsDrawer v-model:visible="usageSettingsDrawerVisible" />
+    <AntigravityUsageSettingsDrawer
+      v-model:visible="usageSettingsDrawerVisible"
+      @open-pricing="usageSettingsDrawerVisible = false; pricingDrawerVisible = true"
+    />
+    <ModelPricingDrawer v-model:visible="pricingDrawerVisible" />
   </section>
 </template>

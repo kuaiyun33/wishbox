@@ -13,7 +13,12 @@ import type { AccountsController } from "./useAccounts";
  * @param done 授权保存完成回调
  * @returns 授权会话、状态和操作
  */
-export function useAccountLogin(controller: AccountsController, alias: Ref<string>, done: () => void) {
+export function useAccountLogin(
+  controller: AccountsController,
+  alias: Ref<string>,
+  joinApi: Ref<boolean>,
+  done: () => void,
+) {
   const session = shallowRef<OAuthLoginStartResponse | null>(null);
   const state = ref("idle");
   const error = ref("");
@@ -63,12 +68,14 @@ export function useAccountLogin(controller: AccountsController, alias: Ref<strin
     state.value = "exchanging";
     const version = revision;
     try {
+      const before = controller.snapshotProfileVersions();
       await invoke<StoreView>("accounts_codex_oauth_login_complete", { loginId: id, alias: alias.value.trim() || null });
       if (disposed || version !== revision) return;
       session.value = null;
       controller.reauthProfile = null;
       await controller.refresh();
-      Message.success("授权账号已保存");
+      const joinedCount = joinApi.value ? await controller.appendImportedToApiPool(before) : 0;
+      Message.success(joinedCount > 0 ? "授权账号已保存并加入 API 账号池" : "授权账号已保存");
       done();
     } catch (cause) {
       if (!disposed && version === revision) { error.value = String(cause); state.value = "error"; }

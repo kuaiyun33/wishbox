@@ -5,7 +5,12 @@ import type { AuthImportResult } from "../../types/accounts";
 import type { AccountsController } from "./useAccounts";
 
 /** 文件和粘贴 JSON 共用后端校验；关闭抽屉时清除凭据草稿。 */
-export function useAccountJsonImport(controller: AccountsController, alias: Ref<string>, done: () => void) {
+export function useAccountJsonImport(
+  controller: AccountsController,
+  alias: Ref<string>,
+  joinApi: Ref<boolean>,
+  done: () => void,
+) {
   const text = ref("");
   const fileName = ref("");
   const reading = ref(false);
@@ -36,16 +41,19 @@ export function useAccountJsonImport(controller: AccountsController, alias: Ref<
   /** 成功后显示新增/更新数量；出错时保留输入，便于修正整批数据。 */
   async function importJson(): Promise<void> {
     const result = await controller.execute(async () => {
+      const before = controller.snapshotProfileVersions();
       const imported = await invoke<AuthImportResult>("accounts_add_auth_json_profile", {
         alias: alias.value.trim() || null,
         authJson: text.value,
       });
       await controller.reload();
-      return imported;
+      const joinedCount = joinApi.value ? await controller.appendImportedToApiPool(before) : 0;
+      return { imported, joinedCount };
     });
     if (result && !disposed) {
       text.value = "";
-      Message.success(`导入完成：新增 ${result.added} 个，更新 ${result.updated} 个账号`);
+      const apiNote = result.joinedCount > 0 ? `，已自动加入 API 账号池 ${result.joinedCount} 个` : "";
+      Message.success(`导入完成：新增 ${result.imported.added} 个，更新 ${result.imported.updated} 个账号${apiNote}`);
       done();
     }
   }

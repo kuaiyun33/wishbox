@@ -3,8 +3,12 @@ mod antigravity;
 mod applog;
 #[cfg(target_os = "macos")]
 mod browser;
+mod codex_service;
+mod doubao_media;
+mod embedded_browser;
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
+mod model_pricing;
 mod settings;
 mod snaptrans;
 mod winlog;
@@ -337,11 +341,22 @@ async fn settings_show_main(app: AppHandle, page: Option<String>) -> Result<(), 
     snap_blocking(move || settings::show_main(&app, page.as_deref(), "settings_show_main")).await
 }
 
+pub(crate) fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+/// 供 `examples/auto_login_e2e.rs` 在 macOS 主线程执行真实无痕 WKWebView 全链路验收（仅调试构建）。
+#[cfg(debug_assertions)]
+pub fn run_auto_login_e2e_acceptance() -> Result<(), String> {
+    accounts::auto_login::e2e::run_e2e_acceptance()
+}
+
 /// 构建桌面运行时并安装原生截图和设置服务。
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(
             tauri_plugin_window_state::Builder::default()
+                .with_filter(|label| label == "main")
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::SIZE
                         | tauri_plugin_window_state::StateFlags::POSITION
@@ -438,14 +453,24 @@ pub fn run() {
                 accounts::commands::accounts_load_codex_config_files,
                 accounts::commands::accounts_save_codex_config_file,
                 accounts::commands::accounts_format_codex_config_file,
+                accounts::commands::accounts_auto_login_state,
+                accounts::commands::accounts_auto_login_batch,
+                accounts::commands::accounts_auto_login_saved_list,
+                accounts::commands::accounts_auto_login_start_saved,
+                accounts::commands::accounts_auto_login_reauth,
+                accounts::commands::accounts_auto_login_provide_code,
+                accounts::commands::accounts_auto_login_cancel,
+                accounts::commands::accounts_auto_login_remove,
+                accounts::commands::accounts_auto_login_set_enabled,
+                accounts::commands::accounts_auto_login_save_settings,
+                accounts::commands::accounts_auto_login_read_screenshot,
+                accounts::commands::accounts_auto_login_open_screenshot,
+                accounts::commands::accounts_auto_login_open_screenshots_dir,
                 antigravity::commands::antigravity_accounts_snapshot,
                 antigravity::commands::antigravity_get_settings,
                 antigravity::commands::antigravity_save_settings,
                 antigravity::commands::antigravity_clear_events,
                 antigravity::commands::antigravity_open_data_dir,
-                antigravity::commands::antigravity_oauth_status,
-                antigravity::commands::antigravity_set_oauth_client,
-                antigravity::commands::antigravity_clear_oauth_client,
                 antigravity::commands::antigravity_oauth_start,
                 antigravity::commands::antigravity_oauth_submit_callback,
                 antigravity::commands::antigravity_oauth_complete,
@@ -467,13 +492,108 @@ pub fn run() {
                 antigravity::commands::antigravity_get_token_usage_settings,
                 antigravity::commands::antigravity_set_token_usage_data_dir,
                 antigravity::commands::antigravity_set_rehydrate_enabled,
+                codex_service::commands::codex_service_get_state,
+                codex_service::commands::codex_service_toggle_enabled,
+                codex_service::commands::codex_service_restart,
+                codex_service::commands::codex_service_update_port,
+                codex_service::commands::codex_service_kill_port,
+                codex_service::commands::codex_service_change_random_port,
+                codex_service::commands::codex_service_update_network,
+                codex_service::commands::codex_service_update_timeouts,
+                codex_service::commands::codex_service_set_desktop_capsule,
+                codex_service::commands::codex_service_launch_codex_desktop,
+                codex_service::commands::codex_service_apply_codex_takeover,
+                codex_service::commands::codex_service_restore_codex_takeover,
+                codex_service::commands::codex_service_preview_claude_code,
+                codex_service::commands::codex_service_apply_claude_code,
+                codex_service::commands::codex_service_restore_claude_code,
+                codex_service::commands::codex_service_save_members,
+                codex_service::commands::codex_service_append_members,
+                codex_service::commands::codex_service_remove_member,
+                codex_service::commands::codex_service_toggle_member_paused,
+                codex_service::commands::codex_service_recover_accounts,
+                codex_service::commands::codex_service_update_member_policy,
+                codex_service::commands::codex_service_get_account_api_detail,
+                codex_service::commands::codex_service_update_routing,
+                codex_service::commands::codex_service_save_named_pool,
+                codex_service::commands::codex_service_delete_named_pool,
+                codex_service::commands::codex_service_create_api_key,
+                codex_service::commands::codex_service_update_api_key,
+                codex_service::commands::codex_service_rotate_api_key,
+                codex_service::commands::codex_service_reset_api_key_usage,
+                codex_service::commands::codex_service_delete_api_key,
+                codex_service::commands::codex_service_update_model_rules,
+                codex_service::commands::codex_service_update_model_pricings,
+                codex_service::commands::codex_service_reprice_logs,
+                codex_service::commands::codex_service_query_stats,
+                codex_service::commands::codex_service_query_logs,
+                codex_service::commands::codex_service_get_log_detail,
+                codex_service::commands::codex_service_clear_stats,
+                codex_service::commands::codex_service_clear_payloads,
+                codex_service::commands::codex_service_test,
+                codex_service::commands::codex_service_update_default_speed,
+                codex_service::commands::codex_service_launch_cli,
+                model_pricing::commands::model_pricing_list,
+                model_pricing::commands::model_pricing_save,
+                model_pricing::commands::model_pricing_delete,
+                model_pricing::commands::model_pricing_sync_catalog,
+                model_pricing::commands::model_pricing_set_refresh_interval,
+                doubao_media::commands::doubao_media_get_state,
+                doubao_media::commands::doubao_media_start_all,
+                doubao_media::commands::doubao_media_stop_all,
+                doubao_media::commands::doubao_media_start_worker,
+                doubao_media::commands::doubao_media_stop_worker,
+                doubao_media::commands::doubao_media_restart_worker,
+                doubao_media::commands::doubao_media_login_worker,
+                doubao_media::commands::doubao_media_show_worker,
+                doubao_media::commands::doubao_media_start_gateway,
+                doubao_media::commands::doubao_media_stop_gateway,
+                doubao_media::commands::doubao_media_restart_gateway,
+                doubao_media::commands::doubao_media_kill_port,
+                doubao_media::commands::doubao_media_change_random_port,
+                doubao_media::commands::doubao_media_update_config,
+                doubao_media::commands::doubao_media_update_credentials,
+                doubao_media::commands::doubao_media_import_legacy,
+                doubao_media::commands::doubao_media_set_autostart,
+                doubao_media::commands::doubao_media_check_isolation,
+                doubao_media::commands::doubao_media_run_health_check,
+                doubao_media::commands::doubao_media_ark_keys_add,
+                doubao_media::commands::doubao_media_ark_keys_update,
+                doubao_media::commands::doubao_media_ark_keys_delete,
+                doubao_media::commands::doubao_media_ark_keys_strategy,
+                doubao_media::commands::doubao_media_ark_keys_reset,
+                doubao_media::commands::doubao_media_ark_keys_test,
+                doubao_media::commands::doubao_media_list_conversations,
+                doubao_media::commands::doubao_media_read_conversation,
+                doubao_media::commands::doubao_media_list_voices,
+                doubao_media::commands::doubao_media_list_sfx_presets,
+                doubao_media::commands::doubao_media_generate_image,
+                doubao_media::commands::doubao_media_continue_conversation,
+                doubao_media::commands::doubao_media_generate_audio,
+                doubao_media::commands::doubao_media_generate_voice,
+                doubao_media::commands::doubao_media_read_preview_file,
+                doubao_media::commands::doubao_media_read_logs,
+                doubao_media::commands::doubao_media_clear_logs,
+                doubao_media::commands::doubao_media_install_mcp,
+                doubao_media::commands::doubao_media_uninstall_mcp,
+                doubao_media::commands::doubao_media_open_target,
+                embedded_browser::commands::embedded_browser_list,
+                embedded_browser::commands::embedded_browser_open,
+                embedded_browser::commands::embedded_browser_show,
+                embedded_browser::commands::embedded_browser_hide,
+                embedded_browser::commands::embedded_browser_close,
             ];
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
                 let cmd = invoke.message.command();
-                if (cmd.starts_with("accounts_") || cmd.starts_with("antigravity_"))
+                if (cmd.starts_with("accounts_")
+                    || cmd.starts_with("antigravity_")
+                    || cmd.starts_with("codex_service_")
+                    || cmd.starts_with("doubao_media_")
+                    || cmd.starts_with("embedded_browser_")
+                    || cmd.starts_with("model_pricing_"))
                     && invoke.message.webview_ref().label() != "main"
                 {
-                    invoke.resolver.reject("账号命令仅允许在主窗口调用");
+                    invoke.resolver.reject("账号与服务命令仅允许在主窗口调用");
                     return true;
                 }
                 handle(invoke)
@@ -503,14 +623,23 @@ pub fn run() {
                 log_line!("[snaptrans] 快捷键初始化失败：{error}");
             }
             settings::init(app);
+            model_pricing::init(app.handle().clone());
             accounts::runtime::start(app.handle().clone());
             antigravity::init(app.handle());
             antigravity::runtime::start(app.handle().clone());
+            codex_service::init(app.handle().clone());
+            doubao_media::init(app.handle().clone());
             Ok(())
         })
-        .build(tauri::generate_context!());
+        .build(app_context());
     match app {
         Ok(app) => app.run(|handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                accounts::auto_login::shutdown();
+                codex_service::shutdown(handle);
+                doubao_media::shutdown(handle);
+                embedded_browser::shutdown(handle);
+            }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen {
                 has_visible_windows,

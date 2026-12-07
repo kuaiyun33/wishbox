@@ -125,9 +125,6 @@ export interface AntigravityAccountsSnapshot {
   dataDir: string;
 }
 
-/** Google 登录的配置来源，不包含客户端凭据 */
-export type AntigravityOAuthStatus = "managed" | "custom" | "unconfigured";
-
 /** 本次浏览器授权的地址和本机回调会话 */
 export interface AntigravityOAuthSession {
   loginId: string;

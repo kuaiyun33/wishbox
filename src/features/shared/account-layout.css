@@ -16,12 +16,9 @@
   column-gap: var(--app-space-2);
 }
 
-/* VueUI 将传入的宽度应用到内层轨道；外层也必须跟随卡片宽度。 */
-.vui-progress--line:has(> .account-quota-progress-frame) {
-  inline-size: 100%;
-}
-
+/* 分段占用条以块级元素贴齐父容器宽度，避免行内基线留白。 */
 .account-quota-progress-frame {
+  display: block;
   min-inline-size: 0;
 }
 
@@ -73,4 +70,114 @@
 .account-list-footer__text-action:hover {
   color: var(--app-text-2);
   text-decoration: underline;
+}
+
+/* 账号管理通用结构化中文时长：等宽加粗数字 + 轻量中文单位，提升扫视层次 */
+.account-duration {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.account-duration__segs {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2.5px;
+}
+
+.account-duration__seg {
+  display: inline-flex;
+  align-items: baseline;
+}
+
+.account-duration__num {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.account-duration__unit,
+.account-duration__suffix {
+  font-size: 0.88em;
+  font-weight: 400;
+  opacity: 0.72;
+}
+
+.account-duration__unit {
+  margin-left: 1px;
+}
+
+.account-duration__suffix {
+  margin-left: 0.5px;
+}
+
+.account-duration__text {
+  font-weight: 500;
+}
+
+/* 额度重置时间：次要具体时刻 + 结构化倒计时胶囊，窄卡片优先保完整倒计时 */
+.account-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.account-reset--end {
+  margin-left: auto;
+  justify-content: flex-end;
+}
+
+.account-reset--start {
+  justify-content: flex-start;
+}
+
+.account-reset__abs {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-text-3);
+  opacity: 0.82;
+}
+
+.account-reset__pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--app-fill);
+  border: 1px solid var(--app-divider);
+  color: var(--app-text-2);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.account-reset.is-ready .account-reset__pill {
+  background: color-mix(in srgb, var(--app-success) 10%, var(--app-fill));
+  border-color: color-mix(in srgb, var(--app-success) 24%, transparent);
+  color: var(--app-success);
+}
+
+.account-reset__fallback {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-text-3);
+}
+
+.account-reset.is-blocked .account-reset__fallback {
+  color: var(--app-danger);
+}
+
+.account-reset.is-waiting .account-reset__fallback {
+  opacity: 0.85;
 }

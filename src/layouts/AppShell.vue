@@ -38,6 +38,12 @@
           />
           <component v-else :is="tool.icon" :size="17" aria-hidden="true" />
           <span v-if="!folded">{{ tool.title }}</span>
+          <span
+            v-if="tool.path === autoLoginPath && (autoLoginPendingCount > 0 || autoLoginRunning)"
+            class="wishbox-nav__dot"
+            :class="{ 'is-warning': autoLoginPendingCount > 0 }"
+            :title="autoLoginPendingCount > 0 ? `${autoLoginPendingCount} 个账号等待邮箱验证码` : '自动登录运行中'"
+          />
         </RouterLink>
       </nav>
 

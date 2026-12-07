@@ -60,7 +60,7 @@
   mask: url("../../assets/wishbox-mark.svg") center / contain no-repeat;
 }
 .wishbox-brand__name { font-weight: var(--vui-font-weight-medium); white-space: nowrap; }
-.wishbox-nav { display: grid; gap: 14px; min-height: 0; overflow: auto; }
+.wishbox-nav { display: grid; gap: 6px; min-height: 0; overflow: auto; align-content: start; }
 .wishbox-nav__pending { display: grid; gap: 2px; margin: 0; padding-top: 10px; border-top: 1px solid var(--app-divider); }
 .wishbox-nav__heading { padding: 0 9px 4px; color: var(--app-muted); font-size: var(--vui-font-size-s); }
 .wishbox-nav__item {
@@ -84,9 +84,21 @@
   -webkit-mask: var(--wishbox-nav-glyph) center / contain no-repeat;
   mask: var(--wishbox-nav-glyph) center / contain no-repeat;
 }
-.wishbox-nav__item[href]:hover { background: var(--app-hover); color: var(--app-text); }
-.wishbox-nav__item.router-link-active { color: var(--app-nav-active-text); background: var(--app-nav-active-bg); }
+.wishbox-nav__item[href]:not(.router-link-active):hover { background: var(--app-hover); color: var(--app-text); }
+.wishbox-nav__item.router-link-active,
+.wishbox-nav__item.router-link-active[href]:hover { color: var(--app-nav-active-text); background: var(--app-nav-active-bg); }
 .wishbox-nav__item--pending { min-height: 33px; color: var(--app-muted); }
+.wishbox-nav__dot {
+  margin-inline-start: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--app-accent);
+  flex: none;
+}
+.wishbox-nav__dot.is-warning {
+  background: var(--app-warning);
+}
 .wishbox-sidebar__footer { margin-top: auto; padding-top: 9px; border-top: 1px solid var(--app-divider); }
 .wishbox-theme { display: flex; align-items: center; gap: 9px; min-height: 37px; padding: 0 9px; color: var(--app-text-2); white-space: nowrap; }
 .wishbox-theme > :last-child { margin-inline-start: auto; }

@@ -885,6 +885,9 @@ fn emit_changed(app: &AppHandle, snapshot: &SettingsSnapshot) {
 /// 注：窗口事件在主线程回调。主窗口和遮罩的 Focused 事件写日志（排查主窗口被谁拉出来）；
 /// 遮罩的 Destroyed 事件交给 snaptrans::overlay_destroyed 兜底注销遮罩期间的全局 Esc
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
+    if crate::embedded_browser::handle_window_event(window, event) {
+        return;
+    }
     if let WindowEvent::Focused(focused) = event {
         let label = window.label();
         if label == MAIN_LABEL || label.starts_with(crate::snaptrans::OVERLAY_PREFIX) {

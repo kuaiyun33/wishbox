@@ -4,8 +4,11 @@ import { Alert, Dropdown, Doption, Pagination, Skeleton, SkeletonLine } from "..
 import { Search } from "@lucide/vue";
 import { reactive } from "vue";
 import { statusOptions, useAccounts } from "./useAccounts";
+import AccountApiServiceCard from "./AccountApiServiceCard.vue";
 import AccountCard from "./AccountCard.vue";
 import AccountAddDrawer from "./AccountAddDrawer.vue";
+import AccountApiDetailDrawer from "./AccountApiDetailDrawer.vue";
+import AccountDetailDrawer from "./AccountDetailDrawer.vue";
 import AccountEditDrawer from "./AccountEditDrawer.vue";
 import AccountConfig from "./AccountConfig.vue";
 import AccountSettings from "./AccountSettings.vue";
@@ -40,8 +43,13 @@ const controller = reactive(useAccounts());
     </div>
     <Alert v-if="controller.error" type="error" closable>{{ controller.error }}</Alert>
     <Skeleton v-if="!controller.loaded && !controller.error" animation><SkeletonLine :rows="8" /></Skeleton>
-    <Empty v-else-if="!controller.filtered.length" :description="controller.store?.profiles.length ? '没有匹配的账号' : '添加一个账号开始使用'" class="accounts-empty" />
-    <div v-else class="accounts-grid"><AccountCard v-for="profile in controller.paged" :key="profile.id" :profile="profile" :controller="controller" /></div>
+    <template v-else>
+      <div class="accounts-grid">
+        <AccountApiServiceCard :controller="controller" />
+        <AccountCard v-for="profile in controller.paged" :key="profile.id" :profile="profile" :controller="controller" />
+      </div>
+      <Empty v-if="!controller.filtered.length" :description="controller.store?.profiles.length ? '没有匹配的账号' : '添加一个账号开始使用'" class="accounts-empty" />
+    </template>
     <footer v-if="controller.loaded" class="accounts-footer account-list-footer">
       <span class="account-list-footer__summary">
         {{ controller.search || controller.expiry !== 'all' || controller.status !== 'all' ? `匹配 ${controller.filtered.length} / ` : '' }}共
@@ -56,6 +64,8 @@ const controller = reactive(useAccounts());
     <AccountConfig :controller="controller" />
     <AccountAddDrawer v-if="controller.addVisible" v-model:visible="controller.addVisible" :controller="controller" />
     <AccountEditDrawer v-if="controller.editProfile" :profile="controller.editProfile" :controller="controller" />
+    <AccountDetailDrawer v-if="controller.detailProfile" :profile="controller.detailProfile" :controller="controller" @close="controller.detailProfile = null" />
+    <AccountApiDetailDrawer v-if="controller.apiDetailProfile" :profile="controller.apiDetailProfile" @close="controller.apiDetailProfile = null" @changed="controller.reload()" />
     <AccountSettings v-if="controller.settingsVisible" v-model:visible="controller.settingsVisible" :controller="controller" />
     <AccountTransfer v-if="controller.transferVisible" v-model:visible="controller.transferVisible" :controller="controller" />
     <AccountTransfer v-if="controller.eventsVisible" v-model:visible="controller.eventsVisible" :controller="controller" events-only />

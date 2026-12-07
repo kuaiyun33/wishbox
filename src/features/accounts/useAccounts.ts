@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { storeToRefs } from "pinia";
 import { computed, onMounted, onScopeDispose, shallowRef, ref, watch, type UnwrapNestedRefs } from "vue";
 import { useAccountsStore } from "../../stores/accounts";
+import { useCodexServiceStore } from "../../stores/codexService";
 import { confirmAction } from "../../components/app-dialog-state";
 import { accountState, authSummariesMatch, formatSubscriptionValidity, isCooling, labels, profileNeedsReauthorization, profileScore, quotaSummary, subscriptionExpiryState, tokenState } from "./profile-format";
 import type { OAuthPendingSession, AccountProfileView, StoreView } from "../../types/accounts";
@@ -22,6 +23,7 @@ export const statusOptions = [
  */
 export function useAccounts() {
   const accounts = useAccountsStore();
+  const codexService = useCodexServiceStore();
   const { store, scan } = storeToRefs(accounts);
   const now = ref(Date.now());
   const busy = ref(false);
@@ -34,12 +36,78 @@ export function useAccounts() {
   const pageSize = 12;
   const addVisible = ref(false);
   const editProfile = shallowRef<AccountProfileView | null>(null);
+  const detailProfile = shallowRef<AccountProfileView | null>(null);
+  const apiDetailProfile = shallowRef<AccountProfileView | null>(null);
+  const addingApiProfileId = ref<string | null>(null);
   const reauthProfile = shallowRef<AccountProfileView | null>(null);
   const settingsVisible = ref(false);
   const configVisible = ref(false);
   const transferVisible = ref(false);
   const eventsVisible = ref(false);
+  const apiServiceRunning = computed(() => Boolean(codexService.state?.running));
+  const apiServiceAttached = computed(() => Boolean(codexService.state?.defaultProfile.attached));
+
+  function isInApiPool(profileId: string): boolean {
+    return codexService.isAccountInPool(profileId);
+  }
+
+  function isApiPaused(profileId: string): boolean {
+    return codexService.isAccountPaused(profileId);
+  }
+
+  async function addToApiPool(profile: AccountProfileView): Promise<void> {
+    if (addingApiProfileId.value) return;
+    addingApiProfileId.value = profile.id;
+    try {
+      const result = await codexService.appendMembers([profile.id]);
+      if (result.addedAccountIds.length > 0) {
+        Message.success(`「${profile.alias}」已加入 Codex 服务账号池`);
+      } else {
+        Message.info(result.message);
+      }
+    } catch (cause) {
+      Message.error(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      addingApiProfileId.value = null;
+    }
+  }
+
+  /** 记录导入或添加前各账号的更新时间，用于识别本次新增或更新的账号。 */
+  function snapshotProfileVersions(): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const p of store.value?.profiles ?? []) {
+      map.set(p.id, p.updatedAt);
+    }
+    return map;
+  }
+
+  /** 将本次导入或添加受影响的账号批量加入 Codex 服务 API 账号池，返回实际新加入数量。 */
+  async function appendImportedToApiPool(
+    beforeVersions: Map<string, string>,
+    fallbackIds: string[] = [],
+  ): Promise<number> {
+    const profiles = store.value?.profiles ?? [];
+    const affected = profiles
+      .filter((p) => !beforeVersions.has(p.id) || beforeVersions.get(p.id) !== p.updatedAt)
+      .map((p) => p.id);
+    const candidates = affected.length > 0 ? affected : fallbackIds.filter(Boolean);
+    const unique = [...new Set(candidates)].filter((id) => !codexService.isAccountInPool(id));
+    if (!unique.length) return 0;
+    const result = await codexService.appendMembers(unique);
+    return result.addedAccountIds.length;
+  }
+
+  function openApiDetail(profile: AccountProfileView): void {
+    detailProfile.value = null;
+    apiDetailProfile.value = profile;
+  }
+
+  function openProfileDetail(profile: AccountProfileView): void {
+    apiDetailProfile.value = null;
+    detailProfile.value = profile;
+  }
   const currentId = computed(() => {
+    if (apiServiceAttached.value) return undefined;
     const routing = store.value?.settings.routing;
     if (routing?.appliedToCodex && routing.fixedProfileId) return routing.fixedProfileId;
     const configured = store.value?.profiles.find(p => p.id === store.value?.settings.currentProfileId);
@@ -72,7 +140,7 @@ export function useAccounts() {
   const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize));
 
   async function reload(): Promise<void> {
-    await accounts.reload();
+    await Promise.all([accounts.reload(), codexService.reload(true)]);
     loaded.value = true;
   }
 
@@ -124,17 +192,25 @@ export function useAccounts() {
   async function switchProfile(profile: AccountProfileView): Promise<void> {
     await execute(async () => {
       const running = await invoke<boolean>("accounts_is_codex_process_running");
+      const serviceAttached = Boolean(codexService.state?.defaultProfile.attached);
       if (profile.apiConfig && profile.apiConfig.wireApi !== "responses") {
         if (running && !await confirmAction({
           title: "固定账号到协议转换服务",
           content: `检测到 Codex 正在运行。将为「${profile.alias}」应用协议转换配置并重新启动 Codex，是否继续？`,
           okText: "应用并重启",
         })) return;
+        if (serviceAttached) await codexService.restoreCodexTakeover();
         await invoke("accounts_routing_save_settings", { input: { listenHost: "127.0.0.1", port: store.value?.settings.routing.port || 15722, enabled: true, mode: "fixed", fixedProfileId: profile.id, stickyTtlSecs: 3600 } });
         await invoke("accounts_routing_apply_codex_config", { restartCodex: running });
         Message.success("账号已应用，协议转换已就绪");
       } else {
-        if (store.value?.settings.routing.appliedToCodex) {
+        if (serviceAttached) {
+          if (!await confirmAction({
+            title: "退出 API 服务接管并切换",
+            content: `当前本机 Codex 正由 API 服务接管。继续将先恢复接管前配置，再切换到「${profile.alias}」。是否继续？`,
+            okText: "恢复并切换",
+          })) return;
+        } else if (store.value?.settings.routing.appliedToCodex) {
           if (!await confirmAction({
             title: "恢复配置并切换",
             content: "当前 Codex 正在使用协议转换配置。继续将先恢复接管前配置，再切换到所选账号。若要保留接管，请使用“固定到协议转换服务”。",
@@ -150,6 +226,7 @@ export function useAccounts() {
           });
           if (!confirmedForce) return;
         }
+        if (serviceAttached) await codexService.restoreCodexTakeover();
         if (store.value?.settings.routing.appliedToCodex) await invoke("accounts_routing_restore_codex_config");
         const result = await invoke<{ message: string }>("accounts_switch_profile", { profileId: profile.id, codexHome: store.value?.settings.codexHome || null, force: confirmedForce });
         Message.info({ content: result.message, duration: 5000 });
@@ -195,7 +272,7 @@ export function useAccounts() {
     await execute(async () => {
       if (!await confirmAction({
         title: "使用额度重置券？",
-        content: `账号：${account}\n最近探测的最低剩余额度：${safety.lowestRemainingPercent}%\n\n这不是额度探测。提交时会实时检查，低于 ${safety.thresholdPercent}% 不会执行。`,
+        content: `账号：${account}\n最近探测的最低剩余额度：${safety.lowestRemainingPercent}%\n\n这不是额度探测。提交时会实时检查，未低于 ${safety.thresholdPercent}% 不会执行。`,
         okText: "继续确认",
       })) return;
       if (!await confirmAction({
@@ -231,6 +308,7 @@ export function useAccounts() {
   watch(filtered, values => { page.value = Math.min(page.value, Math.max(1, Math.ceil(values.length / pageSize))); });
   let disposed = false;
   let unlisten: UnlistenFn | undefined;
+  let unlistenService: UnlistenFn | undefined;
   let clock: ReturnType<typeof setInterval> | undefined;
   let polling = false;
   onMounted(async () => {
@@ -238,11 +316,12 @@ export function useAccounts() {
       now.value = Date.now();
       if (busy.value || polling || disposed) return;
       polling = true;
-      try { await accounts.reload(); }
-      catch { /* 原版的三秒本地读回失败时，保留界面并在下一轮重试 */ }
+      try {
+        await Promise.all([accounts.reload(), codexService.reload(true)]);
+      } catch { /* 原版的三秒本地读回失败时，保留界面并在下一轮重试 */ }
       finally { polling = false; }
     }, 3000);
-    await refresh();
+    await Promise.all([refresh(), codexService.reload(true)]);
     try {
       if (await invoke<OAuthPendingSession | null>("accounts_codex_oauth_pending")) addVisible.value = true;
     } catch { /* 普通账号操作不依赖待完成的授权会话 */ }
@@ -250,11 +329,16 @@ export function useAccounts() {
       const off = await listen("accounts-updated", () => { if (!busy.value && !disposed) void refresh(); });
       if (disposed) off(); else unlisten = off;
     } catch { /* 页面操作仍可手动刷新 */ }
+    try {
+      const offSvc = await listen("codex-service://updated", () => { if (!disposed) void codexService.reload(true); });
+      if (disposed) offSvc(); else unlistenService = offSvc;
+    } catch { /* 静默跳过 */ }
   });
-  onScopeDispose(() => { disposed = true; unlisten?.(); clearInterval(clock); });
+  onScopeDispose(() => { disposed = true; unlisten?.(); unlistenService?.(); clearInterval(clock); });
 
-  return { store, scan, now, busy, loaded, error, search, expiry, status, page, pageSize, addVisible, editProfile, reauthProfile,
-    settingsVisible, configVisible, transferVisible, eventsVisible, currentId, filtered, paged, reload, execute, refresh, probe, probeAll, switchProfile, fixToRouting, autoSelect, remove, resetUsage, copyIdentity, reauthorize };
+  return { store, scan, now, busy, loaded, error, search, expiry, status, page, pageSize, addVisible, editProfile, detailProfile, apiDetailProfile, addingApiProfileId, reauthProfile,
+    settingsVisible, configVisible, transferVisible, eventsVisible, currentId, apiServiceRunning, apiServiceAttached, isInApiPool, isApiPaused, addToApiPool, snapshotProfileVersions, appendImportedToApiPool, openApiDetail, openProfileDetail,
+    filtered, paged, reload, execute, refresh, probe, probeAll, switchProfile, fixToRouting, autoSelect, remove, resetUsage, copyIdentity, reauthorize };
 }
 
 /** 账号页共享控制器 */

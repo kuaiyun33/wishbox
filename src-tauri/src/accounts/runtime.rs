@@ -44,6 +44,7 @@ pub(crate) fn start(app: AppHandle) {
         }
         let mut last_probe = Instant::now();
         let mut last_refresh = Instant::now();
+        let mut last_reauth_scan = Instant::now() - Duration::from_secs(30);
         loop {
             if !directory.join(STORE_FILE).exists() {
                 SETTINGS_CHANGED.notified().await;
@@ -94,7 +95,16 @@ pub(crate) fn start(app: AppHandle) {
                 .await;
                 let _ = app.emit("accounts-updated", ());
             }
+            if last_reauth_scan.elapsed().as_secs() >= 30 {
+                last_reauth_scan = Instant::now();
+                if let Ok(latest) = commands::accounts_get_store(app.clone()).await {
+                    auto_login::scan_expired_profiles(&app, &latest.profiles);
+                }
+            }
             let mut wait = Duration::from_secs(86400);
+            if directory.join("auto-login.sqlite3").exists() {
+                wait = wait.min(Duration::from_secs(30).saturating_sub(last_reauth_scan.elapsed()));
+            }
             if store.settings.auto_probe_enabled {
                 wait = wait.min(
                     Duration::from_secs(store.settings.auto_probe_interval_secs.max(30))

@@ -19,9 +19,8 @@ import {
   LogIn,
 } from "@lucide/vue";
 import { onBeforeUnmount, ref, watch } from "vue";
-import { invoke } from "@tauri-apps/api/core";
 import { useAntigravityStore } from "../../stores/antigravity";
-import type { AntigravityOAuthSession, AntigravityOAuthStatus } from "../../types/antigravity";
+import type { AntigravityOAuthSession } from "../../types/antigravity";
 import { extractErrorMessage } from "./format";
 
 const props = defineProps<{
@@ -35,11 +34,6 @@ const emit = defineEmits<{
 const store = useAntigravityStore();
 
 const activeTab = ref("oauth");
-
-/** 未安装客户端时跳转到 Google 的官方下载页 */
-const officialDownloadUrl = "https://antigravity.google/download";
-const oauthAvailability = ref<"checking" | "ready" | "not-configured" | "unavailable">("checking");
-const launchingOfficialApp = ref(false);
 
 // ---------- OAuth 状态 ----------
 const oauthSession = ref<AntigravityOAuthSession | null>(null);
@@ -156,22 +150,6 @@ async function openAuthUrlAgain(): Promise<void> {
   }
 }
 
-async function openOfficialApp(): Promise<void> {
-  launchingOfficialApp.value = true;
-  try {
-    const { appInstalled, ideInstalled } = store.importSources;
-    if (appInstalled || ideInstalled) {
-      await store.launchApp();
-    } else {
-      await store.openExternalUrl(officialDownloadUrl);
-    }
-  } catch (err) {
-    Message.error(extractErrorMessage(err));
-  } finally {
-    launchingOfficialApp.value = false;
-  }
-}
-
 async function handleBulkImport(): Promise<void> {
   bulkError.value = null;
   if (!bulkInput.value.trim()) {
@@ -221,25 +199,13 @@ async function handleImportLocal(): Promise<void> {
 }
 
 watch(
-  [() => props.visible, activeTab],
-  ([open, tab], _previous, onCleanup) => {
+  () => props.visible,
+  (open) => {
     if (!open) {
       void resetOAuth();
       bulkError.value = null;
-      return;
     }
-    if (tab !== "oauth") return;
-
-    let active = true;
-    onCleanup(() => { active = false; });
-    oauthAvailability.value = "checking";
-    void invoke<AntigravityOAuthStatus>("antigravity_oauth_status").then((source) => {
-      if (active) oauthAvailability.value = source === "unconfigured" ? "not-configured" : "ready";
-    }, () => {
-      if (active) oauthAvailability.value = "unavailable";
-    });
   },
-  { immediate: true },
 );
 
 onBeforeUnmount(() => {
@@ -261,20 +227,15 @@ onBeforeUnmount(() => {
         <!-- Google OAuth 登录 -->
         <TabPane value="oauth" label="Google OAuth">
           <div class="ag-drawer-section">
-            <p v-if="oauthSession || oauthAvailability === 'ready'" class="ag-drawer-desc">
-              在浏览器完成 Google 授权后，账号会添加到随心百宝。
-            </p>
-            <p v-else-if="oauthAvailability === 'checking'" class="ag-drawer-desc" role="status">正在检查 Google 登录…</p>
-            <p v-else class="ag-drawer-desc">
-              {{ oauthAvailability === 'unavailable' ? '暂时无法读取随心百宝的 Google 登录配置。' : '随心百宝的 Google 登录尚未由发布方启用。' }}
-              你可以在官方 Antigravity 登录，不需要填写客户端信息；这不会把账号添加到随心百宝。
+            <p class="ag-drawer-desc">
+              在浏览器完成 Google 授权后，账号会自动添加到随心百宝并拉取最新配额。
             </p>
 
             <Alert v-if="oauthError" type="error" closable @close="oauthError = null">
               {{ oauthError }}
             </Alert>
 
-            <Space v-if="!oauthSession && oauthAvailability === 'ready'" wrap class="ag-drawer-actions">
+            <Space v-if="!oauthSession" wrap class="ag-drawer-actions">
               <Button
                 type="primary"
                 :loading="oauthLoading"
@@ -292,7 +253,7 @@ onBeforeUnmount(() => {
               </Button>
             </Space>
 
-            <div v-else-if="oauthSession" class="ag-oauth-pending">
+            <div v-else class="ag-oauth-pending">
               <div class="ag-oauth-pending__head">
                 <CheckCircle2 :size="18" class="is-accent" />
                 <div>
@@ -330,12 +291,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
-            <Space v-else-if="oauthAvailability !== 'checking'" wrap class="ag-drawer-actions">
-              <Button type="primary" :loading="launchingOfficialApp" @click="openOfficialApp">
-                <template #icon-before><ExternalLink :size="16" /></template>
-                {{ store.importSources.appInstalled || store.importSources.ideInstalled ? '打开官方 Antigravity' : '打开官方下载页' }}
-              </Button>
-            </Space>
           </div>
         </TabPane>
 

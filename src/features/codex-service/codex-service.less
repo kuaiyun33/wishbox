@@ -1,0 +1,1406 @@
+/* Codex 服务工作区样式：完全遵循 Wishbox --app-* 双主题 Token 与 VueUI 视觉语言。 */
+
+.cs-view {
+  --app-font-xs: var(--vui-font-size-s, 12px);
+  --app-font-sm: 13px;
+  --app-font-md: 15px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-3);
+  min-width: 0;
+}
+
+/* ---------- 顶部主控 Hero：无边框立体材质背景 + 无底板纯粹标识 ---------- */
+
+@keyframes cs-hero-flow {
+  0% {
+    stroke-dashoffset: 680;
+  }
+  100% {
+    stroke-dashoffset: -120;
+  }
+}
+
+.cs-hero {
+  --cs-hero-flow-a: #2563eb;
+  --cs-hero-flow-b: #0d9488;
+  --cs-hero-hover-wash: rgba(15, 23, 42, 0.055);
+  position: relative;
+  border-radius: var(--app-radius-lg);
+  background: var(--app-surface);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 10px 28px -12px rgba(15, 23, 42, 0.10);
+  overflow: hidden;
+  isolation: isolate;
+  transition: box-shadow 260ms ease;
+
+  &.is-running {
+    box-shadow:
+      0 1px 2px rgba(15, 23, 42, 0.04),
+      0 14px 32px -14px rgba(37, 99, 235, 0.15);
+  }
+}
+
+.cs-hero__backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.cs-hero__art {
+  position: absolute;
+  inset: 0;
+  background-image: url("../../../assets/codex-service/hero-light.png");
+  background-size: cover;
+  background-position: right 52%;
+  background-repeat: no-repeat;
+  opacity: 0.68;
+  filter: saturate(0.28);
+  transform: scale(1.01);
+  transition: opacity 360ms ease, filter 460ms ease;
+
+  .cs-hero.is-running & {
+    opacity: 0.86;
+    filter: saturate(1.04);
+  }
+}
+
+.cs-hero__fx {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: rgba(15, 23, 42, 0.18);
+  mix-blend-mode: normal;
+}
+
+.cs-hero__dots {
+  opacity: 0.52;
+  transition: opacity 360ms ease;
+
+  .cs-hero.is-running & {
+    opacity: 0.74;
+  }
+}
+
+.cs-hero__stream {
+  opacity: 0.14;
+  stroke-dasharray: 120 560;
+  stroke-dashoffset: 180;
+  transition: opacity 420ms ease;
+
+  .cs-hero.is-running & {
+    opacity: 0.78;
+    animation: cs-hero-flow 7.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+}
+
+.cs-hero__stream--secondary {
+  stroke-dasharray: 88 592;
+  stroke-dashoffset: 420;
+
+  .cs-hero.is-running & {
+    opacity: 0.62;
+    animation-duration: 9.6s;
+    animation-delay: -3.4s;
+  }
+}
+
+.cs-hero__scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      96deg,
+      rgba(255, 255, 255, 0.84) 0%,
+      rgba(255, 255, 255, 0.56) 42%,
+      rgba(255, 255, 255, 0.24) 72%,
+      rgba(255, 255, 255, 0.34) 100%
+    );
+}
+
+.cs-hero__content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 22px 18px;
+}
+
+.cs-hero__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px 18px;
+}
+
+.cs-hero__identity {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+/* 纯净无底板线稿图标：仅着色轮廓线条，绝无方框或色块底板 */
+.cs-hero__mark {
+  flex: none;
+  color: var(--app-text-2);
+  transition: color 220ms ease;
+
+  &.is-running {
+    color: var(--app-accent-text);
+  }
+}
+
+.cs-hero__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+
+  h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+    color: var(--app-text);
+  }
+}
+
+.cs-hero__status {
+  margin-left: 2px;
+}
+
+.cs-hero__subtitle {
+  margin: 0;
+  font-size: var(--app-font-xs);
+  line-height: 1.45;
+  color: var(--app-text-3);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+
+  strong {
+    color: var(--app-text-2);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.cs-hero__dot {
+  opacity: 0.45;
+}
+
+.cs-hero__pool-meta {
+  white-space: nowrap;
+}
+
+.cs-hero__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+
+  .cs-hero__btn.vui-button {
+    --vui-button-height: 30px;
+    --vui-button-padding-inline: 12px;
+    --vui-button-border: transparent;
+    --vui-button-border-hover: transparent;
+    --vui-button-border-active: transparent;
+    border: 0;
+    border-radius: var(--app-radius-sm);
+    font-size: 12.5px;
+    font-weight: 400;
+    transition:
+      background-color 160ms ease,
+      color 160ms ease,
+      box-shadow 180ms ease,
+      transform 140ms ease;
+
+    &:active:not(:disabled) {
+      transform: translateY(0.5px);
+    }
+  }
+
+  .cs-hero__btn--icon.vui-button {
+    --vui-button-padding-inline: 0;
+    width: 28px;
+  }
+
+  /* 次级操作彻底去底板化：平时完全透明融入背景，悬停轻柔浮现反馈 */
+  .cs-hero__btn--ghost.vui-button {
+    --vui-button-padding-inline: 8px;
+    --vui-button-fill: transparent;
+    --vui-button-fill-hover: var(--cs-hero-hover-wash);
+    --vui-button-fill-active: color-mix(in srgb, var(--app-text) 10%, transparent);
+    --vui-button-text: var(--app-text);
+    --vui-button-text-hover: var(--app-text);
+    --vui-button-text-active: var(--app-text);
+    box-shadow: none;
+  }
+
+  .cs-hero__btn--stop.vui-button {
+    --vui-button-fill: rgba(255, 241, 244, 0.86);
+    --vui-button-fill-hover: #e11d48;
+    --vui-button-fill-active: #be123c;
+    --vui-button-text: #dc2646;
+    --vui-button-text-hover: #ffffff;
+    --vui-button-text-active: #ffffff;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    box-shadow: 0 1px 3px rgba(190, 18, 60, 0.08);
+
+    &:hover:not(:disabled) {
+      box-shadow: 0 6px 16px -6px rgba(225, 29, 72, 0.42);
+    }
+  }
+
+  .cs-hero__btn--start.vui-button {
+    --vui-button-fill: var(--app-accent);
+    --vui-button-fill-hover: var(--app-accent-hover);
+    --vui-button-fill-active: var(--app-accent-hover);
+    --vui-button-text: var(--app-on-accent);
+    --vui-button-text-hover: var(--app-on-accent);
+    --vui-button-text-active: var(--app-on-accent);
+    box-shadow: 0 6px 16px -6px color-mix(in srgb, var(--app-accent) 52%, transparent);
+
+    &:hover:not(:disabled) {
+      box-shadow: 0 8px 20px -6px color-mix(in srgb, var(--app-accent) 65%, transparent);
+    }
+  }
+}
+
+/* 开放式通透信息底栏：彻底取消所有块状底板与按钮盒感，直接融入画布 */
+.cs-hero__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+.cs-hero__endpoint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-left: auto;
+  padding-top: 2px;
+}
+
+.cs-hero__bar-label {
+  font-size: var(--app-font-xs);
+  font-weight: 400;
+  color: var(--app-text-3);
+  white-space: nowrap;
+}
+
+.cs-endpoint-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  margin-right: -6px;
+  border: 0;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--app-text-3);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+    color: var(--app-text);
+    letter-spacing: -0.01em;
+    transition: color 150ms ease;
+  }
+
+  &:hover {
+    background: var(--cs-hero-hover-wash);
+    color: var(--app-accent-text);
+
+    code {
+      color: var(--app-accent-text);
+    }
+  }
+
+  &.is-copied {
+    color: var(--app-success);
+
+    code {
+      color: var(--app-success);
+    }
+  }
+}
+
+.cs-endpoint-chip__icon {
+  flex: none;
+  opacity: 0.58;
+  transition: opacity 150ms ease;
+
+  .cs-endpoint-chip:hover & {
+    opacity: 1;
+  }
+
+  &.is-ok {
+    opacity: 1;
+    color: var(--app-success);
+  }
+}
+
+.cs-hero__capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.cs-hero__capsule-icon {
+  color: var(--app-text-2);
+  opacity: 0.72;
+  flex: none;
+}
+
+.cs-hero__capsule-label {
+  font-size: var(--app-font-xs);
+  font-weight: 400;
+  color: var(--app-text);
+  white-space: nowrap;
+}
+
+.cs-hero__capsule-status {
+  white-space: nowrap;
+}
+
+/* 深色模式：匹配 Wishbox 的 :root[data-appearance="dark"] 双主题体系 */
+:root[data-appearance="dark"],
+:root.dark,
+[data-theme="dark"] {
+  .cs-hero {
+    --cs-hero-flow-a: #60a5fa;
+    --cs-hero-flow-b: #34d399;
+    --cs-hero-hover-wash: rgba(255, 255, 255, 0.08);
+    box-shadow:
+      0 2px 6px rgba(0, 0, 0, 0.30),
+      0 14px 32px -14px rgba(0, 0, 0, 0.52);
+
+    &.is-running {
+      box-shadow:
+        0 2px 6px rgba(0, 0, 0, 0.32),
+        0 16px 36px -14px rgba(56, 189, 248, 0.16);
+    }
+  }
+
+  .cs-hero__art {
+    background-image: url("../../../assets/codex-service/hero-dark.png");
+    opacity: 0.76;
+    filter: brightness(1.12) saturate(0.32);
+
+    .cs-hero.is-running & {
+      opacity: 0.96;
+      filter: brightness(1.14) saturate(1.06);
+    }
+  }
+
+  .cs-hero__fx {
+    color: rgba(255, 255, 255, 0.22);
+  }
+
+  .cs-hero__scrim {
+    background: linear-gradient(
+      96deg,
+      color-mix(in srgb, var(--app-surface) 90%, transparent) 0%,
+      color-mix(in srgb, var(--app-surface) 52%, transparent) 42%,
+      color-mix(in srgb, var(--app-surface) 18%, transparent) 72%,
+      color-mix(in srgb, var(--app-surface) 28%, transparent) 100%
+    );
+  }
+
+  .cs-hero__actions {
+    .cs-hero__btn--stop.vui-button {
+      --vui-button-fill: rgba(74, 24, 38, 0.80);
+      --vui-button-fill-hover: #e11d48;
+      --vui-button-fill-active: #be123c;
+      --vui-button-text: #fda4af;
+      --vui-button-text-hover: #ffffff;
+      --vui-button-text-active: #ffffff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.30);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cs-hero__stream {
+    animation: none !important;
+  }
+}
+
+.cs-capsule-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--app-space-2);
+  padding: 4px 10px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+}
+
+/* 顶部 4 格核心 KPI 条 */
+.cs-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--app-space-3);
+}
+
+.cs-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--app-space-3) var(--app-space-4);
+  background: var(--app-surface);
+  border-radius: var(--app-radius-lg);
+  box-shadow: var(--app-shadow-card);
+  min-width: 0;
+
+  small {
+    font-size: 11px;
+    color: var(--app-text-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.cs-kpi-card__label {
+  font-size: var(--app-font-xs);
+  color: var(--app-text-3);
+}
+
+.cs-kpi-card__value {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--app-text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  em {
+    font-style: normal;
+    font-size: var(--app-font-sm);
+    font-weight: 400;
+    color: var(--app-text-3);
+  }
+}
+
+.cs-grid-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--app-space-3);
+}
+
+.cs-grid-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-3);
+  min-width: 0;
+}
+
+.cs-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-3);
+  min-width: 0;
+  padding: var(--app-space-4);
+  background: var(--app-surface);
+  border-radius: var(--app-radius-lg);
+  box-shadow: var(--app-shadow-card);
+}
+
+.cs-panel--compact {
+  padding: var(--app-space-3) var(--app-space-4);
+}
+
+.cs-panel--full {
+  grid-column: 1 / -1;
+}
+
+.cs-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+
+  h2 {
+    margin: 0;
+    font-size: var(--app-font-md);
+    font-weight: 500;
+    color: var(--app-text);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  p {
+    margin: 2px 0 0;
+    font-size: var(--app-font-xs);
+    color: var(--app-text-3);
+  }
+}
+
+.cs-panel__title {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.cs-model-search {
+  max-width: 320px;
+}
+
+.cs-panel__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+}
+
+.cs-summary-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+  min-width: 0;
+}
+
+.cs-summary-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+  padding: 8px 12px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+}
+
+.cs-summary-bar__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--app-font-xs);
+  font-weight: 400;
+  color: var(--app-text-2);
+  margin-right: 4px;
+}
+
+.cs-meta-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+  margin-top: auto;
+  padding-top: var(--app-space-2);
+  border-top: 1px solid var(--app-divider);
+}
+
+.cs-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-2);
+}
+
+.cs-kv-row {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  align-items: center;
+  gap: var(--app-space-2);
+
+  > label,
+  > span {
+    font-size: var(--app-font-xs);
+    color: var(--app-text-3);
+  }
+}
+
+.cs-copy-box {
+  display: flex;
+  align-items: center;
+  gap: var(--app-space-2);
+  min-width: 0;
+
+  code {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 6px 10px;
+    border-radius: var(--app-radius-sm);
+    background: var(--app-fill);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--app-font-xs);
+    color: var(--app-text);
+  }
+}
+
+.cs-inline-row {
+  display: flex;
+  align-items: center;
+  gap: var(--app-space-2);
+  min-width: 0;
+
+  > .vui-input,
+  > .vui-select,
+  > .vui-input-number {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+.cs-hint {
+  margin: 0;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-3);
+  line-height: 1.5;
+
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: var(--app-radius-xs);
+    background: var(--app-fill);
+    color: var(--app-text-2);
+  }
+}
+
+.cs-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--app-space-2);
+}
+
+.cs-stat-grid--six {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.cs-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--app-space-3);
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+  min-width: 0;
+
+  span {
+    font-size: var(--app-font-xs);
+    color: var(--app-text-3);
+  }
+
+  strong {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--app-text);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  small {
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+}
+
+/* 底栏状态胶囊预览舞台 */
+.cs-capsule-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--app-space-4) var(--app-space-3);
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+}
+
+.cs-capsule-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--app-shadow-card);
+  max-width: 100%;
+  overflow-x: auto;
+
+  strong {
+    font-weight: 400;
+    color: var(--app-text);
+  }
+
+  .cs-capsule-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--app-text-3);
+  }
+
+  &.is-live .cs-capsule-dot {
+    background: var(--app-success);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-success) 20%, transparent);
+  }
+
+  .cs-capsule-sep {
+    width: 1px;
+    height: 12px;
+    background: var(--app-divider);
+  }
+}
+
+.cs-compat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--app-space-3);
+}
+
+.cs-compat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--app-space-3);
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+  min-width: 0;
+
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--app-text);
+    background: var(--app-surface);
+    padding: 5px 8px;
+    border-radius: var(--app-radius-xs);
+    overflow-wrap: anywhere;
+  }
+
+  small {
+    font-size: 11px;
+    color: var(--app-text-3);
+  }
+}
+
+.cs-compat-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--app-space-2);
+
+  strong {
+    font-size: var(--app-font-sm);
+    font-weight: 500;
+    color: var(--app-text);
+  }
+}
+
+.cs-claude-box {
+  padding: var(--app-space-3);
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+  border: 1px solid var(--app-divider);
+
+  strong {
+    font-size: var(--app-font-sm);
+    font-weight: 500;
+    color: var(--app-text);
+  }
+}
+
+.cs-plan-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+}
+
+.cs-plan-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--app-radius-sm);
+  background: var(--app-fill);
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-weight: 400;
+    color: var(--app-text);
+  }
+}
+
+.cs-plan-chip--quota {
+  padding-inline-start: 4px;
+}
+
+.cs-member-pick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--app-space-2);
+  min-width: 0;
+
+  > .vui-checkbox {
+    min-width: 0;
+    flex: 1;
+  }
+
+  > .vui-tag {
+    flex: none;
+  }
+}
+
+/* 抽屉内开关设置列表 */
+.cs-switch-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-2);
+}
+
+.cs-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--app-space-3);
+  padding: 10px 12px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+
+  strong {
+    display: block;
+    font-size: var(--app-font-sm);
+    font-weight: 400;
+    color: var(--app-text);
+  }
+
+  small {
+    display: block;
+    font-size: 11px;
+    color: var(--app-text-3);
+    margin-top: 2px;
+  }
+}
+
+/* 客户端 Key 卡片 */
+.cs-key-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-2);
+}
+
+.cs-key-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-2);
+  padding: var(--app-space-3);
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+  border: 1px solid var(--app-divider);
+}
+
+.cs-key-card__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+
+  strong {
+    font-weight: 500;
+    color: var(--app-text);
+  }
+
+  code {
+    flex: 1;
+    min-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 5px 9px;
+    border-radius: var(--app-radius-xs);
+    background: var(--app-surface);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--app-font-xs);
+    color: var(--app-text);
+  }
+}
+
+.cs-key-card__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-3);
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+
+  strong {
+    font-weight: 400;
+    color: var(--app-text);
+  }
+}
+
+/* 账号池成员卡片：最小窗口下保留至少两列，单个成员卡片也不占满整行 */
+.cs-member-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  gap: var(--app-space-3);
+}
+
+.cs-member-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-2);
+  padding: var(--app-space-3);
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+  border: 1px solid var(--app-divider);
+  min-width: 0;
+  transition: background-color var(--vui-motion-duration) var(--vui-motion-ease),
+    border-color var(--vui-motion-duration) var(--vui-motion-ease);
+}
+
+.cs-member-card.is-abnormal {
+  background: var(--app-danger-card-bg-subtle);
+  border-color: var(--app-danger-card-border);
+}
+
+.cs-member-card.is-highlight {
+  border-color: var(--app-accent);
+  box-shadow: 0 0 0 2px var(--app-accent-soft);
+}
+
+.cs-member-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--app-space-2);
+
+  strong {
+    display: block;
+    font-size: var(--app-font-sm);
+    font-weight: 500;
+    color: var(--app-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  small {
+    display: block;
+    font-size: 11px;
+    color: var(--app-text-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.cs-member-card__stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-weight: 400;
+    color: var(--app-text);
+  }
+}
+
+.cs-member-card__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+  margin-top: auto;
+  padding-top: var(--app-space-2);
+  border-top: 1px solid var(--app-divider);
+}
+
+/* 模型目录卡片网格 */
+.cs-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
+  gap: var(--app-space-2);
+}
+
+.cs-model-card {
+  appearance: none;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--app-radius-md);
+  border: 1px solid var(--app-divider);
+  background: var(--app-fill);
+  color: var(--app-text);
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 140ms ease, background 140ms ease;
+
+  &:hover {
+    border-color: var(--app-accent);
+    background: var(--app-surface);
+  }
+}
+
+.cs-model-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--app-space-2);
+
+  strong {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--app-font-xs);
+    font-weight: 500;
+    color: var(--app-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.cs-model-card__copy {
+  flex: none;
+  color: var(--app-text-3);
+}
+
+.cs-model-card__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 统计与日志 */
+.cs-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-fill);
+  gap: 2px;
+
+  button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--app-text-2);
+    font-size: var(--app-font-xs);
+    padding: 4px 10px;
+    border-radius: var(--app-radius-sm);
+    cursor: pointer;
+
+    &.is-active {
+      background: var(--app-surface);
+      color: var(--app-text);
+      font-weight: 500;
+      box-shadow: var(--app-shadow-card);
+    }
+  }
+}
+
+.cs-log-filters {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) 130px 130px 130px auto;
+  gap: var(--app-space-2);
+  align-items: center;
+}
+
+.cs-chart-wrap {
+  width: 100%;
+  height: 248px;
+  margin-top: 4px;
+  overflow: hidden;
+
+  .chart-panel {
+    width: 100%;
+    height: 100%;
+  }
+}
+
+/* 请求日志表格：紧凑双行高 + 可视化 Token 比例条与性能速率徽章 */
+.cs-cell-nowrap {
+  white-space: nowrap;
+}
+
+.cs-cell-time {
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.cs-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  max-width: 150px;
+
+  > strong {
+    font-weight: 400;
+  }
+}
+
+.cs-cell-stack--sm {
+  max-width: 120px;
+}
+
+.cs-cell-primary {
+  font-size: var(--app-font-xs);
+  color: var(--app-text);
+  font-weight: 400;
+}
+
+.cs-cell-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: var(--app-font-xs);
+  font-weight: 400;
+  color: var(--app-text);
+}
+
+.cs-cell-ellipsis {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cs-cell-subrow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cs-proto-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--app-fill);
+  border: 1px solid var(--app-divider);
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--app-text-2);
+  white-space: nowrap;
+}
+
+.cs-metric-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 116px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cs-metric-cell__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+
+  strong {
+    font-size: var(--app-font-xs);
+    font-weight: 400;
+    color: var(--app-text);
+
+    &.is-zero {
+      color: var(--app-text-3);
+      font-weight: 400;
+    }
+  }
+}
+
+.cs-cache-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: #7c3aed;
+  background: color-mix(in srgb, #8b5cf6 14%, transparent);
+}
+
+:root[data-appearance="dark"] .cs-cache-pill,
+:root.dark .cs-cache-pill,
+[data-theme="dark"] .cs-cache-pill {
+  color: #c4b5fd;
+  background: color-mix(in srgb, #8b5cf6 22%, transparent);
+}
+
+.cs-token-mini {
+  font-size: 10.5px;
+  color: var(--app-text-3);
+}
+
+.cs-token-bar {
+  display: flex;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--app-fill);
+  overflow: hidden;
+  gap: 1px;
+}
+
+.cs-token-bar__seg {
+  height: 100%;
+  min-width: 0;
+  transition: width 180ms ease;
+
+  &.is-input {
+    background: #3b82f6;
+  }
+
+  &.is-cached {
+    background: #8b5cf6;
+  }
+
+  &.is-output {
+    background: #10b981;
+  }
+}
+
+.cs-perf-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 82px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cs-perf-cell__latency {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+
+  strong {
+    font-size: var(--app-font-xs);
+    font-weight: 400;
+    color: var(--app-text);
+  }
+}
+
+.cs-latency-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+
+  &.is-fast {
+    background: var(--app-success);
+  }
+
+  &.is-medium {
+    background: var(--app-warning);
+  }
+
+  &.is-slow {
+    background: var(--app-danger);
+  }
+}
+
+.cs-speed-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: #2563eb;
+  background: color-mix(in srgb, #3b82f6 13%, transparent);
+}
+
+:root[data-appearance="dark"] .cs-speed-pill,
+:root.dark .cs-speed-pill,
+[data-theme="dark"] .cs-speed-pill {
+  color: #93c5fd;
+  background: color-mix(in srgb, #3b82f6 22%, transparent);
+}
+
+.cs-perf-cell__muted {
+  font-size: 10.5px;
+  color: var(--app-text-3);
+}
+
+.cs-pre {
+  margin: 0;
+  padding: var(--app-space-3);
+  border-radius: var(--app-radius-sm);
+  background: var(--app-fill);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow: auto;
+}
+
+.cs-form-grid-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--app-space-3);
+
+  .vui-input-number {
+    width: 100%;
+  }
+}
+
+@media (max-width: 960px) {
+  .cs-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cs-grid-two,
+  .cs-compat-grid,
+  .cs-form-grid-two {
+    grid-template-columns: 1fr;
+  }
+
+  .cs-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cs-log-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

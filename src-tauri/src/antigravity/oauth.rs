@@ -1,4 +1,4 @@
-//! Antigravity Google OAuth 2.0 授权与本地回调服务。
+//! Antigravity Google OAuth 2.0 授权与本地回调服务（对齐 Cockpit Tools 实现）。
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{TimeZone, Utc};
@@ -17,14 +17,17 @@ use url::Url;
 
 use super::models::{AntigravityOAuthSession, AntigravityTokenData};
 
-use super::oauth_client::GoogleOAuthClient;
-
+const CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+const CLIENT_SECRET: &str = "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";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_OAUTH_CLIENT_KEY: &str = "antigravity_enterprise";
-const OAUTH_USER_AGENT: &str = concat!("Wishbox/", env!("CARGO_PKG_VERSION"));
+const AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
+const NATIVE_OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
 const TOKEN_REFRESH_SKEW_SECONDS: i64 = 900;
+const REFRESH_TRANSPORT_ERROR_PREFIX: &str = "[transient_transport]";
 
 const OAUTH_CALLBACK_PATH: &str = "/oauth-callback";
 const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
@@ -41,6 +44,8 @@ pub struct TokenResponse {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
     #[serde(skip)]
     pub oauth_client_key: Option<String>,
 }
@@ -84,6 +89,37 @@ impl UserInfo {
     }
 }
 
+fn normalize_oauth_client_key(value: &str) -> String {
+    value.trim().to_ascii_lowercase()
+}
+
+fn resolve_oauth_client_key(preferred: Option<&str>) -> Result<String, String> {
+    match preferred.map(normalize_oauth_client_key) {
+        Some(key) if key == DEFAULT_OAUTH_CLIENT_KEY => Ok(key),
+        Some(key) if key.is_empty() => Ok(DEFAULT_OAUTH_CLIENT_KEY.to_string()),
+        Some(key) => Err(format!(
+            "未知 OAuth client: {key}，当前版本仅支持 {DEFAULT_OAUTH_CLIENT_KEY}"
+        )),
+        None => Ok(DEFAULT_OAUTH_CLIENT_KEY.to_string()),
+    }
+}
+
+fn oauth_client_config(
+    preferred: Option<&str>,
+) -> Result<(&'static str, &'static str, String), String> {
+    let key = resolve_oauth_client_key(preferred)?;
+    Ok((CLIENT_ID, CLIENT_SECRET, key))
+}
+
+fn scope_lacks_aicode(scope: Option<&str>) -> bool {
+    let Some(scope) = scope.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    !scope
+        .split_whitespace()
+        .any(|item| item.eq_ignore_ascii_case(AICODE_SCOPE))
+}
+
 pub fn create_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
@@ -94,11 +130,11 @@ pub fn create_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> 
 
 /// 生成 Google OAuth 授权地址
 fn build_auth_url(
-    client_id: &str,
     redirect_uri: &str,
     state: &str,
     code_challenge: &str,
 ) -> Result<String, String> {
+    let (client_id, _, _) = oauth_client_config(None)?;
     let scopes = [
         "openid",
         "https://www.googleapis.com/auth/cloud-platform",
@@ -106,7 +142,7 @@ fn build_auth_url(
         "https://www.googleapis.com/auth/userinfo.profile",
         "https://www.googleapis.com/auth/cclog",
         "https://www.googleapis.com/auth/experimentsandconfigs",
-        "https://www.googleapis.com/auth/aicode",
+        AICODE_SCOPE,
     ]
     .join(" ");
 
@@ -117,6 +153,7 @@ fn build_auth_url(
         ("scope", &scopes),
         ("access_type", "offline"),
         ("prompt", "consent"),
+        ("include_granted_scopes", "true"),
         ("code_challenge_method", "S256"),
         ("code_challenge", code_challenge),
         ("state", state),
@@ -129,15 +166,15 @@ fn build_auth_url(
 
 /// 使用 Authorization Code 交换 Token
 async fn exchange_code(
-    oauth: &GoogleOAuthClient,
     code: &str,
     redirect_uri: &str,
     verifier: &str,
 ) -> Result<TokenResponse, String> {
     let client = create_http_client(20)?;
+    let (client_id, client_secret, client_key) = oauth_client_config(None)?;
     let params = [
-        ("client_id", oauth.id.as_str()),
-        ("client_secret", oauth.secret.as_str()),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
         ("code", code),
         ("code_verifier", verifier),
         ("redirect_uri", redirect_uri),
@@ -146,7 +183,7 @@ async fn exchange_code(
 
     let response = client
         .post(TOKEN_URL)
-        .header(reqwest::header::USER_AGENT, OAUTH_USER_AGENT)
+        .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
         .form(&params)
         .send()
         .await
@@ -158,7 +195,7 @@ async fn exchange_code(
             .json::<TokenResponse>()
             .await
             .map_err(|e| format!("Token 响应解析失败: {e}"))?;
-        token.oauth_client_key = Some(DEFAULT_OAUTH_CLIENT_KEY.to_string());
+        token.oauth_client_key = Some(client_key);
         Ok(token)
     } else {
         let body = response.text().await.unwrap_or_default();
@@ -169,19 +206,68 @@ async fn exchange_code(
     }
 }
 
+fn format_refresh_transport_error(context: &str, error: reqwest::Error) -> String {
+    if error.is_timeout() || error.is_connect() || error.is_body() || error.is_request() {
+        format!("{context}: {REFRESH_TRANSPORT_ERROR_PREFIX} {error}")
+    } else {
+        format!("{context}: {error}")
+    }
+}
+
+fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+fn is_transient_http_error(error: &str) -> bool {
+    error.match_indices("status=").any(|(index, prefix)| {
+        error[index + prefix.len()..]
+            .split(|ch: char| !ch.is_ascii_digit())
+            .next()
+            .and_then(|code| code.parse().ok())
+            .is_some_and(is_transient_http_status)
+    })
+}
+
+fn is_transient_refresh_transport_error(error: &str) -> bool {
+    error
+        .split_once(": ")
+        .is_some_and(|(_, tail)| tail.starts_with(REFRESH_TRANSPORT_ERROR_PREFIX))
+}
+
+fn can_reuse_access_token(token: &AntigravityTokenData, error: &str, now: i64) -> bool {
+    !token.access_token.trim().is_empty()
+        && token.expiry_timestamp > now + 30
+        && (is_transient_refresh_transport_error(error)
+            || (is_transient_http_error(error)
+                && ![
+                    "invalid_grant",
+                    "invalid_client",
+                    "invalid_token",
+                    "access_denied",
+                ]
+                .iter()
+                .any(|code| error.contains(code))))
+}
+
 /// 使用 refresh_token 刷新 access_token（遇到 invalid_grant 退避重试一次以规避瞬态错误）
 pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, String> {
+    refresh_access_token_with_client(refresh_token, None).await
+}
+
+/// 使用指定 OAuth client 刷新 access_token
+pub async fn refresh_access_token_with_client(
+    refresh_token: &str,
+    oauth_client_key: Option<&str>,
+) -> Result<TokenResponse, String> {
     let refresh_token = refresh_token.trim();
     if refresh_token.is_empty() {
         return Err("refresh_token 不能为空".to_string());
     }
     let client = create_http_client(20)?;
-    let oauth = tokio::task::spawn_blocking(GoogleOAuthClient::load)
-        .await
-        .map_err(|_| "无法读取 OAuth 客户端")??;
+    let (client_id, client_secret, client_key) = oauth_client_config(oauth_client_key)?;
     let params = [
-        ("client_id", oauth.id.as_str()),
-        ("client_secret", oauth.secret.as_str()),
+        ("client_id", client_id),
+        ("client_secret", client_secret),
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
     ];
@@ -189,33 +275,54 @@ pub async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, 
     for attempt in 0..2 {
         let response = client
             .post(TOKEN_URL)
-            .header(reqwest::header::USER_AGENT, OAUTH_USER_AGENT)
+            .header(reqwest::header::USER_AGENT, NATIVE_OAUTH_USER_AGENT)
             .form(&params)
             .send()
             .await
-            .map_err(|e| format!("刷新 Token 网络请求失败: {e}"))?;
+            .map_err(|e| format_refresh_transport_error("刷新 Token 网络请求失败", e))?;
 
-        if response.status().is_success() {
+        let status = response.status();
+        if status.is_success() {
             let mut token = response
                 .json::<TokenResponse>()
                 .await
-                .map_err(|e| format!("刷新 Token 响应解析失败: {e}"))?;
-            token.oauth_client_key = Some(DEFAULT_OAUTH_CLIENT_KEY.to_string());
+                .map_err(|e| format_refresh_transport_error("刷新 Token 响应解析失败", e))?;
+            token.oauth_client_key = Some(client_key);
+            if scope_lacks_aicode(token.scope.as_deref()) {
+                crate::applog::log_line!(
+                    "[antigravity] 当前 refresh_token 缺少 {AICODE_SCOPE} 权限，桌面端启动后可能自动退出登录，建议通过 OAuth 重新授权"
+                );
+            }
             return Ok(token);
         }
 
         let body = response.text().await.unwrap_or_default();
-        let is_invalid_grant = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
-            .as_deref()
-            == Some("invalid_grant");
+        let error_payload = serde_json::from_str::<serde_json::Value>(&body).ok();
+        let error_code = error_payload
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()));
+        let is_invalid_grant = error_code == Some("invalid_grant");
 
         if attempt == 0 && is_invalid_grant {
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
-        return Err(format!("刷新 Token 失败: {}", compact_body(&body)));
+        let mut msg = format!(
+            "刷新 Token 失败 (status={}): {}",
+            status.as_u16(),
+            compact_body(&body)
+        );
+        if is_invalid_grant {
+            if let Some(desc) = error_payload
+                .as_ref()
+                .and_then(|v| v.get("error_description").and_then(|d| d.as_str()))
+            {
+                if !msg.contains(desc) {
+                    msg.push_str(&format!(" ({desc})"));
+                }
+            }
+        }
+        return Err(msg);
     }
 
     Err("刷新 Token 失败".to_string())
@@ -242,7 +349,7 @@ pub async fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
     }
 }
 
-/// 若 access_token 将在 15 分钟内过期则刷新，否则直接复用
+/// 若 access_token 将在 15 分钟内过期则刷新，否则直接复用；提前续期遇瞬态错误且旧 token 仍有效时降级复用
 pub async fn ensure_fresh_token(
     current: &AntigravityTokenData,
 ) -> Result<(AntigravityTokenData, bool), String> {
@@ -253,26 +360,41 @@ pub async fn ensure_fresh_token(
         return Ok((current.clone(), false));
     }
 
-    let response = refresh_access_token(&current.refresh_token).await?;
-    let mut next = AntigravityTokenData::new(
-        response.access_token,
-        response
-            .refresh_token
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| current.refresh_token.clone()),
-        response.expires_in,
-        current.email.clone(),
-        current.project_id.clone(),
-        current.session_id.clone(),
+    match refresh_access_token_with_client(
+        &current.refresh_token,
+        current.oauth_client_key.as_deref(),
     )
-    .with_oauth_metadata(
-        response
-            .oauth_client_key
-            .or_else(|| current.oauth_client_key.clone()),
-        response.id_token.or_else(|| current.id_token.clone()),
-    );
-    next.is_gcp_tos = current.is_gcp_tos;
-    Ok((next, true))
+    .await
+    {
+        Ok(response) => {
+            let mut next = AntigravityTokenData::new(
+                response.access_token,
+                response
+                    .refresh_token
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| current.refresh_token.clone()),
+                response.expires_in,
+                current.email.clone(),
+                current.project_id.clone(),
+                current.session_id.clone(),
+            )
+            .with_oauth_metadata(
+                response
+                    .oauth_client_key
+                    .or_else(|| current.oauth_client_key.clone()),
+                response.id_token.or_else(|| current.id_token.clone()),
+            );
+            next.is_gcp_tos = current.is_gcp_tos;
+            Ok((next, true))
+        }
+        Err(err) if can_reuse_access_token(current, &err, Utc::now().timestamp()) => {
+            crate::applog::log_line!(
+                "[antigravity] 提前续期暂时失败，继续复用仍有效的 access_token: {err}"
+            );
+            Ok((current.clone(), false))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn compact_body(body: &str) -> String {
@@ -326,7 +448,6 @@ struct ActiveOAuthFlow {
     #[allow(dead_code)]
     auth_url: String,
     redirect_uri: String,
-    client: GoogleOAuthClient,
     code_verifier: String,
     expected_state: String,
     expires_at: i64,
@@ -359,6 +480,14 @@ fn oauth_fail_html(message: &str) -> String {
     )
 }
 
+fn oauth_options_response() -> &'static str {
+    "HTTP/1.1 200 OK\r\n\
+    Access-Control-Allow-Origin: *\r\n\
+    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+    Access-Control-Allow-Headers: Content-Type\r\n\
+    Content-Length: 0\r\n\r\n"
+}
+
 fn extract_code_from_callback_url(
     callback_url: &Url,
     expected_state: &str,
@@ -384,6 +513,13 @@ fn extract_code_from_callback_url(
     Ok(code)
 }
 
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(
+        host.map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    )
+}
+
 fn parse_manual_callback_url(raw: &str, redirect_uri: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -392,7 +528,12 @@ fn parse_manual_callback_url(raw: &str, redirect_uri: &str) -> Result<Url, Strin
     let redirect = Url::parse(redirect_uri).map_err(|e| format!("redirect_uri 无效: {e}"))?;
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let url = Url::parse(trimmed).map_err(|e| format!("回调链接格式无效: {e}"))?;
-        if url.origin() != redirect.origin()
+        let same_origin = url.origin() == redirect.origin();
+        let equivalent_loopback = url.scheme() == redirect.scheme()
+            && url.port_or_known_default() == redirect.port_or_known_default()
+            && is_loopback_host(url.host_str())
+            && is_loopback_host(redirect.host_str());
+        if (!same_origin && !equivalent_loopback)
             || !url.username().is_empty()
             || url.password().is_some()
         {
@@ -497,13 +638,10 @@ pub async fn start_oauth_session(
 ) -> Result<AntigravityOAuthSession, String> {
     cancel_oauth_session();
 
-    let client = tokio::task::spawn_blocking(GoogleOAuthClient::load)
-        .await
-        .map_err(|_| "无法读取 OAuth 客户端")??;
     let listeners = bind_loopback().await?;
     let port = listeners.port;
     let host = match (listeners.ipv4.is_some(), listeners.ipv6.is_some()) {
-        (true, true) => "127.0.0.1",
+        (true, true) => "localhost",
         (true, false) => "127.0.0.1",
         (false, true) => "[::1]",
         (false, false) => return Err("未能绑定任何本地回环地址".to_string()),
@@ -515,7 +653,7 @@ pub async fn start_oauth_session(
     OsRng.fill_bytes(&mut entropy);
     let code_verifier = URL_SAFE_NO_PAD.encode(entropy);
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
-    let auth_url = build_auth_url(&client.id, &redirect_uri, &state_token, &code_challenge)?;
+    let auth_url = build_auth_url(&redirect_uri, &state_token, &code_challenge)?;
     let expires_at = Utc::now().timestamp() + SESSION_TTL_SECONDS;
 
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -557,9 +695,17 @@ pub async fn start_oauth_session(
             let method = parts.next().unwrap_or("");
             let target = parts.next().unwrap_or("");
 
+            if method.eq_ignore_ascii_case("OPTIONS") {
+                let _ = stream.write_all(oauth_options_response().as_bytes()).await;
+                let _ = stream.flush().await;
+                continue;
+            }
+
             if method != "GET" {
                 let _ = stream
-                    .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\n\r\n",
+                    )
                     .await;
                 continue;
             }
@@ -622,7 +768,6 @@ pub async fn start_oauth_session(
             login_id,
             auth_url: auth_url.clone(),
             redirect_uri,
-            client,
             code_verifier,
             expected_state: state_token,
             expires_at,
@@ -690,7 +835,7 @@ pub async fn submit_oauth_callback(
 
 /// 等待或取出授权码并完成 Google Token 交换
 pub async fn complete_oauth_session(login_id: &str) -> Result<TokenResponse, String> {
-    let (existing_code, code_rx, redirect_uri, client, verifier) = {
+    let (existing_code, code_rx, redirect_uri, verifier) = {
         let mut guard = oauth_state()
             .lock()
             .map_err(|_| "OAuth 会话状态锁已损坏".to_string())?;
@@ -713,7 +858,6 @@ pub async fn complete_oauth_session(login_id: &str) -> Result<TokenResponse, Str
             cached,
             rx,
             flow.redirect_uri.clone(),
-            flow.client.clone(),
             flow.code_verifier.clone(),
         )
     };
@@ -740,7 +884,7 @@ pub async fn complete_oauth_session(login_id: &str) -> Result<TokenResponse, Str
         return Err("浏览器授权尚未完成，请先在浏览器同意授权或粘贴回调地址".to_string());
     };
 
-    let token_res = exchange_code(&client, &code, &redirect_uri, &verifier).await?;
+    let token_res = exchange_code(&code, &redirect_uri, &verifier).await?;
     cancel_oauth_session();
     Ok(token_res)
 }
@@ -759,16 +903,19 @@ mod tests {
 
     #[test]
     fn authorization_url_exposes_only_public_pkce_parameters() {
-        let client_id = "000-demo.apps.googleusercontent.com";
-        let redirect = "http://127.0.0.1:17550/oauth-callback";
-        let url = Url::parse(
-            &build_auth_url(client_id, redirect, "fixture-state", "fixture-challenge").unwrap(),
-        )
-        .unwrap();
+        let redirect = "http://localhost:17550/oauth-callback";
+        let url =
+            Url::parse(&build_auth_url(redirect, "fixture-state", "fixture-challenge").unwrap())
+                .unwrap();
         let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("client_id").map(String::as_str), Some(CLIENT_ID));
         assert_eq!(
             params.get("redirect_uri").map(String::as_str),
             Some(redirect)
+        );
+        assert_eq!(
+            params.get("include_granted_scopes").map(String::as_str),
+            Some("true")
         );
         assert_eq!(
             params.get("code_challenge_method").map(String::as_str),
@@ -788,11 +935,20 @@ mod tests {
 
     #[test]
     fn pasted_callback_must_belong_to_this_session_origin_and_state() {
-        let redirect = "http://127.0.0.1:17550/oauth-callback";
+        let redirect = "http://localhost:17550/oauth-callback";
         let callback =
             parse_manual_callback_url("?state=fixture-state&code=fixture-code", redirect).unwrap();
         assert_eq!(
             extract_code_from_callback_url(&callback, "fixture-state").unwrap(),
+            "fixture-code"
+        );
+        let loopback_ip = parse_manual_callback_url(
+            "http://127.0.0.1:17550/oauth-callback?state=fixture-state&code=fixture-code",
+            redirect,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_code_from_callback_url(&loopback_ip, "fixture-state").unwrap(),
             "fixture-code"
         );
         assert!(extract_code_from_callback_url(&callback, "different-state").is_err());
@@ -810,5 +966,67 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn oauth_client_key_resolution_matches_cockpit_tools() {
+        assert_eq!(
+            resolve_oauth_client_key(None).unwrap(),
+            DEFAULT_OAUTH_CLIENT_KEY
+        );
+        assert_eq!(
+            resolve_oauth_client_key(Some("  ")).unwrap(),
+            DEFAULT_OAUTH_CLIENT_KEY
+        );
+        assert_eq!(
+            resolve_oauth_client_key(Some("ANTIGRAVITY_ENTERPRISE")).unwrap(),
+            DEFAULT_OAUTH_CLIENT_KEY
+        );
+        assert!(resolve_oauth_client_key(Some("unknown_client")).is_err());
+    }
+
+    #[test]
+    fn scope_lacks_aicode_detects_missing_scope() {
+        assert!(!scope_lacks_aicode(None));
+        assert!(!scope_lacks_aicode(Some(
+            "openid https://www.googleapis.com/auth/aicode"
+        )));
+        assert!(scope_lacks_aicode(Some(
+            "openid https://www.googleapis.com/auth/userinfo.email"
+        )));
+    }
+
+    #[test]
+    fn can_reuse_access_token_only_on_transient_errors_before_expiry() {
+        let mut token = AntigravityTokenData::new(
+            "ya29.valid".into(),
+            "1//refresh".into(),
+            3600,
+            None,
+            None,
+            None,
+        );
+        let now = token.expiry_timestamp - 120;
+        assert!(can_reuse_access_token(
+            &token,
+            "刷新 Token 网络请求失败: [transient_transport] timed out",
+            now
+        ));
+        assert!(can_reuse_access_token(
+            &token,
+            "刷新 Token 失败 (status=503): service unavailable",
+            now
+        ));
+        assert!(!can_reuse_access_token(
+            &token,
+            "刷新 Token 失败 (status=400): invalid_grant",
+            now
+        ));
+        token.expiry_timestamp = now + 10;
+        assert!(!can_reuse_access_token(
+            &token,
+            "刷新 Token 网络请求失败: [transient_transport] timed out",
+            now
+        ));
     }
 }

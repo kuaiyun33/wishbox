@@ -1,14 +1,17 @@
 import { storeToRefs } from "pinia";
-import { defineComponent } from "vue";
-import { VuiAlert, VuiButton, VuiSkeleton, VuiSwitch } from "vueui";
+import { defineComponent, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { VuiAlert, VuiButton, VuiSkeleton, VuiSwitch, VuiTabs } from "vueui";
 import { toMessage, useSettingsStore } from "../../stores/settings";
 import type { GeneralSettingsAction } from "../../stores/settings";
 import type { GeneralSettings } from "../../types/settings";
 import { notify } from "../../utils/notify";
+import ModelPricingManager from "../pricing/ModelPricingManager.vue";
 import SettingsGroup from "./SettingsGroup.vue";
 import SettingsRow from "./SettingsRow.vue";
 
 type SettingKey = keyof GeneralSettings;
+type SettingsTab = "general" | "pricing";
 
 /** 系统启动和桌面入口；总是以原生服务实际读回的值为准。 */
 const options = [
@@ -19,12 +22,35 @@ const options = [
   { key: "showHomeOnLaunch", label: "手动启动时显示主窗口", dependsOnDock: false },
 ] satisfies { key: SettingKey; label: string; dependsOnDock: boolean }[];
 
+const tabOptions = [
+  { value: "general", label: "通用设置" },
+  { value: "pricing", label: "模型定价" },
+];
+
 export default defineComponent({
-  components: { SettingsGroup, SettingsRow, VuiAlert, VuiButton, VuiSkeleton, VuiSwitch },
+  components: { ModelPricingManager, SettingsGroup, SettingsRow, VuiAlert, VuiButton, VuiSkeleton, VuiSwitch, VuiTabs },
   setup() {
+    const route = useRoute();
+    const router = useRouter();
     const store = useSettingsStore();
     const { snapshot, loading, error, generalPending: pending } = storeToRefs(store);
     const desktop = "__TAURI_INTERNALS__" in window;
+
+    const activeTab = ref<SettingsTab>(route.query.tab === "pricing" ? "pricing" : "general");
+
+    watch(
+      () => route.query.tab,
+      (tab) => {
+        activeTab.value = tab === "pricing" ? "pricing" : "general";
+      },
+    );
+
+    function handleTabChange(next: string): void {
+      const target: SettingsTab = next === "pricing" ? "pricing" : "general";
+      activeTab.value = target;
+      const query = target === "pricing" ? { ...route.query, tab: "pricing" } : { ...route.query, tab: undefined };
+      void router.replace({ query });
+    }
 
     async function save(key: GeneralSettingsAction, enabled = false): Promise<void> {
       try {
@@ -34,6 +60,6 @@ export default defineComponent({
       }
     }
 
-    return { desktop, error, loading, options, pending, save, snapshot };
+    return { activeTab, desktop, error, handleTabChange, loading, options, pending, save, snapshot, tabOptions };
   },
 });

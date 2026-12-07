@@ -2,9 +2,11 @@
 import { VuiButton as Button, VuiSpace as Space, VuiSwitch as Switch, VuiTag as Tag } from "vueui";
 import { Drawer, Message } from "../shared/account-controls";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, RotateCcw, Sparkles } from "@lucide/vue";
-import { computed } from "vue";
+import { BadgeDollarSign, FolderOpen, RotateCcw, Sparkles } from "@lucide/vue";
+import { computed, watch } from "vue";
 import { useAntigravityStore } from "../../stores/antigravity";
+import { useModelPricingStore } from "../../stores/modelPricing";
+import { formatPricingSyncedAt } from "../../types/modelPricing";
 import {
   extractErrorMessage,
   formatFullNumber,
@@ -12,7 +14,15 @@ import {
 } from "./format";
 
 const visible = defineModel<boolean>("visible", { required: true });
+const emit = defineEmits<{
+  openPricing: [];
+}>();
 const store = useAntigravityStore();
+const pricingStore = useModelPricingStore();
+
+watch(visible, (open) => {
+  if (open) pricingStore.ensureLoaded();
+});
 
 const settings = computed(() => store.usageBundle?.settings ?? null);
 const scan = computed(() => store.usageBundle?.summary.scan ?? null);
@@ -184,6 +194,30 @@ async function handleRebuild(): Promise<void> {
         <p class="ag-muted-xs">
           统计口径：精确总计 = Input + Thinking + Output + Cache Read + Cache Write；Output 已严格剔除 Thinking 避免重复计费；缺失 API 遥测的估算 Token 与精确统计完全分离。
         </p>
+      </section>
+
+      <!-- 全局模型单价表 -->
+      <section class="ag-settings-card">
+        <div class="ag-settings-card__head">
+          <h4><BadgeDollarSign :size="14" style="vertical-align: -2px; margin-right: 4px" />全系统模型单价表</h4>
+          <Button size="small" variant="soft" tone="neutral" @click="emit('openPricing')">
+            管理单价
+          </Button>
+        </div>
+        <p class="ag-muted-xs">
+          API 等效参考费与缓存节省金额直接引用全系统统一模型单价表（支持从 models.dev / LiteLLM 一键拉取官方单价及自定义增改删），改动后即刻生效，无需重扫本地数据库。
+        </p>
+        <div class="agu-settings-kv">
+          <span>当前价目</span>
+          <strong>共 {{ pricingStore.items.length }} 条（自定义 {{ pricingStore.customCount }} 条）</strong>
+        </div>
+        <div class="agu-settings-kv">
+          <span>上次同步</span>
+          <strong>
+            {{ formatPricingSyncedAt(pricingStore.lastSyncedAtMs) }}
+            <template v-if="pricingStore.lastSyncSource">（{{ pricingStore.lastSyncSource }}）</template>
+          </strong>
+        </div>
       </section>
     </div>
   </Drawer>

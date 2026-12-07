@@ -1,0 +1,811 @@
+#!/usr/bin/env node
+/**
+ * WonderBox Atelier — 统一本地 OpenAI 兼容媒体 HTTP API 网关
+ *
+ * 默认监听 http://127.0.0.1:8787
+ *
+ * 路由总览：
+ *   GET  /v1/health             — 查看各引擎状态（独立静默 Doubao CDP 9226 / 火山方舟 Seed-Audio-1.5 / 豆包 TTS 3.0 & 2.0 / 本地 SFX）
+ *   GET  /v1/models             — OpenAI 兼容模型清单
+ *   GET  /v1/audio/voices       — 14 套官方豆包角色声优预设清单（含《星梦拆盒间》5 角色）
+ *   POST /v1/images/generations — 统一生图接口（固定独立静默豆包工位 Seedream 5.5 CDP 9226，支持透明背景/保留背景双模式、参考图自动防 40x40 预处理与可选 UrhoX .xml）
+ *   POST /v1/audio/generations  — 统一音乐/音效接口（默认火山方舟 Doubao-Seed-Audio-1.5，支持 BGM / 拟真 SFX / 无缝循环；支持 provider="local-sfx"）
+ *   POST /v1/audio/speech       — 统一游戏角色语音接口（配置了 DOUBAO_VOICE_API_KEY 时自动优先走 TTS 2.0/3.0 免费4万字额度，否则直连方舟 Seed-Audio-1.5 speaker:// 精品音色）
+ */
+import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import { getDataDir, getEnv } from './env_loader.mjs'
+import {
+  getAllDoubaoStatuses,
+  runDoubaoImage,
+  continueDoubaoConversation,
+  listDoubaoConversations,
+  readDoubaoConversation,
+  prepareRefImagesForDoubao,
+  resolveTransparentIntent,
+} from './doubao_media.mjs'
+import {
+  addDoubaoAccount,
+  updateDoubaoAccount,
+  deleteDoubaoAccount,
+  setAccountPoolStrategy,
+  resetAccountCooldown,
+} from './doubao_account_pool.mjs'
+import { getArkStatus, generateArkAudio, generateArkSpeech, generateOpenSpeechTTS, generateArkImage } from './ark_media.mjs'
+import {
+  getArkPoolPublicState,
+  addArkKeys,
+  updateArkKey,
+  deleteArkKey,
+  setArkStrategy,
+  resetArkKeyCooldown,
+  testArkKeys,
+} from './ark_key_pool.mjs'
+import { VOICE_PRESETS } from './voice_presets.mjs'
+import { listSfxPresets, synthesizeLocalSfx } from './sfx_synth.mjs'
+
+const DATA_DIR = getDataDir()
+const PORT = Number(getEnv('MEDIA_API_PORT', '27613'))
+const HOST = '127.0.0.1'
+const DOUBAO_CDP_PORT = Number(getEnv('DOUBAO_CDP_PORT', '9226'))
+
+class SerialQueue {
+  constructor() {
+    this.tail = Promise.resolve()
+    this.pending = 0
+  }
+  run(fn) {
+    this.pending++
+    const job = this.tail.then(fn, fn)
+    // 重要：this.tail 必须吃掉 rejection（绝不能用未 catch 的 finally），否则任一任务抛错会导致 Node 22 unhandledRejection 退出！
+    this.tail = job.then(
+      () => { this.pending-- },
+      () => { this.pending-- }
+    )
+    return job
+  }
+}
+
+/** 按账号 ID 隔离的串行队列：同一账号严格串行防抢输入框，不同账号可真正并发执行。 */
+const accountQueues = new Map()
+function getAccountQueue(accountId = 'default') {
+  const key = String(accountId || 'default')
+  let q = accountQueues.get(key)
+  if (!q) {
+    q = new SerialQueue()
+    accountQueues.set(key, q)
+  }
+  return q
+}
+function runInAccountQueue(accountId, fn) {
+  return getAccountQueue(accountId).run(fn)
+}
+function getPendingByAccount() {
+  const out = {}
+  for (const [id, q] of accountQueues.entries()) {
+    if (q.pending > 0) out[id] = q.pending
+  }
+  return out
+}
+function getBusyAccountIds() {
+  const set = new Set()
+  for (const [id, q] of accountQueues.entries()) {
+    if (q.pending > 0) set.add(id)
+  }
+  return set
+}
+function getTotalDoubaoPending() {
+  let sum = 0
+  for (const q of accountQueues.values()) sum += q.pending
+  return sum
+}
+const stats = { startedAt: new Date().toISOString(), imagesOk: 0, audioOk: 0, speechOk: 0, errors: 0 }
+const LOG_FILE = path.join(DATA_DIR, 'media_api_server.log')
+
+function appendServerLog(obj) {
+  try {
+    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true })
+    fs.appendFileSync(LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), ...obj }) + '\n', 'utf8')
+  } catch {}
+}
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj, null, 2)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type,Authorization',
+  })
+  res.end(body)
+}
+
+async function readJsonBody(req) {
+  const chunks = []
+  let total = 0
+  for await (const c of req) {
+    total += c.length
+    if (total > 20 * 1024 * 1024) throw new Error('Request body too large (>20MB)')
+    chunks.push(c)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) return {}
+  return JSON.parse(raw)
+}
+
+function defaultOutPath(prefix, ext) {
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
+  const rand = Math.random().toString(36).slice(2, 6)
+  return path.join(DATA_DIR, 'api_out', `${prefix}_${stamp}_${rand}.${ext}`)
+}
+
+/** 跨工程路径解析：优先绝对路径，其次 body.workspace_root，其次存在的 DEFAULT_PROJECT_ROOT（对相对 assets/ 路径兜底），最后回退数据目录 */
+function resolveCallerPath(p, workspaceRoot = '') {
+  const raw = String(p || '').trim()
+  if (!raw) return ''
+  if (path.isAbsolute(raw)) return path.normalize(raw)
+  if (workspaceRoot && fs.existsSync(workspaceRoot)) {
+    return path.resolve(workspaceRoot, raw)
+  }
+  const defProj = getEnv('DEFAULT_PROJECT_ROOT', '').trim()
+  if (defProj && fs.existsSync(defProj) && (/^(assets|scripts|\.tmp)[\\/]/i.test(raw) || fs.existsSync(path.resolve(defProj, raw)))) {
+    return path.resolve(defProj, raw)
+  }
+  return path.resolve(DATA_DIR, raw)
+}
+
+async function runLocalSfx({ prompt = '', preset = '', out, seed = 42, pitch = 1.0, durationScale = 1.0 }) {
+  const absOut = path.resolve(DATA_DIR, out)
+  const meta = synthesizeLocalSfx({ prompt, preset, out: absOut, seed, pitch, durationScale })
+  return {
+    ...meta,
+    provider: 'local-sfx',
+    model: 'wonderbox-sfx-synth-v1',
+    file: meta.file,
+    absFile: meta.file,
+  }
+}
+
+function inferRatioFromSize(size = '', ratio = '') {
+  if (ratio) return ratio
+  const m = String(size || '').match(/^(\d+)x(\d+)$/i)
+  if (!m) return '1:1'
+  const w = Number(m[1])
+  const h = Number(m[2])
+  if (!w || !h) return '1:1'
+  const r = w / h
+  if (Math.abs(r - 1) < 0.08) return '1:1'
+  if (Math.abs(r - 16 / 9) < 0.12) return '16:9'
+  if (Math.abs(r - 9 / 16) < 0.08) return '9:16'
+  if (Math.abs(r - 4 / 3) < 0.1) return '4:3'
+  if (Math.abs(r - 3 / 4) < 0.1) return '3:4'
+  return '1:1'
+}
+
+async function handleHealth(res) {
+  const pendingById = getPendingByAccount()
+  const [doubaoAll, ark] = await Promise.all([
+    getAllDoubaoStatuses({ pendingById }).catch((e) => ({
+      primaryStatus: { ok: false, cdpAlive: false, port: DOUBAO_CDP_PORT, error: String(e?.message || e) },
+      poolState: { ok: true, strategy: 'round-robin', lastAccountId: '', summary: { total: 0, enabled: 0, online: 0, loggedIn: 0, healthy: 0, coolingDown: 0, exhausted: 0, needsVerify: 0, loginRequired: 0, totalPending: 0 }, accounts: [] },
+      imageReady: false,
+      readyCount: 0,
+      imageRecoveryHint: String(e?.message || e),
+    })),
+    Promise.resolve(getArkStatus()),
+  ])
+  const doubao = doubaoAll.primaryStatus
+  const imageReady = Boolean(doubaoAll.imageReady)
+  const imageRecoveryHint = doubaoAll.imageRecoveryHint || null
+  sendJson(res, 200, {
+    ok: true,
+    service: 'wishbox-doubao-media-api',
+    endpoint: `http://${HOST}:${PORT}`,
+    imageReady,
+    imageRecoveryHint,
+    defaults: {
+      imageProvider: 'doubao-cdp',
+      audioProvider: ark.configured ? 'ark' : 'local-sfx',
+      speechProvider: ark.voiceTtsConfigured ? 'tts2' : (ark.configured ? 'ark' : 'none'),
+    },
+    providers: {
+      doubaoCdp: doubao,
+      doubaoAccounts: doubaoAll.poolState,
+      volcengineArk: ark,
+      localSfx: { ok: true, presets: listSfxPresets().length, engine: 'native-js' },
+      voicePresets: Object.keys(VOICE_PRESETS).length,
+    },
+    queue: { doubaoPending: getTotalDoubaoPending(), byAccount: pendingById },
+    stats,
+  })
+}
+
+function handleModels(res) {
+  const now = Math.floor(Date.now() / 1000)
+  const ark = getArkStatus()
+  const models = [
+    { id: 'doubao-seedream-5-5', object: 'model', created: now, owned_by: `doubao-cdp (isolated silent desktop port ${DOUBAO_CDP_PORT})`, type: 'image' },
+    { id: 'doubao-seed-audio-1-5-261128', object: 'model', created: now, owned_by: 'volcengine-ark', type: 'audio+speech' },
+    { id: 'doubao-seed-tts-3.0', object: 'model', created: now, owned_by: 'volcengine-openspeech', type: 'speech' },
+    { id: 'seed-tts-2.0', object: 'model', created: now, owned_by: 'volcengine-openspeech', type: 'speech' },
+    { id: 'wonderbox-sfx-synth-v1', object: 'model', created: now, owned_by: 'local-sfx', type: 'audio' },
+  ]
+  if (ark.imageEnabled) {
+    models.splice(1, 0, { id: 'doubao-seedream-5-5-261028', object: 'model', created: now, owned_by: 'volcengine-ark', type: 'image' })
+  }
+  sendJson(res, 200, { object: 'list', data: models })
+}
+
+function handleDashboard(res) {
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>豆包本地媒体 API 网关 (127.0.0.1:${PORT})</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family:"Microsoft YaHei UI",system-ui,sans-serif; background:#11131d; color:#eef0f8; padding:28px; }
+  .wrap { max-width:860px; margin:0 auto; }
+  h1 { margin:0 0 6px; font-size:22px; color:#f6d9ff; }
+  .sub { color:#9aa3bd; font-size:13px; margin-bottom:20px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:14px; }
+  .card { background:#1a1e2e; border:1px solid #2b324a; border-radius:12px; padding:16px; }
+  .card h3 { margin:0 0 8px; font-size:14px; color:#c8d0ea; }
+  .badge { display:inline-block; padding:3px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+  .ok { background:#163b2a; color:#6ee7b7; border:1px solid #236446; }
+  .bad { background:#451a22; color:#fda4af; border:1px solid #7f1d2d; }
+  .kv { font-size:12px; color:#a9b3cf; margin-top:8px; line-height:1.7; word-break:break-all; }
+  pre { background:#0d1018; border:1px solid #252c42; border-radius:10px; padding:14px; font-size:12px; overflow:auto; max-height:360px; color:#cfe0ff; }
+  button { background:#6d4aff; color:#fff; border:none; border-radius:8px; padding:8px 14px; cursor:pointer; font-size:13px; }
+  button:hover { background:#7d5eff; }
+  .bar { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <div>
+      <h1>豆包本地媒体 API 网关（纯后台静默版）</h1>
+      <div class="sub">Endpoint: http://${HOST}:${PORT} · 生图走独立隐藏桌面豆包工位 (CDP ${DOUBAO_CDP_PORT}，绝不打扰日常豆包) · 音频/语音走火山方舟 Seed-Audio-1.5</div>
+    </div>
+    <button onclick="load()">刷新状态</button>
+  </div>
+  <div class="grid" id="cards"></div>
+  <h3 style="margin:20px 0 8px;font-size:14px;color:#c8d0ea;">完整 /v1/health JSON</h3>
+  <pre id="raw">加载中...</pre>
+</div>
+<script>
+async function load() {
+  try {
+    const r = await fetch('/v1/health');
+    const d = await r.json();
+    const dp = d.providers?.doubaoCdp || {};
+    const da = d.providers?.doubaoAccounts || {};
+    const ds = da.summary || {};
+    const ak = d.providers?.volcengineArk || {};
+    const cards = [
+      { title:'豆包多账号生图池 (' + (ds.healthy ?? (dp.ready ? 1 : 0)) + '/' + (ds.total ?? 1) + ' 可用)', ok:!!d.imageReady, text: d.imageReady ? ('静默就绪 · ' + (da.strategy || 'round-robin')) : (ds.needsVerify > 0 ? '需手动验证' : (dp.ok ? '待登录' : '未启动')), kv:'在线/已登录: ' + (ds.online ?? (dp.ok?1:0)) + ' / ' + (ds.loggedIn ?? (dp.loggedIn?1:0)) + (ds.needsVerify ? (' · 待验证 ' + ds.needsVerify) : '') + '<br>模型: Seedream 5.5 (多号轮询 + 会话强绑定)' },
+      { title:'本地媒体网关 (HTTP ${PORT})', ok:!!d.ok, text:'运行中', kv:'排队: ' + (d.queue?.doubaoPending||0) + '<br>计数: 图 ' + (d.stats?.imagesOk||0) + ' / 音 ' + (d.stats?.audioOk||0) + ' / 语 ' + (d.stats?.speechOk||0) },
+      { title:'火山方舟音频/语音', ok:!!ak.configured, text: ak.configured ? ('已配置 · ' + (ak.keyPool?.healthy ?? 1) + '/' + (ak.keyPool?.total ?? 1) + ' 可用') : '未配置', kv:'模型: ' + (ak.audioModel||'-') + '<br>调度策略: ' + (ak.keyPool?.strategy || 'random') + ' (遇无额度自动切换)' }
+    ];
+    document.getElementById('cards').innerHTML = cards.map(c =>
+      '<div class="card"><h3>' + c.title + '</h3><span class="badge ' + (c.ok?'ok':'bad') + '">' + c.text + '</span><div class="kv">' + c.kv + '</div></div>'
+    ).join('');
+    document.getElementById('raw').textContent = JSON.stringify(d, null, 2);
+  } catch (e) {
+    document.getElementById('raw').textContent = '读取失败: ' + e;
+  }
+}
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>`
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+  res.end(html)
+}
+
+async function handleImageGeneration(req, res) {
+  const body = await readJsonBody(req)
+  const prompt = String(body.prompt || '').trim()
+  if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt is required' })
+
+  const providerReq = String(body.provider || 'auto').toLowerCase()
+  const arkStatus = getArkStatus()
+  const provider = providerReq === 'auto' ? 'doubao-cdp' : providerReq
+  if (provider === 'ark' && !arkStatus.imageEnabled) {
+    return sendJson(res, 400, {
+      ok: false,
+      error: `火山方舟云端生图未启用（默认走独立静默豆包工位 CDP ${DOUBAO_CDP_PORT} 免费生图）。请传 provider="doubao-cdp" 或省略 provider；如需云端生图请在「随心百宝 → 豆包媒体 → 方舟密钥池」开启开关。`,
+    })
+  }
+
+  const conversationId = String(body.conversation_id || body.conversationId || '').trim()
+  const accountId = String(body.account_id || body.accountId || '').trim()
+  const hasExplicitBg = typeof body.transparent === 'boolean' || (body.background !== undefined && String(body.background).trim() !== '')
+  const bgIntent = resolveTransparentIntent({
+    prompt,
+    transparent: typeof body.transparent === 'boolean' ? body.transparent : undefined,
+    background: body.background,
+  })
+  const transparent = conversationId && !hasExplicitBg ? undefined : bgIntent.transparent
+  const background = conversationId && !hasExplicitBg ? undefined : body.background
+  const size = String(body.size || '')
+  const ratio = conversationId && !size && !body.ratio ? '' : inferRatioFromSize(size, body.ratio || '')
+  const callerRoot = String(body.workspace_root || body.base_dir || '').trim()
+  const rawOut = body.output_path || body.out || ''
+  const out = rawOut ? resolveCallerPath(rawOut, callerRoot) : defaultOutPath('img', 'png')
+  const writeXml = body.urhox_srgb !== false
+  const rawRefs = Array.isArray(body.refs) ? body.refs : (Array.isArray(body.image_paths) ? body.image_paths : [])
+  const resolvedRawRefs = rawRefs.map((r) => (/^(https?:\/\/|data:)/i.test(String(r)) ? r : resolveCallerPath(r, callerRoot)))
+  let refs = resolvedRawRefs
+  if (resolvedRawRefs.length) {
+    try {
+      refs = prepareRefImagesForDoubao(resolvedRawRefs)
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, errorCode: 'REF_PREPARE_FAILED', error: `参考图预处理失败: ${String(e?.message || e)}` })
+    }
+  }
+  // 默认每次独立新对话，彻底杜绝豆包懒加载历史图错位与跨图参考污染；仅当显式 same_chat=true 或传 conversation_id 时复用
+  const useSameChat = body.same_chat === true
+  const useNewChat = conversationId ? false : (useSameChat ? false : (body.new_chat !== false))
+  const autoRetryOnRefDrop = body.auto_retry_ref_drop !== false
+
+  let result
+  if (provider === 'ark') {
+    result = await generateArkImage({ prompt, out, size: size || '1024x1024', transparent: Boolean(transparent), refs, model: body.model || '', writeXml })
+  } else if (provider === 'doubao-cdp' || provider === 'doubao') {
+    result = await runDoubaoImage({
+      prompt,
+      out,
+      ratio,
+      transparent,
+      background,
+      size,
+      refs,
+      timeout: Number(body.timeout_ms || 180000),
+      newChat: useNewChat,
+      sameChat: useSameChat,
+      conversationId,
+      accountId,
+      autoRetryOnRefDrop,
+      writeXml,
+      runInAccountQueue,
+      pendingById: getPendingByAccount(),
+      busyAccountIds: getBusyAccountIds(),
+    })
+  } else {
+    return sendJson(res, 400, { ok: false, error: `Unknown image provider: ${provider}` })
+  }
+
+  stats.imagesOk++
+  appendServerLog({
+    event: 'image_ok',
+    provider: result.provider,
+    model: result.model,
+    accountId: result.accountId || null,
+    accountLabel: result.accountLabel || '',
+    cdpPort: result.cdpPort || null,
+    seconds: result.seconds,
+    conversationId: result.conversationId || null,
+    file: result.absFile || result.file,
+    hasAlpha: Boolean(result.hasAlpha),
+  })
+  const item = {
+    file: result.file,
+    width: result.width,
+    height: result.height,
+    mode: result.mode,
+    hasAlpha: result.hasAlpha,
+    backgroundMode: result.backgroundMode,
+    transparentSource: result.transparentSource,
+  }
+  if (body.response_format === 'b64_json') item.b64_json = fs.readFileSync(result.absFile).toString('base64')
+  sendJson(res, 200, {
+    ok: true,
+    created: Math.floor(Date.now() / 1000),
+    provider: result.provider,
+    model: result.model,
+    accountId: result.accountId || null,
+    accountLabel: result.accountLabel || '',
+    cdpPort: result.cdpPort || null,
+    failoverCount: result.failoverCount || 0,
+    seconds: result.seconds,
+    conversationId: result.conversationId || null,
+    conversationTitle: result.conversationTitle || '',
+    assistantReply: result.assistantReply || '',
+    followUp: result.followUp || null,
+    turnCount: result.turnCount || 1,
+    autoRecovered: Boolean(result.autoRecovered),
+    canContinue: Boolean(result.conversationId),
+    data: [item],
+    meta: result,
+  })
+}
+
+async function handleDoubaoContinue(req, res) {
+  const body = await readJsonBody(req)
+  const conversationId = String(body.conversation_id || body.conversationId || '').trim()
+  const accountId = String(body.account_id || body.accountId || '').trim()
+  const prompt = String(body.prompt || body.message || '').trim()
+  if (!conversationId) return sendJson(res, 400, { ok: false, errorCode: 'MISSING_CONVERSATION_ID', error: 'conversation_id is required' })
+  if (!prompt) return sendJson(res, 400, { ok: false, errorCode: 'MISSING_PROMPT', error: 'prompt is required' })
+
+  const expectImage = body.expect_image !== false
+  const callerRoot = String(body.workspace_root || body.base_dir || '').trim()
+  const rawOut = body.output_path || body.out || ''
+  const out = rawOut ? resolveCallerPath(rawOut, callerRoot) : (expectImage ? defaultOutPath('cont', 'png') : '')
+  const size = String(body.size || '')
+  const ratio = size || body.ratio ? inferRatioFromSize(size, body.ratio || '') : ''
+  const writeXml = body.urhox_srgb === true
+  const rawRefs = Array.isArray(body.refs) ? body.refs : (Array.isArray(body.image_paths) ? body.image_paths : [])
+  const resolvedRawRefs = rawRefs.map((r) => (/^(https?:\/\/|data:)/i.test(String(r)) ? r : resolveCallerPath(r, callerRoot)))
+  let refs = resolvedRawRefs
+  if (resolvedRawRefs.length) {
+    try {
+      refs = prepareRefImagesForDoubao(resolvedRawRefs)
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, errorCode: 'REF_PREPARE_FAILED', error: `参考图预处理失败: ${String(e?.message || e)}` })
+    }
+  }
+
+  const result = await continueDoubaoConversation({
+    conversationId,
+    accountId,
+    prompt,
+    out,
+    expectImage,
+    ratio,
+    transparent: typeof body.transparent === 'boolean' ? body.transparent : undefined,
+    background: body.background,
+    size,
+    refs,
+    timeout: Number(body.timeout_ms || 180000),
+    autoRetryOnRefDrop: body.auto_retry_ref_drop !== false,
+    writeXml,
+    runInAccountQueue,
+    busyAccountIds: getBusyAccountIds(),
+  })
+
+  if (result.absFile) stats.imagesOk++
+  appendServerLog({
+    event: 'continue_ok',
+    accountId: result.accountId || null,
+    accountLabel: result.accountLabel || '',
+    cdpPort: result.cdpPort || null,
+    conversationId: result.conversationId || conversationId,
+    seconds: result.seconds,
+    file: result.absFile || result.file || '',
+  })
+  sendJson(res, 200, {
+    ok: true,
+    created: Math.floor(Date.now() / 1000),
+    ...result,
+    ...(result.absFile ? {
+      data: [{
+        file: result.file,
+        width: result.width,
+        height: result.height,
+        mode: result.mode,
+        hasAlpha: result.hasAlpha,
+        backgroundMode: result.backgroundMode,
+        transparentSource: result.transparentSource,
+      }],
+    } : {}),
+    meta: result,
+  })
+}
+
+async function handleDoubaoConversations(url, res) {
+  const limit = Number(url.searchParams.get('limit') || 30)
+  const accountId = String(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '').trim()
+  const includeLiveSidebar = url.searchParams.get('live') !== '0'
+  const result = await listDoubaoConversations({
+    limit,
+    includeLiveSidebar,
+    accountId,
+    busyAccountIds: getBusyAccountIds(),
+  })
+  sendJson(res, 200, result)
+}
+
+async function handleDoubaoConversationRead(url, res) {
+  const id = String(url.searchParams.get('id') || url.searchParams.get('conversation_id') || '').trim()
+  const accountId = String(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '').trim()
+  const lastTurns = Number(url.searchParams.get('turns') || 6)
+  const result = await readDoubaoConversation({
+    conversationId: id,
+    accountId,
+    lastTurns,
+    runInAccountQueue,
+    busyAccountIds: getBusyAccountIds(),
+  })
+  sendJson(res, 200, result)
+}
+
+async function handleAudioGeneration(req, res) {
+  const body = await readJsonBody(req)
+  const prompt = String(body.prompt || body.input || '').trim()
+  const preset = String(body.preset || '').trim()
+  if (!prompt && !preset) return sendJson(res, 400, { ok: false, error: 'prompt (or preset) is required' })
+
+  const kind = String(body.kind || body.type || 'auto').toLowerCase()
+  const arkStatus = getArkStatus()
+  const providerReq = String(body.provider || 'auto').toLowerCase()
+  const provider = providerReq === 'auto' ? (arkStatus.configured ? 'ark' : 'local-sfx') : providerReq
+
+  const fmt = String(body.output_format || body.format || 'ogg').toLowerCase().replace(/^\./, '')
+  const callerRoot = String(body.workspace_root || body.base_dir || '').trim()
+  const rawOut = body.output_path || body.out || ''
+  const out = rawOut ? resolveCallerPath(rawOut, callerRoot) : defaultOutPath(kind === 'sfx' ? 'sfx' : 'bgm', fmt)
+
+  let result
+  if (provider === 'ark') {
+    result = await generateArkAudio({
+      prompt,
+      out,
+      kind,
+      durationSec: Number(body.duration_seconds || body.duration || 0),
+      instrumental: body.instrumental !== false,
+      model: body.model || '',
+      sampleRate: Number(body.sample_rate || 44100),
+      loudnessRate: Number(body.loudness_rate || 0),
+      pitchRate: Number(body.pitch_rate || 0),
+      speechRate: Number(body.speech_rate || 0),
+      watermark: Boolean(body.watermark),
+      lufs: body.lufs !== undefined ? Number(body.lufs) : null,
+      loopCrossfadeSec: Number(body.loop_crossfade || 0),
+      trimSec: Number(body.trim_seconds || 0),
+      timeoutMs: Number(body.timeout_ms || 180000),
+    })
+  } else if (provider === 'local-sfx' || provider === 'local') {
+    result = await runLocalSfx({ prompt, preset, out, seed: Number(body.seed || 42), pitch: Number(body.pitch || 1.0), durationScale: Number(body.duration_scale || 1.0) })
+  } else {
+    return sendJson(res, 400, { ok: false, error: `Unknown audio provider: ${provider}` })
+  }
+
+  stats.audioOk++
+  appendServerLog({
+    event: 'audio_ok',
+    provider: result.provider,
+    model: result.model,
+    seconds: result.seconds || 0,
+    durationSec: result.durationSec || 0,
+    file: result.absFile || result.file,
+  })
+  const item = { file: result.file, duration_seconds: result.durationSec, sample_rate: result.sampleRate, channels: result.channels, bytes: result.bytes }
+  if (body.response_format === 'b64_json') item.b64_json = fs.readFileSync(result.absFile).toString('base64')
+  sendJson(res, 200, { ok: true, created: Math.floor(Date.now() / 1000), provider: result.provider, model: result.model, seconds: result.seconds || 0, data: [item], meta: result })
+}
+
+async function handleSpeechGeneration(req, res) {
+  const body = await readJsonBody(req)
+  const text = String(body.input || body.text || body.prompt || '').trim()
+  if (!text) return sendJson(res, 400, { ok: false, error: 'input (or text) is required' })
+
+  const arkStatus = getArkStatus()
+  const providerReq = String(body.provider || 'auto').toLowerCase()
+  const provider = providerReq === 'auto'
+    ? (arkStatus.voiceTtsConfigured ? 'tts2' : 'ark')
+    : providerReq
+
+  const voice = String(body.voice || 'atelier_host')
+  const emotion = String(body.emotion || '')
+  const fmt = String(body.output_format || body.response_format_audio || 'ogg').toLowerCase().replace(/^\./, '')
+  const callerRoot = String(body.workspace_root || body.base_dir || '').trim()
+  const rawOut = body.output_path || body.out || ''
+  const out = rawOut ? resolveCallerPath(rawOut, callerRoot) : defaultOutPath(`vo_${voice}`, fmt)
+  const lufs = body.lufs !== undefined ? Number(body.lufs) : -12
+
+  let result
+  if (provider === 'tts3' || provider === 'tts2') {
+    result = await generateOpenSpeechTTS({
+      text,
+      out,
+      voice,
+      version: provider,
+      emotion,
+      speed: Number(body.speed || 1.0),
+      pitch: Number(body.pitch || 0),
+      lufs,
+      timeoutMs: Number(body.timeout_ms || 60000),
+    })
+  } else if (provider === 'ark') {
+    result = await generateArkSpeech({
+      text,
+      out,
+      voice,
+      emotion,
+      speechRate: Number(body.speech_rate || 0),
+      pitchRate: Number(body.pitch_rate || body.pitch || 0),
+      loudnessRate: Number(body.loudness_rate || 0),
+      lufs,
+      watermark: Boolean(body.watermark),
+      model: body.model || '',
+      timeoutMs: Number(body.timeout_ms || 120000),
+    })
+  } else {
+    return sendJson(res, 400, { ok: false, error: `Unknown speech provider: ${provider} (expected auto|ark|tts2|tts3)` })
+  }
+
+  stats.speechOk++
+  appendServerLog({
+    event: 'speech_ok',
+    provider: result.provider,
+    model: result.model,
+    voice: result.voicePreset,
+    seconds: result.seconds || 0,
+    durationSec: result.durationSec || 0,
+    file: result.absFile || result.file,
+  })
+  const item = {
+    file: result.file,
+    voice: result.voicePreset,
+    speaker_id: result.speakerId,
+    duration_seconds: result.durationSec,
+    sample_rate: result.sampleRate,
+    channels: result.channels,
+    bytes: result.bytes,
+  }
+  if (body.response_format === 'b64_json') item.b64_json = fs.readFileSync(result.absFile).toString('base64')
+  sendJson(res, 200, { ok: true, created: Math.floor(Date.now() / 1000), provider: result.provider, model: result.model, seconds: result.seconds || 0, data: [item], meta: result })
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type,Authorization',
+      })
+      res.end()
+      return
+    }
+    const url = new URL(req.url || '/', `http://${HOST}:${PORT}`)
+    if (req.method === 'GET' && url.pathname === '/') {
+      return handleDashboard(res)
+    }
+    if (req.method === 'GET' && (url.pathname === '/v1/health' || url.pathname === '/health')) {
+      return await handleHealth(res)
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/models') {
+      return handleModels(res)
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/audio/voices') {
+      return sendJson(res, 200, { ok: true, voices: VOICE_PRESETS })
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/sfx/presets') {
+      return sendJson(res, 200, { ok: true, presets: listSfxPresets() })
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/ark/keys') {
+      return sendJson(res, 200, getArkPoolPublicState())
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys') {
+      const body = await readJsonBody(req)
+      const items = Array.isArray(body.items) ? body.items : [{ label: body.label || '', apiKey: body.apiKey || body.key || '' }]
+      return sendJson(res, 200, addArkKeys(items))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys/update') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, updateArkKey({ id: body.id, label: body.label, enabled: body.enabled, apiKey: body.apiKey || body.key }))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys/delete') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, deleteArkKey(body.id))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys/strategy') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, setArkStrategy(body.strategy))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys/reset') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, resetArkKeyCooldown({ id: body.id || '', all: Boolean(body.all || !body.id) }))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys/test') {
+      const body = await readJsonBody(req)
+      const result = await testArkKeys({ id: body.id || '', all: Boolean(body.all || !body.id) })
+      return sendJson(res, 200, result)
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/doubao/accounts') {
+      const live = await getAllDoubaoStatuses({ pendingById: getPendingByAccount() })
+      return sendJson(res, 200, live.poolState)
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, addDoubaoAccount({ label: body.label || '', cdpPort: body.cdpPort ?? body.cdp_port, enabled: body.enabled !== false }))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/update') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, updateDoubaoAccount({ id: body.id, label: body.label, enabled: body.enabled, cdpPort: body.cdpPort ?? body.cdp_port }))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/delete') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, deleteDoubaoAccount(body.id))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/strategy') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, setAccountPoolStrategy(body.strategy))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/reset') {
+      const body = await readJsonBody(req)
+      return sendJson(res, 200, resetAccountCooldown({ id: body.id || '', all: Boolean(body.all || !body.id) }))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/images/generations') {
+      return await handleImageGeneration(req, res)
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/continue') {
+      return await handleDoubaoContinue(req, res)
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/doubao/conversations') {
+      return await handleDoubaoConversations(url, res)
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/doubao/conversation') {
+      return await handleDoubaoConversationRead(url, res)
+    }
+    if (req.method === 'POST' && (url.pathname === '/v1/audio/generations' || url.pathname === '/v1/audio/music' || url.pathname === '/v1/audio/sfx')) {
+      return await handleAudioGeneration(req, res)
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/audio/speech') {
+      return await handleSpeechGeneration(req, res)
+    }
+    sendJson(res, 404, { ok: false, error: `Route not found: ${req.method} ${url.pathname}` })
+  } catch (e) {
+    stats.errors++
+    const structured = e?.structured && typeof e.structured === 'object' ? e.structured : null
+    appendServerLog({
+      event: 'error',
+      method: req.method,
+      url: req.url,
+      errorCode: structured?.errorCode,
+      accountId: structured?.accountId || null,
+      accountLabel: structured?.accountLabel || '',
+      cdpPort: structured?.cdpPort || null,
+      conversationId: structured?.conversationId,
+      error: String(e?.message || e),
+    })
+    const httpStatus = structured && [
+      'REF_IMAGE_NOT_RECEIVED',
+      'POLICY_REFUSED',
+      'NEEDS_CLARIFICATION',
+      'TEXT_ONLY_REPLY',
+      'QUOTA_EXHAUSTED',
+      'RATE_LIMITED',
+      'VERIFICATION_REQUIRED',
+      'LOGIN_REQUIRED',
+      'CONVERSATION_NOT_FOUND',
+      'CONVERSATION_OWNER_UNKNOWN',
+      'ACCOUNT_NOT_FOUND',
+      'ACCOUNT_MISMATCH',
+      'BOUND_ACCOUNT_NOT_FOUND',
+      'BOUND_ACCOUNT_DISABLED',
+      'BOUND_ACCOUNT_OFFLINE',
+      'NO_ENABLED_ACCOUNTS',
+      'ALL_ACCOUNTS_UNAVAILABLE',
+      'UPLOAD_REJECTED',
+    ].includes(structured.errorCode) ? 422 : 500
+    sendJson(res, httpStatus, structured || { ok: false, error: String(e?.message || e) })
+  }
+})
+
+process.on('unhandledRejection', (err) => {
+  appendServerLog({ event: 'unhandledRejection', error: String(err?.stack || err) })
+})
+process.on('uncaughtException', (err) => {
+  appendServerLog({ event: 'uncaughtException', error: String(err?.stack || err) })
+})
+
+server.listen(PORT, HOST, () => {
+  const readyInfo = {
+    event: 'media_api_ready',
+    pid: process.pid,
+    url: `http://${HOST}:${PORT}`,
+    endpoints: ['/', '/v1/health', '/v1/models', '/v1/audio/voices', '/v1/images/generations', '/v1/doubao/continue', '/v1/doubao/conversations', '/v1/doubao/conversation', '/v1/audio/generations', '/v1/audio/speech'],
+    ark: getArkStatus(),
+    doubaoCdpPort: DOUBAO_CDP_PORT,
+  }
+  appendServerLog(readyInfo)
+  console.log(JSON.stringify(readyInfo))
+})

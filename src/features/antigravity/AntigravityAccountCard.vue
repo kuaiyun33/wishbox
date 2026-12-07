@@ -1,15 +1,23 @@
 <script setup lang="ts">
-import { VuiButton as Button, VuiTag as Tag, VuiTooltip as Tooltip } from "vueui";
+import {
+  VuiButton as Button,
+  VuiTag as Tag,
+  VuiTooltip as Tooltip,
+  VuiTypographyParagraph as TypographyParagraph,
+  type TypographyEllipsis,
+} from "vueui";
 import { Dropdown, Doption, Message, Progress } from "../shared/account-controls";
 import { ExternalLink } from "@lucide/vue";
 import { computed } from "vue";
+import MemberIcon from "../../components/MemberIcon.vue";
+import ResetTimeBadge from "../shared/ResetTimeBadge.vue";
 import type { AntigravityAccountView } from "../../types/antigravity";
 import {
   formatAccountCredits,
   formatDateTimeFull,
-  formatResetDetailed,
   formatTokenHealth,
   formatUnixSecondsDetailed,
+  formatUnixSecondsShort,
   getModelQuotaItems,
   getQuotaPoolItems,
   getQuotaTone,
@@ -57,6 +65,9 @@ const stateDisplay = computed<{ label: string; color?: string }>(() => {
   return { label: "可用", color: "green" };
 });
 
+/** 卡片错误提示默认折叠为 2 行，超出时通过 VueUI 排版组件提供展开/收起。 */
+const ERROR_ELLIPSIS: TypographyEllipsis = { rows: 2, expandable: true };
+
 const errorSummary = computed(() => {
   const qErr = props.account.quotaError;
   if (qErr?.validationUrl) return "需要完成 Google 网页验证以恢复配额查询";
@@ -66,28 +77,33 @@ const errorSummary = computed(() => {
   return null;
 });
 
+const isAbnormal = computed(
+  () =>
+    Boolean(props.account.quota?.isForbidden) ||
+    needsReauth.value ||
+    Boolean(props.account.quotaError?.message) ||
+    Boolean(props.account.disabledReason) ||
+    tokenHealth.value.expired,
+);
+
 const poolRows = computed(() =>
   pools.value.map((pool) => ({
     ...pool,
     tone: getQuotaTone(pool.percentage, pool.blockedByWeekly, props.lowThreshold),
-    reset: formatResetDetailed(
-      pool.resetTime,
-      props.nowMs,
-      pool.percentage,
-      pool.blockedByWeekly,
-    ),
   })),
 );
 
 const probedLabel = computed(() => {
-  const ts = props.account.quota?.lastUpdated;
-  if (!ts) return "尚未探测";
-  return `探测 ${formatUnixSecondsDetailed(ts, props.nowMs)}`;
+  const short = formatUnixSecondsShort(props.account.quota?.lastUpdated, props.nowMs);
+  return short ? `探测：${short}` : "尚未探测";
 });
 
 const probedFullTitle = computed(() => {
   const ts = props.account.quota?.lastUpdated;
-  return ts ? `上次探测：${formatDateTimeFull(ts)}` : "尚未探测配额";
+  if (!ts) return "尚未探测配额";
+  const detailed = formatUnixSecondsDetailed(ts, props.nowMs);
+  const relative = detailed.includes(" · ") ? `（${detailed.split(" · ")[1]}）` : "";
+  return `上次探测：${formatDateTimeFull(ts)}${relative}`;
 });
 
 function progressColor(tone: "high" | "medium" | "low"): string {
@@ -108,10 +124,21 @@ async function copyEmail(): Promise<void> {
 function handleSwitchSelect(value: string | number | Record<string, unknown> | undefined): void {
   emit("switch", value !== "silent");
 }
+
+function handleCardClick(event: MouseEvent): void {
+  if (window.getSelection()?.toString().trim()) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("button, a, input, [role='button']")) return;
+  emit("quotaDetail");
+}
 </script>
 
 <template>
-  <article class="ag-card">
+  <article
+    class="ag-card"
+    :class="{ 'is-abnormal': isAbnormal }"
+    @click="handleCardClick"
+  >
     <div class="ag-card__head">
       <div class="ag-card__identity">
         <strong :title="displayTitle">{{ displayTitle }}</strong>
@@ -133,7 +160,10 @@ function handleSwitchSelect(value: string | number | Record<string, unknown> | u
       </div>
       <div class="ag-card__badges">
         <Tag v-if="isCurrent" color="green" size="small">当前</Tag>
-        <Tag size="small">{{ tierBadge.label }}</Tag>
+        <Tag size="small" :color="tierBadge.color" data-testid="ag-tier-badge">
+          <template #icon><MemberIcon /></template>
+          {{ tierBadge.label }}
+        </Tag>
       </div>
     </div>
 
@@ -145,12 +175,19 @@ function handleSwitchSelect(value: string | number | Record<string, unknown> | u
     </div>
 
     <div v-if="errorSummary" class="ag-card__error">
-      <span>{{ errorSummary }}</span>
+      <TypographyParagraph
+        :key="errorSummary"
+        type="danger"
+        class="ag-card__error-text"
+        :ellipsis="ERROR_ELLIPSIS"
+      >
+        {{ errorSummary }}
+      </TypographyParagraph>
       <button
         v-if="account.quotaError?.validationUrl"
         type="button"
         class="ag-card__error-link"
-        @click="emit('openValidation', account.quotaError!.validationUrl!)"
+        @click.stop="emit('openValidation', account.quotaError!.validationUrl!)"
       >
         <ExternalLink :size="12" />
         去验证
@@ -165,10 +202,13 @@ function handleSwitchSelect(value: string | number | Record<string, unknown> | u
           <strong :class="`is-${pool.tone}`">
             {{ pool.blockedByWeekly ? "周尽" : `${pool.percentage}%` }}
           </strong>
-          <Tooltip v-if="pool.reset.fullDateTime" :content="pool.reset.fullDateTime">
-            <small>{{ pool.reset.combined }}</small>
-          </Tooltip>
-          <small v-else>{{ pool.reset.combined }}</small>
+          <ResetTimeBadge
+            :reset-at="pool.resetTime"
+            :now-ms="nowMs"
+            :percentage="pool.percentage"
+            :blocked-by-weekly="pool.blockedByWeekly"
+            show-waiting-when-full
+          />
         </div>
         <Progress
           size="small"

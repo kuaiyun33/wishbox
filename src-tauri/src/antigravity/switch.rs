@@ -204,18 +204,15 @@ fn read_state_db_refresh_token(path: &Path) -> Result<Option<String>, String> {
     ))
 }
 
-/// 从本机 Antigravity 客户端（Keychain / 桌面回退文件 / state.vscdb）读取 refresh_token
+/// 从本机 Antigravity 客户端（优先读取本地回退文件与 state.vscdb，缺失时再回退 Keychain）读取 refresh_token
 pub fn read_local_antigravity_refresh_token() -> Result<String, String> {
-    if let Ok(Some(rt)) = read_keychain_refresh_token() {
-        if !rt.trim().is_empty() {
-            return Ok(rt);
-        }
-    }
     let fallback = home_dir()?.join(".gemini").join(DESKTOP_FALLBACK_FILE);
     if fallback.is_file() {
         if let Ok(raw) = fs::read_to_string(&fallback) {
             if let Ok(rt) = parse_refresh_token_from_secret(&raw) {
-                return Ok(rt);
+                if !rt.trim().is_empty() {
+                    return Ok(rt);
+                }
             }
         }
     }
@@ -224,6 +221,11 @@ pub fn read_local_antigravity_refresh_token() -> Result<String, String> {
             if !rt.trim().is_empty() {
                 return Ok(rt);
             }
+        }
+    }
+    if let Ok(Some(rt)) = read_keychain_refresh_token() {
+        if !rt.trim().is_empty() {
+            return Ok(rt);
         }
     }
     Err(

@@ -14,35 +14,6 @@ use super::token_usage::types::{
 };
 use super::{oauth, quota, runtime, store, switch, token_usage};
 
-/// 返回 Google 登录的配置来源，不读回任何凭据到页面
-#[tauri::command]
-pub async fn antigravity_oauth_status() -> Result<super::oauth_client::GoogleOAuthStatus, String> {
-    tokio::task::spawn_blocking(super::oauth_client::GoogleOAuthClient::status)
-        .await
-        .map_err(|_| "读取 Google OAuth 设置失败".to_string())?
-}
-
-/// 保存用户自己的 Google OAuth 客户端到本机钥匙串。
-#[tauri::command]
-pub async fn antigravity_set_oauth_client(
-    client_id: String,
-    client_secret: String,
-) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        super::oauth_client::GoogleOAuthClient::save(&client_id, &client_secret)
-    })
-    .await
-    .map_err(|_| "保存 Google OAuth 设置失败".to_string())?
-}
-
-/// 移除本应用保存的客户端配置，不删除 Google 账号。
-#[tauri::command]
-pub async fn antigravity_clear_oauth_client() -> Result<(), String> {
-    tokio::task::spawn_blocking(super::oauth_client::GoogleOAuthClient::clear)
-        .await
-        .map_err(|_| "移除 Google OAuth 设置失败".to_string())?
-}
-
 // ==================== 账号总览命令 ====================
 
 /// 加载 Antigravity 账号列表、当前激活 ID、设置、操作记录及可导入来源

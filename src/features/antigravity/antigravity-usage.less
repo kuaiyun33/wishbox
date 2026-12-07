@@ -166,6 +166,19 @@
   white-space: nowrap;
 }
 
+.agu-k-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--app-accent-text);
+  font: inherit;
+  cursor: pointer;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
 /* ---------- 通用面板容器 ---------- */
 
 .agu-panel {
@@ -451,6 +464,7 @@
 .agu-bar-row {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 5px;
   width: 100%;
   padding: 6px 8px;
@@ -495,19 +509,6 @@
     font-style: normal;
     font-size: 11px;
     color: var(--app-text-3);
-  }
-}
-
-.agu-bar-row__track {
-  height: 4px;
-  overflow: hidden;
-  background: var(--app-fill-strong);
-  border-radius: var(--app-radius-pill);
-
-  > div {
-    height: 100%;
-    background: var(--app-accent);
-    border-radius: var(--app-radius-pill);
   }
 }
 

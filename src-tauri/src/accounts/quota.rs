@@ -1,6 +1,6 @@
 use super::*;
 
-const RESET_MIN_REMAINING_PERCENT: u32 = 10;
+const RESET_REMAINING_THRESHOLD_PERCENT: u32 = 10;
 const CODEX_WINDOWS: [(&str, &str); 2] = [
     ("primary_window", "primary"),
     ("secondary_window", "secondary"),
@@ -22,17 +22,17 @@ fn reset_lowest_remaining_percent(body: &Value) -> Option<u32> {
     lowest
 }
 
-/// 前端禁用提示和原生命令提交校验共享同一防误操作规则
+/// 前端禁用提示和原生命令提交校验共享同一防误操作规则（仅最低剩余额度低于 10% 时允许重置）
 pub(crate) fn usage_reset_safety(usage: &UsageStats) -> UsageResetSafety {
-    let threshold_percent = RESET_MIN_REMAINING_PERCENT;
+    let threshold_percent = RESET_REMAINING_THRESHOLD_PERCENT;
     let lowest_remaining_percent = usage.reset_lowest_remaining_percent;
     let blocked_reason = if usage.available_reset_count.unwrap_or_default() <= 0 {
         Some("没有可用的额度重置券".to_string())
     } else {
         match lowest_remaining_percent {
             None => Some("无法确认当前剩余额度，请先探测额度".to_string()),
-            Some(remaining) if remaining < threshold_percent => Some(format!(
-                "最低剩余额度为 {remaining}%，低于 {threshold_percent}%，不能使用重置券"
+            Some(remaining) if remaining >= threshold_percent => Some(format!(
+                "最低剩余额度为 {remaining}%，未低于 {threshold_percent}%，不能使用重置券"
             )),
             Some(_) => None,
         }
@@ -50,14 +50,16 @@ mod reset_safety_tests {
     use serde_json::json;
 
     #[test]
-    fn reset_credit_requires_at_least_ten_percent_and_a_known_credit() {
+    fn reset_credit_requires_below_ten_percent_and_a_known_credit() {
         for (remaining, credits, allowed) in [
-            (Some(9), Some(1), false),
-            (Some(10), Some(1), true),
-            (Some(11), Some(1), true),
+            (Some(0), Some(1), true),
+            (Some(9), Some(1), true),
+            (Some(10), Some(1), false),
+            (Some(11), Some(1), false),
             (None, Some(1), false),
-            (Some(10), None, false),
-            (Some(10), Some(0), false),
+            (Some(0), None, false),
+            (Some(0), Some(0), false),
+            (Some(9), Some(0), false),
         ] {
             let usage = UsageStats {
                 available_reset_count: credits,
@@ -70,6 +72,16 @@ mod reset_safety_tests {
                 "remaining={remaining:?}, credits={credits:?}",
             );
         }
+
+        let blocked = usage_reset_safety(&UsageStats {
+            available_reset_count: Some(1),
+            reset_lowest_remaining_percent: Some(10),
+            ..UsageStats::default()
+        });
+        assert_eq!(
+            blocked.blocked_reason.as_deref(),
+            Some("最低剩余额度为 10%，未低于 10%，不能使用重置券"),
+        );
     }
 
     #[test]

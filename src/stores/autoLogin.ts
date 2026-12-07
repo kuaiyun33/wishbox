@@ -1,0 +1,211 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { acceptHMRUpdate, defineStore } from "pinia";
+import { ref, shallowRef } from "vue";
+import type {
+  AutoLoginBatchResult,
+  AutoLoginSettings,
+  AutoLoginSettingsPatch,
+  AutoLoginState,
+  PendingEmailRequest,
+  SavedLoginRow,
+} from "../types/autoLogin";
+
+export const DEFAULT_AUTO_LOGIN_SETTINGS: AutoLoginSettings = {
+  autoReauth: true,
+  concurrency: 2,
+  cooldownMinutes: 30,
+  retryLimit: 5,
+  joinApiPool: true,
+};
+
+function createEmptyState(): AutoLoginState {
+  return {
+    running: false,
+    settings: { ...DEFAULT_AUTO_LOGIN_SETTINGS },
+    jobs: [],
+    pending: [],
+  };
+}
+
+/** 管理 Codex 自动登录队列、本机加密密钥串摘要与实时事件订阅 */
+export const useAutoLoginStore = defineStore("autoLogin", () => {
+  const state = shallowRef<AutoLoginState>(createEmptyState());
+  const saved = shallowRef<SavedLoginRow[]>([]);
+  const loaded = ref(false);
+  const loading = ref(false);
+  const error = ref("");
+  let stateUnlisten: UnlistenFn | null = null;
+  let pendingUnlisten: UnlistenFn | null = null;
+  let listenersStarted = false;
+  let lastSuccessCount = 0;
+
+  async function reload(silent = false): Promise<void> {
+    if (!silent) loading.value = true;
+    error.value = "";
+    try {
+      const [nextState, nextSaved] = await Promise.all([
+        invoke<AutoLoginState>("accounts_auto_login_state"),
+        invoke<SavedLoginRow[]>("accounts_auto_login_saved_list"),
+      ]);
+      state.value = nextState;
+      saved.value = nextSaved;
+      lastSuccessCount = nextState.jobs.filter((job) => job.status === "success").length;
+      loaded.value = true;
+    } catch (cause) {
+      error.value = cause instanceof Error ? cause.message : String(cause);
+      if (!silent) throw cause;
+    } finally {
+      if (!silent) loading.value = false;
+    }
+  }
+
+  async function reloadSaved(): Promise<void> {
+    saved.value = await invoke<SavedLoginRow[]>("accounts_auto_login_saved_list");
+  }
+
+  async function startBatch(
+    text: string,
+    save: boolean,
+    joinApiPool: boolean,
+  ): Promise<AutoLoginBatchResult> {
+    const result = await invoke<AutoLoginBatchResult>("accounts_auto_login_batch", {
+      text,
+      save,
+      joinApiPool,
+    });
+    await reload(true);
+    return result;
+  }
+
+  async function startSaved(email: string, joinApiPool?: boolean): Promise<AutoLoginState> {
+    const next = await invoke<AutoLoginState>("accounts_auto_login_start_saved", {
+      email,
+      joinApiPool: joinApiPool ?? null,
+    });
+    state.value = next;
+    return next;
+  }
+
+  async function reauth(email: string): Promise<AutoLoginState> {
+    const next = await invoke<AutoLoginState>("accounts_auto_login_reauth", { email });
+    state.value = next;
+    return next;
+  }
+
+  async function provideEmailCode(payload: {
+    email: string;
+    url?: string;
+    code?: string;
+  }): Promise<AutoLoginState> {
+    const next = await invoke<AutoLoginState>("accounts_auto_login_provide_code", {
+      email: payload.email,
+      url: payload.url?.trim() || null,
+      code: payload.code?.trim() || null,
+    });
+    state.value = next;
+    return next;
+  }
+
+  async function cancelAll(): Promise<AutoLoginState> {
+    const next = await invoke<AutoLoginState>("accounts_auto_login_cancel");
+    state.value = next;
+    return next;
+  }
+
+  async function removeSaved(email: string): Promise<SavedLoginRow[]> {
+    const next = await invoke<SavedLoginRow[]>("accounts_auto_login_remove", { email });
+    saved.value = next;
+    return next;
+  }
+
+  async function setSavedEnabled(email: string, enabled: boolean): Promise<SavedLoginRow[]> {
+    const next = await invoke<SavedLoginRow[]>("accounts_auto_login_set_enabled", {
+      email,
+      enabled,
+    });
+    saved.value = next;
+    return next;
+  }
+
+  async function saveSettings(patch: AutoLoginSettingsPatch): Promise<AutoLoginState> {
+    const next = await invoke<AutoLoginState>("accounts_auto_login_save_settings", {
+      settings: patch,
+    });
+    state.value = next;
+    return next;
+  }
+
+  async function readScreenshot(path: string): Promise<string> {
+    return invoke<string>("accounts_auto_login_read_screenshot", { path });
+  }
+
+  async function openScreenshot(path: string, reveal = false): Promise<void> {
+    await invoke<void>("accounts_auto_login_open_screenshot", { path, reveal });
+  }
+
+  async function openScreenshotsDir(): Promise<void> {
+    await invoke<void>("accounts_auto_login_open_screenshots_dir");
+  }
+
+  /** 启动全局事件监听，实时同步后端登录进度与验证码补录提示 */
+  async function ensureListening(
+    onPending?: (request: PendingEmailRequest) => void,
+  ): Promise<void> {
+    if (listenersStarted) return;
+    listenersStarted = true;
+    try {
+      stateUnlisten = await listen<AutoLoginState>("codex-auto-login://state", (event) => {
+        const next = event.payload;
+        state.value = next;
+        loaded.value = true;
+        const successCount = next.jobs.filter((job) => job.status === "success").length;
+        const failedCount = next.jobs.filter((job) => job.status === "failed").length;
+        if (successCount !== lastSuccessCount || failedCount > 0) {
+          lastSuccessCount = successCount;
+          void reloadSaved().catch(() => {});
+        }
+      });
+      pendingUnlisten = await listen<PendingEmailRequest>("codex-auto-login://pending", (event) => {
+        onPending?.(event.payload);
+      });
+    } catch {
+      listenersStarted = false;
+    }
+  }
+
+  function stopListening(): void {
+    stateUnlisten?.();
+    pendingUnlisten?.();
+    stateUnlisten = null;
+    pendingUnlisten = null;
+    listenersStarted = false;
+  }
+
+  return {
+    state,
+    saved,
+    loaded,
+    loading,
+    error,
+    reload,
+    reloadSaved,
+    startBatch,
+    startSaved,
+    reauth,
+    provideEmailCode,
+    cancelAll,
+    removeSaved,
+    setSavedEnabled,
+    saveSettings,
+    readScreenshot,
+    openScreenshot,
+    openScreenshotsDir,
+    ensureListening,
+    stopListening,
+  };
+});
+
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useAutoLoginStore, import.meta.hot));
+}

@@ -13,20 +13,28 @@ pub(crate) fn import_existing_profiles(app: AppHandle) -> Result<StoreView, Stri
     if original.profiles.is_empty() {
         return Err("原账号库没有已保存账号".into());
     }
-    let keychain_key = keyring::Entry::new("codex-account-switcher", KEYRING_USER)
+    // 优先使用原软件本地密钥文件，仅在缺失或无法解密时才回退读取旧系统钥匙串
+    let local_key = read_local_master_key_file(&source.join(LOCAL_KEY_FILE))
         .ok()
-        .and_then(|entry| entry.get_password().ok())
-        .and_then(|secret| decode_master_key(&secret));
-    let local_key = fs::read(source.join(LOCAL_KEY_FILE))
-        .ok()
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok());
+        .flatten();
+    let mut legacy_keychain_key: Option<Option<[u8; 32]>> = None;
     let mut decoded = Vec::new();
     for profile in &original.profiles {
-        let plaintext = [keychain_key.as_ref(), local_key.as_ref()]
-            .into_iter()
-            .flatten()
-            .find_map(|key| decrypt_secret(&profile.encrypted_auth_json, key).ok())
-            .ok_or("无法解密原账号库，请允许读取原软件钥匙串，或从原软件导出账号包")?;
+        let plaintext = local_key
+            .as_ref()
+            .and_then(|key| decrypt_secret(&profile.encrypted_auth_json, key).ok())
+            .or_else(|| {
+                let keychain_key = legacy_keychain_key.get_or_insert_with(|| {
+                    keyring::Entry::new("codex-account-switcher", KEYRING_USER)
+                        .ok()
+                        .and_then(|entry| entry.get_password().ok())
+                        .and_then(|secret| decode_master_key(&secret))
+                });
+                keychain_key
+                    .as_ref()
+                    .and_then(|key| decrypt_secret(&profile.encrypted_auth_json, key).ok())
+            })
+            .ok_or("无法解密原账号库，请确认原软件本地密钥可用、允许读取原软件钥匙串，或从原软件导出账号包")?;
         let json = std::str::from_utf8(&plaintext).map_err(|_| "原账号凭据编码无效")?;
         summarize_auth(json)?;
         decoded.push(plaintext);

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { VuiButton as Button, VuiEmpty as Empty, VuiInput as Input, VuiSelect as Select, VuiTooltip as Tooltip } from "vueui";
-import { Alert, Pagination, Skeleton, SkeletonLine } from "../shared/account-controls";
+import { Alert, Pagination, Progress, Skeleton, SkeletonLine } from "../shared/account-controls";
 import type { EChartsCoreOption } from "echarts/core";
 import {
   ArrowDown,
@@ -34,6 +34,7 @@ import "./antigravity-usage.less";
 
 const emit = defineEmits<{
   openSettings: [];
+  openPricing: [];
 }>();
 
 const store = useAntigravityStore();
@@ -304,7 +305,10 @@ watch(
             </span>
           </div>
           <span class="agu-k-sub">
-            按官方公开费率折算（仅供用量参考）
+            按全局模型单价折算 ·
+            <button type="button" class="agu-k-link" @click="emit('openPricing')">
+              管理单价
+            </button>
           </span>
         </article>
 
@@ -487,9 +491,12 @@ watch(
                     <em>{{ w.conversationCount }} 会话 · {{ formatUsd(w.estimatedCostUsd) }}</em>
                   </span>
                 </div>
-                <div class="agu-bar-row__track">
-                  <div :style="{ width: `${Math.min(100, w.sharePercent)}%` }" />
-                </div>
+                <Progress
+                  size="small"
+                  :percent="Math.min(100, Math.max(0, w.sharePercent)) / 100"
+                  :show-text="false"
+                  color="var(--app-accent)"
+                />
               </button>
             </div>
             <div v-else class="agu-empty-box">暂无工作区数据</div>
@@ -515,9 +522,12 @@ watch(
                     </em>
                   </span>
                 </div>
-                <div class="agu-bar-row__track">
-                  <div :style="{ width: `${Math.min(100, k.sharePercent)}%` }" />
-                </div>
+                <Progress
+                  size="small"
+                  :percent="Math.min(100, Math.max(0, k.sharePercent)) / 100"
+                  :show-text="false"
+                  color="var(--app-accent)"
+                />
               </button>
             </div>
             <div v-else class="agu-empty-box">暂无会话类型数据</div>

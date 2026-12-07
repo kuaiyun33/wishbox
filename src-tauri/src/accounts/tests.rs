@@ -182,6 +182,127 @@ mod upstream {
         assert_eq!(decode_master_key(&STANDARD.encode([1u8; 31])), None);
     }
 
+    #[test]
+    fn fresh_install_creates_local_master_key_without_touching_keychain() {
+        let dir = tempdir().unwrap();
+        let mut keychain_called = false;
+
+        let (key, origin) = load_or_create_master_key_in_dir(dir.path(), || {
+            keychain_called = true;
+            Some([9u8; 32])
+        })
+        .unwrap();
+
+        assert!(!keychain_called, "全新安装不得访问系统钥匙串");
+        assert_eq!(origin, MasterKeyOrigin::CreatedLocalFile);
+        let key_path = dir.path().join(LOCAL_KEY_FILE);
+        assert_eq!(fs::read(&key_path).unwrap(), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 二次加载直接读取本地文件，同样不触发钥匙串
+        let (reloaded, second_origin) = load_or_create_master_key_in_dir(dir.path(), || {
+            panic!("本地密钥文件已存在时不得访问系统钥匙串");
+        })
+        .unwrap();
+        assert_eq!(reloaded, key);
+        assert_eq!(second_origin, MasterKeyOrigin::LocalFile);
+    }
+
+    #[test]
+    fn existing_local_key_file_supports_raw_and_base64_without_keychain() {
+        let dir = tempdir().unwrap();
+        let expected = [0x42u8; 32];
+        write_text(
+            &dir.path().join(STORE_FILE),
+            r#"{"profiles":[{"encryptedAuthJson":{"v":1,"alg":"AES-256-GCM","nonce":"n","ciphertext":"c"}}]}"#,
+        );
+        write_text(
+            &dir.path().join(LOCAL_KEY_FILE),
+            &format!("{}\n", STANDARD.encode(expected)),
+        );
+
+        let (key, origin) = load_or_create_master_key_in_dir(dir.path(), || {
+            panic!("存在有效本地密钥文件时不得访问系统钥匙串");
+        })
+        .unwrap();
+        assert_eq!(key, expected);
+        assert_eq!(origin, MasterKeyOrigin::LocalFile);
+    }
+
+    #[test]
+    fn legacy_encrypted_store_migrates_key_from_keychain_once_then_uses_local_file() {
+        let dir = tempdir().unwrap();
+        let legacy_key = [0x5Au8; 32];
+        write_text(
+            &dir.path().join(STORE_FILE),
+            r#"{"profiles":[{"encryptedAuthJson":{"v":1,"alg":"AES-256-GCM","nonce":"n","ciphertext":"c"}}]}"#,
+        );
+
+        let mut keychain_calls = 0usize;
+        let (migrated, first_origin) = load_or_create_master_key_in_dir(dir.path(), || {
+            keychain_calls += 1;
+            Some(legacy_key)
+        })
+        .unwrap();
+        assert_eq!(keychain_calls, 1);
+        assert_eq!(migrated, legacy_key);
+        assert_eq!(first_origin, MasterKeyOrigin::MigratedFromLegacyKeychain);
+        assert_eq!(fs::read(dir.path().join(LOCAL_KEY_FILE)).unwrap(), legacy_key);
+
+        // 模拟后续重启或重装：直接从 local-profile.key 读取，不再访问系统钥匙串
+        let (reloaded, second_origin) = load_or_create_master_key_in_dir(dir.path(), || {
+            panic!("迁移落盘后不得再次访问系统钥匙串");
+        })
+        .unwrap();
+        assert_eq!(reloaded, legacy_key);
+        assert_eq!(second_origin, MasterKeyOrigin::LocalFile);
+    }
+
+    #[test]
+    fn legacy_auto_login_sqlite_or_recovery_triggers_migration_and_blocks_overwrite() {
+        let dir = tempdir().unwrap();
+        let legacy_key = [0x3Cu8; 32];
+        let db_path = dir.path().join(auto_login::SECRETS_DB_FILE);
+        let secrets_store = auto_login::secrets::LoginSecretsStore::open(&db_path, legacy_key).unwrap();
+        secrets_store
+            .upsert("demo@example.com----Pass#123----GEZDGNBVGY3TQOJQ", 1_700_000_000_000)
+            .unwrap();
+        drop(secrets_store);
+
+        assert!(data_dir_contains_encrypted_data(dir.path()));
+
+        // 旧钥匙串不可用时绝不生成新密钥覆盖，保护已有自动登录库
+        let err = load_or_create_master_key_in_dir(dir.path(), || None).unwrap_err();
+        assert_eq!(err, local_key_unavailable_message());
+        assert!(!dir.path().join(LOCAL_KEY_FILE).exists());
+
+        // 旧钥匙串可读时自动迁移落盘，随后能够正常解密自动登录记录
+        let (migrated, origin) =
+            load_or_create_master_key_in_dir(dir.path(), || Some(legacy_key)).unwrap();
+        assert_eq!(migrated, legacy_key);
+        assert_eq!(origin, MasterKeyOrigin::MigratedFromLegacyKeychain);
+        let reopened = auto_login::secrets::LoginSecretsStore::open(&db_path, migrated).unwrap();
+        assert_eq!(
+            reopened.get("demo@example.com").unwrap(),
+            "demo@example.com----Pass#123----GEZDGNBVGY3TQOJQ"
+        );
+
+        // 仅 recovery 文件含加密数据时同样拒绝静默新建密钥
+        let recovery_dir = tempdir().unwrap();
+        write_text(
+            &recovery_dir.path().join(STORE_RECOVERY_FILE),
+            r#"{"profiles":[{"encryptedAuthJson":{"v":1,"alg":"AES-256-GCM","nonce":"n","ciphertext":"c"}}]}"#,
+        );
+        assert!(data_dir_contains_encrypted_data(recovery_dir.path()));
+        assert!(load_or_create_master_key_in_dir(recovery_dir.path(), || None).is_err());
+        assert!(!recovery_dir.path().join(LOCAL_KEY_FILE).exists());
+    }
+
     fn bundle_payload_with_profile(
         codex_home: &Path,
         include_conversations: bool,

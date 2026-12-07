@@ -332,59 +332,105 @@ pub(crate) fn file_metadata_summary(path: &Path) -> String {
         .unwrap_or_else(|_| "exists=false".to_string())
 }
 
-/// A normal account deletion only changes the profile list.  A stale/default
-/// snapshot, on the other hand, clears profiles and every credential-bearing
-/// setting together.  Do not let a background worker overwrite real data with
-/// that shape of state.
-pub(crate) fn load_master_key(app: &AppHandle) -> Result<[u8; 32], String> {
-    let data_dir = app_data_dir(app)?;
+/// 主密钥来源，用于记录首次建库或旧钥匙串迁移日志
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MasterKeyOrigin {
+    LocalFile,
+    MigratedFromLegacyKeychain,
+    CreatedLocalFile,
+}
+
+/// 读取本地主密钥文件（优先识别 32 字节原始密钥，同时兼容 Base64 文本）
+pub(crate) fn read_local_master_key_file(key_path: &Path) -> Result<Option<[u8; 32]>, String> {
+    if !key_path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(key_path).map_err(display_err)?;
+    if bytes.len() == 32 {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        return Ok(Some(key));
+    }
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if let Some(key) = decode_master_key(text.trim()) {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
+/// 优先从本机私有密钥文件读取主密钥；仅当存在历史加密数据且本地密钥文件缺失时，
+/// 才从旧系统钥匙串一次性只读迁移并落盘，避免重新安装后反复弹出系统密码框。
+pub(crate) fn load_or_create_master_key_in_dir<F>(
+    data_dir: &Path,
+    read_legacy_keychain: F,
+) -> Result<([u8; 32], MasterKeyOrigin), String>
+where
+    F: FnOnce() -> Option<[u8; 32]>,
+{
     let key_path = data_dir.join(LOCAL_KEY_FILE);
-    let keyring_entry =
-        if cfg!(debug_assertions) && std::env::var_os("WISHBOX_ACCOUNTS_TEST_DIR").is_some() {
-            None
-        } else {
-            keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()
-        };
-
-    if let Some(entry) = keyring_entry.as_ref() {
-        if let Ok(secret) = entry.get_password() {
-            if let Some(key) = decode_master_key(&secret) {
-                return Ok(key);
-            }
-        }
+    if let Some(key) = read_local_master_key_file(&key_path)? {
+        return Ok((key, MasterKeyOrigin::LocalFile));
     }
 
-    // Older installations may have fallen back to a local key file when the
-    // system credential store was temporarily unavailable. Always try it
-    // before creating a new key, and promote it back into the keyring when
-    // possible.
-    if key_path.exists() {
-        let bytes = fs::read(&key_path).map_err(display_err)?;
-        if bytes.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&bytes);
-            if let Some(entry) = keyring_entry.as_ref() {
-                let _ = entry.set_password(&STANDARD.encode(key));
-            }
-            return Ok(key);
+    // 已有历史加密数据但本地密钥文件缺失时，绝不静默生成新密钥覆盖，
+    // 而是尝试从旧系统钥匙串一次性迁移并落盘到本地密钥文件。
+    if data_dir_contains_encrypted_data(data_dir) {
+        if let Some(legacy_key) = read_legacy_keychain() {
+            write_private_file_atomic(&key_path, &legacy_key).map_err(display_err)?;
+            return Ok((legacy_key, MasterKeyOrigin::MigratedFromLegacyKeychain));
         }
-    }
-
-    // Never silently replace a missing/inaccessible key when encrypted data
-    // already exists. Doing so makes every later decrypt fail with the opaque
-    // `aead::Error` and hides the real Keychain permission/recovery problem.
-    if store_contains_encrypted_data(&data_dir.join(STORE_FILE)) {
         return Err(local_key_unavailable_message().to_string());
     }
 
+    // 全新安装或本地无历史加密数据时，直接生成并落盘本地密钥，不访问也不写入系统钥匙串。
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
-    if let Some(entry) = keyring_entry.as_ref() {
-        if entry.set_password(&STANDARD.encode(key)).is_ok() {
-            return Ok(key);
+    write_private_file_atomic(&key_path, &key).map_err(display_err)?;
+    Ok((key, MasterKeyOrigin::CreatedLocalFile))
+}
+
+fn read_legacy_keychain_master_key() -> Option<[u8; 32]> {
+    if cfg!(debug_assertions) && std::env::var_os("WISHBOX_ACCOUNTS_TEST_DIR").is_some() {
+        return None;
+    }
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+        .ok()
+        .and_then(|entry| entry.get_password().ok())
+        .and_then(|secret| decode_master_key(&secret))
+}
+
+pub(crate) fn load_master_key(app: &AppHandle) -> Result<[u8; 32], String> {
+    let (data_dir, key, origin) = {
+        let _guard = MASTER_KEY_MUTEX.lock().map_err(display_err)?;
+        let data_dir = app_data_dir(app)?;
+        let (key, origin) =
+            load_or_create_master_key_in_dir(&data_dir, read_legacy_keychain_master_key)?;
+        (data_dir, key, origin)
+    };
+    match origin {
+        MasterKeyOrigin::LocalFile => {}
+        MasterKeyOrigin::MigratedFromLegacyKeychain => {
+            append_app_log(
+                app,
+                "info",
+                &format!(
+                    "已将历史主密钥从系统钥匙串迁移至本地密钥文件（{}），后续重启与重装不再依赖系统钥匙串",
+                    data_dir.join(LOCAL_KEY_FILE).display()
+                ),
+            );
+        }
+        MasterKeyOrigin::CreatedLocalFile => {
+            append_app_log(
+                app,
+                "info",
+                &format!(
+                    "已创建本地主密钥文件（{}），不使用系统钥匙串",
+                    data_dir.join(LOCAL_KEY_FILE).display()
+                ),
+            );
         }
     }
-    write_private_file(&key_path, &key).map_err(display_err)?;
     Ok(key)
 }
 
@@ -395,6 +441,27 @@ pub(crate) fn decode_master_key(secret: &str) -> Option<[u8; 32]> {
         key.copy_from_slice(&bytes);
         key
     })
+}
+
+/// 原子写入仅当前系统用户可读写的敏感文件，避免中断导致半截密钥文件
+pub(crate) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("secret");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        write_private_file(&tmp, bytes)?;
+        #[cfg(windows)]
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 写入仅当前系统用户可读写的敏感文件
@@ -426,6 +493,30 @@ pub(crate) fn store_contains_encrypted_data(path: &Path) -> bool {
     value_contains_encrypted_data(&value)
 }
 
+/// 判断自动登录 SQLite 库中是否已保存加密凭据记录
+pub(crate) fn auto_login_db_contains_encrypted_data(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return false;
+    };
+    conn.query_row("SELECT 1 FROM auto_login_accounts LIMIT 1", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .is_ok()
+}
+
+/// 判断数据目录中是否已有需要旧主密钥解密的历史加密数据
+pub(crate) fn data_dir_contains_encrypted_data(data_dir: &Path) -> bool {
+    store_contains_encrypted_data(&data_dir.join(STORE_FILE))
+        || store_contains_encrypted_data(&data_dir.join(STORE_RECOVERY_FILE))
+        || auto_login_db_contains_encrypted_data(&data_dir.join(auto_login::SECRETS_DB_FILE))
+}
+
 pub(crate) fn value_contains_encrypted_data(value: &Value) -> bool {
     match value {
         Value::Object(object) => {
@@ -441,22 +532,22 @@ pub(crate) fn value_contains_encrypted_data(value: &Value) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn local_key_unavailable_message() -> &'static str {
-    "无法读取本地存储密钥。请在 macOS 钥匙串中允许随心百宝访问“app.wishbox.desktop.codex-accounts / profiles”，然后重试；若该项已丢失，请使用迁移包恢复或重新登录账号。"
+    "无法读取本地存储密钥文件（local-profile.key）。若你是从旧版本升级，请最后一次在 macOS 钥匙串中允许随心百宝读取“app.wishbox.desktop.codex-accounts / profiles”以完成自动迁移；迁移完成后将不再使用系统钥匙串。若旧密钥已丢失，请使用迁移包恢复或重新登录账号。"
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn local_key_unavailable_message() -> &'static str {
-    "无法读取本地存储密钥。请检查系统凭据存储权限后重试；若密钥已丢失，请使用迁移包恢复或重置本机数据。"
+    "无法读取本地存储密钥文件（local-profile.key）。若你是从旧版本升级，请检查原系统凭据权限以完成自动迁移；若密钥已丢失，请使用迁移包恢复或重置本机数据。"
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn local_key_mismatch_message() -> &'static str {
-    "本地存储密钥与加密数据不匹配。请检查 macOS 钥匙串访问权限；若密钥已丢失，请重新登录账号或使用迁移包恢复。"
+    "本地存储密钥（local-profile.key）与加密数据不匹配。若密钥文件被替换或丢失，请还原原 local-profile.key、使用迁移包恢复或重新登录账号。"
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn local_key_mismatch_message() -> &'static str {
-    "本地存储密钥与加密数据不匹配。请检查系统凭据存储权限；若密钥已丢失，请重新登录账号或使用迁移包恢复。"
+    "本地存储密钥（local-profile.key）与加密数据不匹配。若密钥文件被替换或丢失，请还原原 local-profile.key、使用迁移包恢复或重新登录账号。"
 }
 
 pub(crate) fn encrypt_secret(plaintext: &[u8], key: &[u8; 32]) -> Result<SecretEnvelope, String> {

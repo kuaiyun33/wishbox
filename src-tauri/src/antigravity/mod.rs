@@ -3,7 +3,6 @@
 pub mod commands;
 pub mod models;
 pub mod oauth;
-mod oauth_client;
 pub mod protobuf;
 pub mod quota;
 pub mod runtime;

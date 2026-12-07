@@ -860,6 +860,8 @@ pub fn aggregate_dashboard(
         }
         total_steps = total_steps.saturating_add(item.step_count);
 
+        let mut conv_live_cost_usd = 0.0f64;
+        let mut conv_live_savings_usd = 0.0f64;
         for &(g, d_opt) in &matching_groups {
             let g_turns = g.exact_turn_count + g.estimated_turn_count;
             let (g_cost_usd, g_savings_usd) = if g.exact_turn_count > 0 {
@@ -867,6 +869,8 @@ pub fn aggregate_dashboard(
             } else {
                 (0.0, 0.0)
             };
+            conv_live_cost_usd += g_cost_usd;
+            conv_live_savings_usd += g_savings_usd;
             kpi_cost_usd += g_cost_usd;
             kpi_savings_usd += g_savings_usd;
             let m_agg = if let Some(existing) = model_aggs.get_mut(g.model_id.as_str()) {
@@ -937,6 +941,10 @@ pub fn aggregate_dashboard(
                 }
             }
         }
+
+        // 始终按当前全局模型价目实时回填单会话参考费与缓存节省，保证改价后无需重扫磁盘即刻生效
+        item.estimated_cost_usd = round_cost(conv_live_cost_usd);
+        item.cache_savings_usd = round_cost(conv_live_savings_usd);
 
         filtered_conversations.push(item);
     }

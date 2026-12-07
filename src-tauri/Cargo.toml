@@ -39,11 +39,11 @@ tokio = { version = "1", features = ["time", "sync", "macros", "rt-multi-thread"
 dirs = "7"
 regex = "1"
 libc = "0.2"
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "macos-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 base64 = "0.23.1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "multipart", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "brotli", "deflate", "gzip", "http2", "json", "rustls-tls", "multipart", "socks", "zstd"] }
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-app-kit = { version = "0.3.2", features = ["objc2-uniform-type-identifiers"] }

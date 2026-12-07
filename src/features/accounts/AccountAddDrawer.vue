@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { VuiButton as Button, VuiAccordion as Collapse, VuiAccordionItem as CollapseItem, VuiForm as Form, VuiFormItem as FormItem, VuiInput as Input, VuiInputPassword as InputPassword, VuiSelect as Select, VuiSpace as Space, VuiTabs as Tabs, VuiTabPanel as TabPane } from "vueui";
-import { Alert, Drawer } from "../shared/account-controls";
+import { VuiButton as Button, VuiAccordion as Collapse, VuiAccordionItem as CollapseItem, VuiForm as Form, VuiFormItem as FormItem, VuiInput as Input, VuiInputPassword as InputPassword, VuiSelect as Select, VuiSpace as Space, VuiSwitch as Switch, VuiTabs as Tabs, VuiTabPanel as TabPane } from "vueui";
+import { Alert, Drawer, Message } from "../shared/account-controls";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { defineAsyncComponent, reactive, ref, watch } from "vue";
@@ -15,23 +15,30 @@ const props = defineProps<{ controller: AccountsController }>();
 const visible = defineModel<boolean>("visible", { required: true });
 const tab = ref("oauth");
 const alias = ref(props.controller.reauthProfile?.alias || "");
-const jsonImportState = useAccountJsonImport(props.controller, alias, () => { visible.value = false; });
+const joinApi = ref(true);
+const jsonImportState = useAccountJsonImport(props.controller, alias, joinApi, () => { visible.value = false; });
 const { fileInput } = jsonImportState;
 const jsonImport = reactive(jsonImportState);
 const zenModel = ref<string>(OPENCODE_ZEN_FREE_MODELS[0].id);
 const api = reactive({ model: "", apiKey: "", alias: "", providerId: "", baseUrl: "", wireApi: "responses" });
-const login = reactive(useAccountLogin(props.controller, alias, () => { visible.value = false; }));
+const login = reactive(useAccountLogin(props.controller, alias, joinApi, () => { visible.value = false; }));
 const protocols = [{ value: "responses", label: "OpenAI Responses" }, { value: "chat_completions", label: "Chat Completions" }, { value: "anthropic_messages", label: "Anthropic Messages" }];
 
 async function add(kind: string): Promise<void> {
   const result = await props.controller.execute(async () => {
+    const before = props.controller.snapshotProfileVersions();
     if (kind === "import") await invoke("accounts_import_current_auth_as_profile", { alias: alias.value.trim() || null, codexHome: props.controller.store?.settings.codexHome || null });
     if (kind === "api") await invoke("accounts_add_api_profile", { ...api, alias: api.alias.trim() || api.model.trim() });
     if (kind === "switcher") await invoke("accounts_import_existing_profiles");
     await props.controller.reload();
-    return true;
-  }, "账号已保存");
-  if (result) visible.value = false;
+    const fallbackIds = kind === "import" && props.controller.currentId ? [props.controller.currentId] : [];
+    const joinedCount = joinApi.value ? await props.controller.appendImportedToApiPool(before, fallbackIds) : 0;
+    return { joinedCount };
+  });
+  if (result) {
+    Message.success(result.joinedCount > 0 ? `账号已保存，并自动加入 API 账号池（${result.joinedCount} 个）` : "账号已保存");
+    visible.value = false;
+  }
 }
 
 async function startCli(): Promise<void> {
@@ -60,6 +67,13 @@ watch(tab, () => { void login.cancel(); });
       <FormItem v-if="tab !== 'api'" label="账号别名"><Input v-model:value="alias" placeholder="留空时使用账号身份" /></FormItem>
       <template v-if="tab === 'oauth'">
         <p class="accounts-muted">在浏览器完成官方授权，成功后自动保存账号。使用无痕窗口时，选择“仅获取授权链接”后复制打开。</p>
+        <label class="accounts-join-api-bar">
+          <div>
+            <strong>导入 / 添加后自动加入 API</strong>
+            <small>完成后自动纳入 Codex 服务账号池参与调度</small>
+          </div>
+          <Switch v-model:checked="joinApi" aria-label="导入后自动加入 API" />
+        </label>
         <Alert v-if="login.session" type="info">{{ login.state === 'exchanging' ? '正在交换授权并保存账号' : `等待授权完成 · ${login.remaining} 秒` }}</Alert>
         <Alert v-if="login.error" type="error" class="accounts-block">{{ login.error }}</Alert>
         <template v-if="login.session">
@@ -78,17 +92,38 @@ watch(tab, () => { void login.cancel(); });
           <span class="accounts-muted">{{ jsonImport.fileName || '也可以直接粘贴下方 JSON' }}</span>
         </div>
         <FormItem label="账号 JSON"><CodeEditor v-model="jsonImport.text" language="json" label="账号 JSON" /></FormItem>
+        <label class="accounts-join-api-bar">
+          <div>
+            <strong>导入后自动加入 API</strong>
+            <small>开启后本次导入的账号将自动纳入 Codex 服务账号池</small>
+          </div>
+          <Switch v-model:checked="joinApi" aria-label="导入后自动加入 API" />
+        </label>
         <Button type="primary" :disabled="!jsonImport.text.trim() || controller.busy || jsonImport.reading" :loading="controller.busy" @click="jsonImport.importJson">导入账号</Button>
       </template>
       <template v-else-if="tab === 'api'">
         <div class="accounts-preset"><strong>OpenCode Zen 预设</strong><div class="accounts-inline"><Select v-model:value="zenModel" :options="OPENCODE_ZEN_FREE_MODELS.map(m => ({ value: m.id, label: m.name }))" /><Button @click="Object.assign(api, { model: zenModel, apiKey: 'public', alias: `OpenCode Zen / ${zenModel}`, baseUrl: OPENCODE_ZEN_BASE_URL, wireApi: 'chat_completions' })">应用预设</Button></div></div>
         <FormItem label="模型" required><Input v-model:value="api.model" placeholder="模型名称" /></FormItem><FormItem label="API Key" required><InputPassword v-model:value="api.apiKey" auto-complete="off" :show-generate="false" :max-length="4096" /></FormItem><FormItem label="账号别名"><Input v-model:value="api.alias" placeholder="留空时使用模型名" /></FormItem>
         <Collapse><CollapseItem title="高级设置" value="advanced"><FormItem label="Provider ID"><Input v-model:value="api.providerId" placeholder="留空自动生成" /></FormItem><FormItem label="Base URL"><Input v-model:value="api.baseUrl" placeholder="https://api.openai.com/v1" /></FormItem><FormItem label="协议"><Select v-model:value="api.wireApi" :options="protocols" /></FormItem></CollapseItem></Collapse>
+        <label class="accounts-join-api-bar">
+          <div>
+            <strong>添加后自动加入 API</strong>
+            <small>完成后自动纳入 Codex 服务账号池参与调度</small>
+          </div>
+          <Switch v-model:checked="joinApi" aria-label="添加后自动加入 API" />
+        </label>
         <Button type="primary" :disabled="!api.model.trim() || !api.apiKey.trim() || controller.busy" @click="add('api')">添加 API 账号</Button>
       </template>
       <template v-else>
         <p class="accounts-muted">导入当前 Codex 登录，或读取原 CodexSwitcher 已保存的账号。原软件数据保持不变。</p>
         <FormItem label="Codex 目录"><div class="accounts-inline"><Input :value="controller.store?.settings.codexHome || '~/.codex'" read-only /><Button @click="selectHome">选择目录</Button></div></FormItem>
+        <label class="accounts-join-api-bar">
+          <div>
+            <strong>导入后自动加入 API</strong>
+            <small>开启后导入的账号将自动纳入 Codex 服务账号池</small>
+          </div>
+          <Switch v-model:checked="joinApi" aria-label="导入后自动加入 API" />
+        </label>
         <Space wrap><Button type="primary" :disabled="controller.busy" @click="add('import')">导入当前登录</Button><Button :disabled="controller.busy" @click="add('switcher')">导入 CodexSwitcher 账号</Button></Space>
       </template>
     </Form>

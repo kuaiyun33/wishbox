@@ -333,28 +333,113 @@ const mock = () => {
   const cb = new Map();
   const listeners = new Map();
   const pendingNotices = [];
-  let googleOAuthConfigured = true;
-  let googleOAuthStatusGate = null;
+  const autoLoginState = {
+    running: false,
+    settings: {
+      autoReauth: true,
+      concurrency: 2,
+      cooldownMinutes: 30,
+      retryLimit: 5,
+      joinApiPool: true,
+    },
+    jobs: [],
+    pending: [],
+  };
+  let autoLoginSaved = [
+    {
+      email: "saved-demo@example.invalid",
+      profileId: "fixture-codex",
+      enabled: true,
+      hasPickupUrl: true,
+      createdAt: Date.now() - 86400000,
+      updatedAt: Date.now() - 3600000,
+      lastLoginAt: Date.now() - 3600000,
+      lastError: null,
+      errorCode: null,
+      failCount: 0,
+      nextAttemptAt: null,
+    },
+    {
+      email: "banned-saved@example.invalid",
+      profileId: null,
+      enabled: false,
+      hasPickupUrl: false,
+      createdAt: Date.now() - 86400000,
+      updatedAt: Date.now() - 1800000,
+      lastLoginAt: null,
+      lastError: "账号已被删除、封禁或停用：身份验证错误 你没有账户，因为该账户已被删除或停用。如果你认为这是错误，请通过我们的帮助中心 help.openai.com 联系我们。",
+      errorCode: "banned",
+      lastScreenshotPath: "/tmp/fixture-auto-login-banned.png",
+      failCount: 3,
+      nextAttemptAt: null,
+    },
+  ];
   window.__fixture = {
     calls: [],
     unknown: [],
-    setGoogleOAuthConfigured(value) {
-      googleOAuthConfigured = value;
+    triggerAutoLoginPending(email = "batch-need@example.invalid") {
+      const jobId = "job-pending-1";
+      const req = {
+        jobId,
+        email,
+        hasPickupUrl: false,
+        reason: "需要邮箱验证码",
+        requestedAt: Date.now(),
+      };
+      autoLoginState.running = true;
+      autoLoginState.pending = [req];
+      autoLoginState.jobs = [
+        ...autoLoginState.jobs.filter((j) => j.id !== jobId),
+        {
+          id: jobId,
+          email,
+          reason: "manual",
+          status: "pending",
+          phase: "email-code",
+          message: "需要邮箱验证码",
+          error: null,
+          errorCode: null,
+          account: null,
+          startedAt: Date.now(),
+          finishedAt: null,
+        },
+      ];
+      this.fire("codex-auto-login://state", structuredClone(autoLoginState));
+      this.fire("codex-auto-login://pending", structuredClone(req));
     },
-    holdGoogleOAuthStatus() {
-      googleOAuthStatusGate = Promise.withResolvers();
-    },
-    releaseGoogleOAuthStatus(fail = false) {
-      googleOAuthStatusGate.resolve(fail);
-      googleOAuthStatusGate = null;
-    },
-    setAntigravityAppInstalled(value) {
-      agStore.importSources.appInstalled = value;
-      this.fire("antigravity://accounts-updated", null);
+    triggerAutoLoginFailedWithScreenshot(email = "banned-demo@example.invalid") {
+      const jobId = "job-failed-shot-1";
+      const shotPath = "/tmp/fixture-auto-login-banned.png";
+      autoLoginState.running = false;
+      autoLoginState.jobs = [
+        ...autoLoginState.jobs.filter((j) => j.id !== jobId),
+        {
+          id: jobId,
+          email,
+          reason: "manual",
+          status: "failed",
+          phase: "failed",
+          message: "账号被封禁或停用",
+          error: "账号已被删除、封禁或停用（account_deactivated）：身份验证错误 你没有账户，因为该账户已被删除或停用。如果你认为这是错误，请通过我们的帮助中心 help.openai.com 联系我们。",
+          errorCode: "banned",
+          screenshotPath: shotPath,
+          diagnosticSummary: "error_code=account_deactivated · request_id=549c46f4-1700-48ee-870f-44afbe40f136",
+          account: null,
+          startedAt: Date.now() - 4000,
+          finishedAt: Date.now(),
+        },
+      ];
+      this.fire("codex-auto-login://state", structuredClone(autoLoginState));
     },
     postSnaptransNotice(message) {
       pendingNotices.push(message);
       this.fire("snaptrans://notice", null);
+    },
+    setAntigravityTier(tier) {
+      agProfile.quota = tier
+        ? { models: [], lastUpdated: now, isForbidden: false, subscriptionTier: tier, credits: [] }
+        : null;
+      this.fire("antigravity://accounts-updated", null);
     },
     setResetAllowance(remaining) {
       accountStore.profiles = accountStore.profiles.filter(item => item.id !== "fixture-reset");
@@ -376,7 +461,7 @@ const mock = () => {
             thresholdPercent: 10,
             lowestRemainingPercent: remaining,
             blockedReason: remaining === null ? "无法确认当前剩余额度，请先探测额度" :
-              remaining < 10 ? `最低剩余额度为 ${remaining}%，低于 10%，不能使用重置券` : null,
+              remaining >= 10 ? `最低剩余额度为 ${remaining}%，未低于 10%，不能使用重置券` : null,
           },
         });
       }
@@ -393,6 +478,178 @@ const mock = () => {
       for (const callback of listeners.get(name) || [])
         cb.get(callback)?.({ event: name, id: nextIds.get(callback), payload });
     },
+  };
+  const codexServiceEmptyUsage = {
+    requestCount: 0,
+    successCount: 0,
+    failureCount: 0,
+    totalLatencyMs: 0,
+    totalFirstResponseMs: 0,
+    firstResponseSamples: 0,
+    totalOutputGenerationMs: 0,
+    speedOutputTokens: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+    estimatedCostUsd: 0,
+  };
+  const codexServiceState = {
+    collection: {
+      enabled: false,
+      port: 1455,
+      apiKey: "sk-wb-mock-primary-key-0001",
+      apiKeys: [
+        {
+          id: "primary",
+          label: "默认密钥",
+          key: "sk-wb-mock-primary-key-0001",
+          inheritAccountPool: true,
+          accountPoolId: null,
+          accountIds: [],
+          priorityAccountIds: [],
+          modelPrefix: null,
+          allowedModels: [],
+          excludedModels: [],
+          maxReasoningEffort: null,
+          tokenLimit: null,
+          tokenUsed: 0,
+          enabled: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          lastUsedAt: null,
+        },
+      ],
+      accountPools: [],
+      accessScope: "localhost",
+      clientBaseUrlHost: "127.0.0.1",
+      upstreamProxyUrl: null,
+      routingStrategy: "auto",
+      customRoutingRules: [],
+      accountModelRules: [],
+      accountQuotaFloors: {},
+      accountSpeeds: {},
+      accountConcurrencyLimits: {},
+      modelAliases: [],
+      excludedModels: [],
+      modelPricingVersion: 1,
+      modelPricings: [],
+      debugLogs: false,
+      requestPayloadLogging: false,
+      immediateSseResponse: false,
+      maxConcurrentImageRequests: 1,
+      maxAccountConcurrency: 0,
+      accountConcurrencyWaitMs: 0,
+      sessionAffinity: true,
+      sessionAffinityTtlMs: 3600000,
+      maxRetryCredentials: 3,
+      maxRetryIntervalMs: 500,
+      timeouts: {
+        upstreamConnectTimeoutMs: 20000,
+        streamOpenTimeoutMs: 180000,
+        streamIdleTimeoutMs: 180000,
+        requestTimeoutMs: 600000,
+      },
+      activeTimeoutPresetId: "long_wait",
+      disableCooling: false,
+      restrictFreeAccounts: false,
+      accountIds: [],
+      pausedAccountIds: [],
+      desktopCapsuleEnabled: true,
+      logRetentionDays: 30,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    running: false,
+    activeConnections: 0,
+    baseUrl: "http://127.0.0.1:1455/v1",
+    lanBaseUrl: null,
+    modelIds: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"],
+    modelPricingPresets: [
+      { modelId: "gpt-5.4", inputUsdPerMillion: 2.5, outputUsdPerMillion: 15.0, cachedInputUsdPerMillion: 0.25 },
+    ],
+    lastError: null,
+    defaultProfile: {
+      codexHome: "/tmp/.codex",
+      attached: false,
+      configAttached: false,
+      authAttached: false,
+      modelProvider: null,
+      baseUrl: null,
+      expectedBaseUrl: "http://127.0.0.1:1455/v1",
+      hasBackup: false,
+      diagnostics: ["config.toml 当前未指向 Wishbox Codex 服务"],
+    },
+    quotaOverview: {
+      totalAccounts: 0,
+      availableAccounts: 0,
+      pausedAccounts: 0,
+      coolingAccounts: 0,
+      abnormalAccounts: 0,
+      fiveHourRemainingPercent: 86,
+      weeklyRemainingPercent: 72,
+      plans: [],
+    },
+    accountHealth: [],
+    desktopCapsule: {
+      enabled: true,
+      serviceRunning: false,
+      active: false,
+      desktopInstalled: true,
+      desktopAppPath: "/Applications/ChatGPT.app",
+      desktopRunning: false,
+      cdpPort: null,
+      connectedTargets: 0,
+      injected: false,
+      needsCdpRelaunch: false,
+      lastPushedAt: null,
+      lastError: null,
+      fiveHourPercent: 86,
+      weeklyPercent: 72,
+      tokensPerSecond: 64.2,
+      cacheHitRate: 78.4,
+      sampleRequests: 2,
+      currentThreadId: null,
+    },
+    dailyStats: {
+      since: 0,
+      until: Date.now(),
+      updatedAt: Date.now(),
+      totals: { ...codexServiceEmptyUsage },
+      accounts: [],
+      models: [],
+      apiKeys: [],
+      trend: [],
+      trendHourly: true,
+    },
+  };
+  const modelPricingState = {
+    items: [
+      {
+        modelId: "gpt-5.4",
+        displayName: "GPT-5.4",
+        inputCostPerMillion: "2.5",
+        outputCostPerMillion: "15",
+        cacheReadCostPerMillion: "0.25",
+        cacheCreationCostPerMillion: "0",
+        builtin: true,
+        updatedAtMs: Date.now(),
+      },
+      {
+        modelId: "claude-sonnet-4-5",
+        displayName: "Claude Sonnet 4.5",
+        inputCostPerMillion: "3",
+        outputCostPerMillion: "15",
+        cacheReadCostPerMillion: "0.3",
+        cacheCreationCostPerMillion: "3.75",
+        builtin: true,
+        updatedAtMs: Date.now(),
+      },
+    ],
+    refreshIntervalMinutes: 180,
+    lastSyncedAtMs: null,
+    lastSyncSource: null,
   };
   window.isTauri = true;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
@@ -508,11 +765,6 @@ const mock = () => {
         }
         case "antigravity_accounts_snapshot":
           return structuredClone(agStore);
-        case "antigravity_oauth_status":
-          if (googleOAuthStatusGate && await googleOAuthStatusGate.promise) {
-            throw "合成的 OAuth 状态读取失败";
-          }
-          return googleOAuthConfigured ? "managed" : "unconfigured";
         case "antigravity_launch_app":
         case "antigravity_open_url":
           return null;
@@ -549,6 +801,614 @@ const mock = () => {
             tags: args.tags,
           });
           return structuredClone(agProfile);
+        case "codex_service_get_state":
+          return structuredClone(codexServiceState);
+        case "codex_service_toggle_enabled":
+          codexServiceState.collection.enabled = Boolean(args.enabled);
+          codexServiceState.running = Boolean(args.enabled);
+          codexServiceState.desktopCapsule.serviceRunning = Boolean(args.enabled);
+          codexServiceState.desktopCapsule.active = Boolean(args.enabled && codexServiceState.collection.desktopCapsuleEnabled);
+          codexServiceState.desktopCapsule.injected = codexServiceState.desktopCapsule.active;
+          return structuredClone(codexServiceState);
+        case "codex_service_set_desktop_capsule":
+          codexServiceState.collection.desktopCapsuleEnabled = Boolean(args.enabled);
+          codexServiceState.desktopCapsule.enabled = Boolean(args.enabled);
+          codexServiceState.desktopCapsule.active = Boolean(codexServiceState.running && args.enabled);
+          codexServiceState.desktopCapsule.injected = codexServiceState.desktopCapsule.active;
+          return structuredClone(codexServiceState);
+        case "codex_service_append_members": {
+          const added = [];
+          const skipped = [];
+          for (const id of args.accountIds || []) {
+            if (codexServiceState.collection.accountIds.includes(id)) {
+              skipped.push(id);
+            } else {
+              codexServiceState.collection.accountIds.push(id);
+              added.push(id);
+            }
+          }
+          codexServiceState.quotaOverview.totalAccounts = codexServiceState.collection.accountIds.length;
+          codexServiceState.quotaOverview.availableAccounts = codexServiceState.collection.accountIds.length;
+          codexServiceState.quotaOverview.plans = codexServiceState.collection.accountIds.length > 0
+            ? [{
+                plan: "PLUS",
+                count: codexServiceState.collection.accountIds.length,
+                availableCount: codexServiceState.collection.accountIds.length,
+                fiveHourRemainingPercent: 86,
+                weeklyRemainingPercent: 72,
+              }]
+            : [];
+          return {
+            state: structuredClone(codexServiceState),
+            addedAccountIds: added,
+            skippedAccountIds: skipped,
+            message: added.length ? `已将 ${added.length} 个账号加入 Codex 服务账号池` : "已在池中",
+          };
+        }
+        case "codex_service_get_account_api_detail": {
+          const inPool = codexServiceState.collection.accountIds.includes(args.accountId);
+          return {
+            accountId: args.accountId,
+            inPool,
+            paused: false,
+            serviceRunning: codexServiceState.running,
+            serviceBaseUrl: codexServiceState.baseUrl,
+            health: inPool
+              ? {
+                  accountId: args.accountId,
+                  alias: "合成账号",
+                  email: "demo@example.invalid",
+                  available: true,
+                  paused: false,
+                  activeConnections: 0,
+                  consecutiveFailures: 0,
+                  lastSuccessAt: null,
+                  lastFailureAt: null,
+                  lastFailureStatus: null,
+                  lastFailureCategory: null,
+                  lastFailureMessage: null,
+                  cooldownUntil: null,
+                  cooldownRemainingMs: 0,
+                  schedulerReason: null,
+                  fiveHourRemainingPercent: 86,
+                  weeklyRemainingPercent: 72,
+                }
+              : null,
+            quotaFloors: { hourlyPercent: null, weeklyPercent: null },
+            concurrencyLimit: null,
+            speedTier: null,
+            excludedModels: [],
+            customRule: { accountId: args.accountId, priority: 100, weight: 100, isBackup: false, isPreferred: false },
+            namedPoolLabels: [],
+            scopedApiKeyLabels: ["默认密钥"],
+            statsToday: { ...codexServiceEmptyUsage },
+            statsAll: { ...codexServiceEmptyUsage },
+            recentLogs: [],
+          };
+        }
+        case "codex_service_preview_claude_code":
+          return {
+            path: "/tmp/.claude/settings.json",
+            applied: false,
+            hasBackup: false,
+            baseUrl: "http://127.0.0.1:1455",
+            apiKeyLabel: "默认密钥",
+            changes: { ANTHROPIC_BASE_URL: "http://127.0.0.1:1455" },
+          };
+        case "codex_service_query_stats":
+          return structuredClone(codexServiceState.dailyStats);
+        case "codex_service_query_logs":
+          return { items: [], total: 0, page: 1, pageSize: 20, totalPages: 1 };
+        case "codex_service_create_api_key":
+          codexServiceState.collection.apiKeys.push({
+            id: "key_mock_" + (codexServiceState.collection.apiKeys.length + 1),
+            label: args.label || "新密钥",
+            key: "sk-wb-mock-generated-key",
+            inheritAccountPool: true,
+            accountPoolId: null,
+            accountIds: [],
+            priorityAccountIds: [],
+            modelPrefix: null,
+            allowedModels: [],
+            excludedModels: [],
+            maxReasoningEffort: null,
+            tokenLimit: null,
+            tokenUsed: 0,
+            enabled: true,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            lastUsedAt: null,
+          });
+          return structuredClone(codexServiceState);
+        case "codex_service_reprice_logs":
+          return 0;
+        case "codex_service_update_default_speed":
+          codexServiceState.collection.defaultSpeedTier = args.speedTier || "standard";
+          return structuredClone(codexServiceState);
+        case "codex_service_apply_codex_takeover":
+          codexServiceState.collection.enabled = true;
+          codexServiceState.running = true;
+          codexServiceState.defaultProfile.attached = true;
+          codexServiceState.defaultProfile.hasBackup = true;
+          return structuredClone(codexServiceState);
+        case "codex_service_restore_codex_takeover":
+          codexServiceState.defaultProfile.attached = false;
+          codexServiceState.defaultProfile.hasBackup = false;
+          return structuredClone(codexServiceState);
+        case "codex_service_save_members":
+          codexServiceState.collection.accountIds = [...(args.accountIds || [])];
+          if (args.restrictFreeAccounts != null) {
+            codexServiceState.collection.restrictFreeAccounts = Boolean(args.restrictFreeAccounts);
+          }
+          codexServiceState.quotaOverview.totalAccounts = codexServiceState.collection.accountIds.length;
+          codexServiceState.quotaOverview.availableAccounts = codexServiceState.collection.accountIds.length;
+          return structuredClone(codexServiceState);
+        case "codex_service_recover_accounts":
+          return structuredClone(codexServiceState);
+        case "codex_service_launch_cli":
+          return {
+            command: `OPENAI_BASE_URL='${codexServiceState.baseUrl}' OPENAI_API_KEY='${codexServiceState.collection.apiKey}' codex`,
+            baseUrl: codexServiceState.baseUrl,
+            workingDir: args.input?.workingDir || "/tmp",
+            keyLabel: "默认密钥",
+            launched: Boolean(args.input?.openTerminal),
+          };
+        case "model_pricing_list": {
+          const sorted = [...modelPricingState.items].sort((a, b) =>
+            Number(a.builtin) - Number(b.builtin) || a.modelId.localeCompare(b.modelId),
+          );
+          return {
+            items: structuredClone(sorted),
+            total: sorted.length,
+            refreshIntervalMinutes: modelPricingState.refreshIntervalMinutes,
+            lastSyncedAtMs: modelPricingState.lastSyncedAtMs,
+            lastSyncSource: modelPricingState.lastSyncSource,
+          };
+        }
+        case "model_pricing_save": {
+          const input = args.input;
+          const id = String(input.modelId || "").trim().toLowerCase();
+          const row = {
+            modelId: id,
+            displayName: String(input.displayName || id).trim() || id,
+            inputCostPerMillion: String(input.inputCostPerMillion ?? "0"),
+            outputCostPerMillion: String(input.outputCostPerMillion ?? "0"),
+            cacheReadCostPerMillion: String(input.cacheReadCostPerMillion ?? "0"),
+            cacheCreationCostPerMillion: String(input.cacheCreationCostPerMillion ?? "0"),
+            builtin: false,
+            updatedAtMs: Date.now(),
+          };
+          const idx = modelPricingState.items.findIndex((i) => i.modelId === id);
+          if (idx >= 0) modelPricingState.items[idx] = row;
+          else modelPricingState.items.push(row);
+          window.__fixture.fire("model-pricing://updated", null);
+          return structuredClone(row);
+        }
+        case "model_pricing_delete": {
+          const id = String(args.modelId || "").trim().toLowerCase();
+          modelPricingState.items = modelPricingState.items.filter((i) => i.modelId !== id);
+          window.__fixture.fire("model-pricing://updated", null);
+          return true;
+        }
+        case "model_pricing_sync_catalog": {
+          const syncedAtMs = Date.now();
+          let added = 0;
+          if (!modelPricingState.items.some((i) => i.modelId === "gemini-3.1-pro-preview")) {
+            modelPricingState.items.push({
+              modelId: "gemini-3.1-pro-preview",
+              displayName: "Gemini 3.1 Pro Preview",
+              inputCostPerMillion: "2",
+              outputCostPerMillion: "12",
+              cacheReadCostPerMillion: "0.2",
+              cacheCreationCostPerMillion: "0",
+              builtin: true,
+              updatedAtMs: syncedAtMs,
+            });
+            added = 1;
+          }
+          modelPricingState.lastSyncedAtMs = syncedAtMs;
+          modelPricingState.lastSyncSource = "models.dev";
+          window.__fixture.fire("model-pricing://updated", null);
+          return {
+            source: "models.dev",
+            updated: 0,
+            added,
+            skippedCustom: modelPricingState.items.filter((i) => !i.builtin).length,
+            unchanged: modelPricingState.items.length - added,
+            total: modelPricingState.items.length,
+            syncedAtMs,
+            codexLogsRepriced: 0,
+          };
+        }
+        case "model_pricing_set_refresh_interval": {
+          modelPricingState.refreshIntervalMinutes = Number(args.minutes) || 180;
+          window.__fixture.fire("model-pricing://updated", null);
+          return {
+            refreshIntervalMinutes: modelPricingState.refreshIntervalMinutes,
+            message: `已设为每${modelPricingState.refreshIntervalMinutes}分钟刷新`,
+          };
+        }
+        case "accounts_auto_login_state":
+          return structuredClone(autoLoginState);
+        case "accounts_auto_login_saved_list":
+          return structuredClone(autoLoginSaved);
+        case "accounts_auto_login_batch": {
+          const lines = String(args.text || "")
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l && !l.startsWith("#"));
+          const queuedEmails = lines.map((line, i) => line.split("----")[0] || `auto${i}@example.invalid`);
+          for (const email of queuedEmails) {
+            if (args.save !== false && !autoLoginSaved.some((r) => r.email === email)) {
+              autoLoginSaved.unshift({
+                email,
+                profileId: null,
+                enabled: true,
+                hasPickupUrl: false,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+                lastLoginAt: null,
+                lastError: null,
+                errorCode: null,
+                failCount: 0,
+                nextAttemptAt: null,
+              });
+            }
+            autoLoginState.jobs.push({
+              id: `job-${Date.now()}-${email}`,
+              email,
+              reason: "manual",
+              status: "success",
+              phase: "done",
+              message: `已保存到随心百宝：${email}`,
+              error: null,
+              errorCode: null,
+              account: {
+                profileId: `pid-${email}`,
+                email,
+                plan: "plus",
+                hourlyRemaining: 96,
+                weeklyRemaining: 84,
+                joinedApiPool: args.joinApiPool !== false,
+              },
+              startedAt: Date.now(),
+              finishedAt: Date.now(),
+            });
+          }
+          window.__fixture.fire("codex-auto-login://state", structuredClone(autoLoginState));
+          return { queued: queuedEmails.length, errors: [], duplicates: [] };
+        }
+        case "accounts_auto_login_start_saved":
+        case "accounts_auto_login_reauth": {
+          autoLoginState.jobs.push({
+            id: `job-reauth-${Date.now()}`,
+            email: args.email,
+            reason: cmd === "accounts_auto_login_reauth" ? "reauth" : "manual",
+            status: "running",
+            phase: "browser",
+            message: "正在启动无痕登录窗口",
+            error: null,
+            errorCode: null,
+            account: null,
+            startedAt: Date.now(),
+            finishedAt: null,
+          });
+          autoLoginState.running = true;
+          window.__fixture.fire("codex-auto-login://state", structuredClone(autoLoginState));
+          return structuredClone(autoLoginState);
+        }
+        case "accounts_auto_login_provide_code": {
+          autoLoginState.pending = autoLoginState.pending.filter(
+            (p) => p.email.toLowerCase() !== String(args.email || "").toLowerCase(),
+          );
+          autoLoginState.running = false;
+          for (const job of autoLoginState.jobs) {
+            if (job.email.toLowerCase() === String(args.email || "").toLowerCase() && job.status === "pending") {
+              job.status = "success";
+              job.phase = "done";
+              job.message = `已保存到随心百宝：${job.email}`;
+              job.account = {
+                profileId: "pid-verified",
+                email: job.email,
+                plan: "plus",
+                hourlyRemaining: 100,
+                weeklyRemaining: 92,
+                joinedApiPool: true,
+              };
+              job.finishedAt = Date.now();
+            }
+          }
+          window.__fixture.fire("codex-auto-login://state", structuredClone(autoLoginState));
+          return structuredClone(autoLoginState);
+        }
+        case "accounts_auto_login_cancel": {
+          autoLoginState.running = false;
+          autoLoginState.pending = [];
+          for (const job of autoLoginState.jobs) {
+            if (job.status === "running" || job.status === "queued" || job.status === "pending") {
+              job.status = "failed";
+              job.phase = "failed";
+              job.error = "已取消";
+              job.errorCode = "cancelled";
+              job.finishedAt = Date.now();
+            }
+          }
+          window.__fixture.fire("codex-auto-login://state", structuredClone(autoLoginState));
+          return structuredClone(autoLoginState);
+        }
+        case "accounts_auto_login_remove": {
+          autoLoginSaved = autoLoginSaved.filter((r) => r.email !== args.email);
+          return structuredClone(autoLoginSaved);
+        }
+        case "accounts_auto_login_set_enabled": {
+          const row = autoLoginSaved.find((r) => r.email === args.email);
+          if (row) row.enabled = Boolean(args.enabled);
+          return structuredClone(autoLoginSaved);
+        }
+        case "accounts_auto_login_save_settings": {
+          Object.assign(autoLoginState.settings, args.settings || {});
+          window.__fixture.fire("codex-auto-login://state", structuredClone(autoLoginState));
+          return structuredClone(autoLoginState);
+        }
+        case "accounts_auto_login_read_screenshot":
+          return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        case "accounts_auto_login_open_screenshot":
+        case "accounts_auto_login_open_screenshots_dir":
+          return null;
+        case "doubao_media_get_state": {
+          if (!window.__dmState) {
+            window.__dmState = {
+              config: {
+                gatewayPort: 8787,
+                cdpPort: 9226,
+                enabled: false,
+                stopOnExit: true,
+                browserBin: "",
+                nodeBin: "",
+                pythonBin: "",
+                ffmpegBin: "",
+                defaultProjectRoot: "",
+                arkBaseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+                arkAudioModel: "doubao-seed-audio-1-5-261128",
+                arkImageModel: "doubao-seedream-5-5-261028",
+                arkImageEnabled: false,
+              },
+              voiceCredentials: {
+                hasVoiceApiKey: false,
+                maskedVoiceApiKey: "",
+                hasAppId: false,
+                maskedAppId: "",
+                hasAccessKey: false,
+                maskedAccessKey: "",
+                configured: false,
+              },
+              env: {
+                engineDir: "/mock/resources/doubao-media",
+                engineReady: true,
+                dataDir: "/mock/doubao-media",
+                profileDir: "/mock/doubao-media/chrome-profile",
+                nodeBin: "/opt/homebrew/bin/node",
+                nodeVersion: "v26.0.0",
+                nodeReady: true,
+                browserBin: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                browserName: "Google Chrome",
+                browserReady: true,
+                detectedBrowsers: [
+                  { name: "Google Chrome", path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+                ],
+                pythonBin: "/usr/bin/python3",
+                pythonPillowReady: true,
+                ffmpegBin: "",
+                ffmpegReady: false,
+              },
+              worker: {
+                running: false,
+                cdpAlive: false,
+                loggedIn: null,
+                mode: "stopped",
+                port: 9226,
+                cdpUrl: "http://127.0.0.1:9226",
+                href: "",
+                workerProcessCount: 0,
+                visibleWindowCount: 0,
+                personalDoubaoCount: 1,
+                error: null,
+              },
+              gateway: {
+                running: false,
+                port: 8787,
+                baseUrl: "http://127.0.0.1:8787",
+                doubaoPending: 0,
+                imageReady: false,
+                imageRecoveryHint: null,
+                defaultImageProvider: "doubao-cdp",
+                defaultAudioProvider: "ark",
+                defaultSpeechProvider: "ark",
+                voicePresetCount: 14,
+                sfxPresetCount: 15,
+                stats: { startedAt: "", imagesOk: 3, audioOk: 2, speechOk: 1, errors: 0 },
+              },
+              arkPool: {
+                strategy: "random",
+                summary: { total: 1, enabled: 1, healthy: 1, coolingDown: 0, exhausted: 0, invalid: 0 },
+                keys: [
+                  {
+                    id: "ark_mock01",
+                    label: "主密钥 #1",
+                    maskedKey: "ak-mock****00001",
+                    enabled: true,
+                    status: "healthy",
+                    cooldownRemainingSec: 0,
+                    successCount: 12,
+                    failCount: 0,
+                    consecutiveFails: 0,
+                    lastUsedAt: "2026-12-06T10:00:00.000Z",
+                    lastError: "",
+                    lastHttpStatus: 200,
+                    createdAt: "2026-12-01T00:00:00.000Z",
+                  },
+                ],
+              },
+              autostartEnabled: false,
+              autostartPlistPath: "/Users/mock/Library/LaunchAgents/app.wishbox.doubao-media.plist",
+              mcpClients: [
+                { id: "antigravity", name: "Antigravity", serverName: "doubao-media", configPath: "~/.gemini/config/mcp_config.json", configExists: true, installed: false, pointsToCurrent: false, hasBackup: false },
+                { id: "codex", name: "Codex", serverName: "doubao_media", configPath: "~/.codex/config.toml", configExists: true, installed: true, pointsToCurrent: true, hasBackup: true },
+                { id: "claude_code", name: "Claude Code", serverName: "doubao-media", configPath: "~/.claude.json", configExists: false, installed: false, pointsToCurrent: false, hasBackup: false },
+                { id: "claude_desktop", name: "Claude Desktop", serverName: "doubao-media", configPath: "~/Library/Application Support/Claude/claude_desktop_config.json", configExists: false, installed: false, pointsToCurrent: false, hasBackup: false },
+                { id: "cursor", name: "Cursor", serverName: "doubao-media", configPath: "~/.cursor/mcp.json", configExists: false, installed: false, pointsToCurrent: false, hasBackup: false },
+                { id: "vscode", name: "VS Code", serverName: "doubao-media", configPath: "~/Library/Application Support/Code/User/mcp.json", configExists: false, installed: false, pointsToCurrent: false, hasBackup: false },
+              ],
+              mcpCommand: "/opt/homebrew/bin/node /mock/resources/doubao-media/mcp_server.mjs",
+              mcpScriptPath: "/mock/resources/doubao-media/mcp_server.mjs",
+              cliScriptPath: "/mock/resources/doubao-media/media_cli.mjs",
+              lastError: null,
+              updatedAt: "2026-12-06T10:00:00.000Z",
+            };
+          }
+          return structuredClone(window.__dmState);
+        }
+        case "doubao_media_start_all":
+          window.__dmState.gateway.running = true;
+          window.__dmState.gateway.imageReady = true;
+          window.__dmState.worker.running = true;
+          window.__dmState.worker.cdpAlive = true;
+          window.__dmState.worker.loggedIn = true;
+          window.__dmState.worker.mode = "headless";
+          window.__dmState.worker.workerProcessCount = 5;
+          return structuredClone(window.__dmState);
+        case "doubao_media_stop_all":
+          window.__dmState.gateway.running = false;
+          window.__dmState.gateway.imageReady = false;
+          window.__dmState.worker.running = false;
+          window.__dmState.worker.cdpAlive = false;
+          window.__dmState.worker.loggedIn = null;
+          window.__dmState.worker.mode = "stopped";
+          window.__dmState.worker.workerProcessCount = 0;
+          return structuredClone(window.__dmState);
+        case "doubao_media_start_worker":
+        case "doubao_media_restart_worker":
+        case "doubao_media_stop_worker":
+        case "doubao_media_login_worker":
+        case "doubao_media_show_worker":
+        case "doubao_media_start_gateway":
+        case "doubao_media_stop_gateway":
+        case "doubao_media_restart_gateway":
+        case "doubao_media_kill_port":
+        case "doubao_media_change_random_port":
+        case "doubao_media_update_config":
+        case "doubao_media_update_credentials":
+          return structuredClone(window.__dmState);
+        case "doubao_media_set_autostart":
+          window.__dmState.autostartEnabled = Boolean(args.enabled);
+          return structuredClone(window.__dmState);
+        case "doubao_media_install_mcp": {
+          const item = window.__dmState.mcpClients.find((c) => c.id === args.clientId);
+          if (item) { item.installed = true; item.pointsToCurrent = true; item.hasBackup = true; }
+          return structuredClone(window.__dmState);
+        }
+        case "doubao_media_uninstall_mcp": {
+          const item = window.__dmState.mcpClients.find((c) => c.id === args.clientId);
+          if (item) { item.installed = false; item.pointsToCurrent = false; }
+          return structuredClone(window.__dmState);
+        }
+        case "doubao_media_check_isolation":
+          return {
+            workerMode: window.__dmState.worker.mode,
+            workerProcessCount: window.__dmState.worker.workerProcessCount,
+            visibleWindowCount: 0,
+            personalDoubaoCount: 1,
+            personalBrowserCount: 1,
+            profileDir: "/mock/doubao-media/chrome-profile",
+            cdpPort: 9226,
+            gatewayRunning: window.__dmState.gateway.running,
+            summary: "隔离自检通过：主桌面可见窗口 0 个，个人豆包不受影响。",
+          };
+        case "doubao_media_run_health_check":
+          return { ok: true, imageReady: window.__dmState.gateway.imageReady };
+        case "doubao_media_ark_keys_strategy":
+          window.__dmState.arkPool.strategy = String(args.strategy || "random");
+          return { ok: true, strategy: window.__dmState.arkPool.strategy };
+        case "doubao_media_ark_keys_add":
+          return { ok: true, added: args.items || [], skipped: [] };
+        case "doubao_media_ark_keys_update":
+        case "doubao_media_ark_keys_delete":
+        case "doubao_media_ark_keys_reset":
+          return { ok: true };
+        case "doubao_media_ark_keys_test":
+          return { ok: true, results: [{ id: "ark_mock01", ok: true, latencyMs: 120 }] };
+        case "doubao_media_list_voices":
+          return {
+            ok: true,
+            voices: {
+              atelier_host: { name: "工坊店主·小桃", speakerId: "zh_female_tianmeitaozi_uranus_bigtts", defaultEmotion: "温暖甜美" },
+              boxling_cute: { name: "软萌系盒灵", speakerId: "zh_female_tuanzi_uranus_bigtts", defaultEmotion: "软萌开心" },
+            },
+          };
+        case "doubao_media_list_sfx_presets":
+          return {
+            ok: true,
+            presets: [
+              { id: "ui_click", description: "UI 轻脆按钮点击声" },
+              { id: "box_open_pop", description: "开盒弹跳噗滋开启声" },
+            ],
+          };
+        case "doubao_media_list_conversations":
+          return {
+            ok: true,
+            count: 1,
+            liveSidebarIncluded: false,
+            conversations: [
+              {
+                conversationId: "9988776655",
+                title: "可颂柴犬透明底立绘",
+                lastPrompt: "可爱的焦糖色可颂柴犬盲盒公仔，透明背景",
+                ratio: "3:4",
+                transparent: true,
+                turnCount: 2,
+                updatedAt: "2026-12-06T10:12:00.000Z",
+              },
+            ],
+          };
+        case "doubao_media_read_conversation":
+          return {
+            ok: true,
+            conversationId: String(args.conversationId || "9988776655"),
+            conversationTitle: "可颂柴犬透明底立绘",
+            messages: [
+              { role: "user", text: "画一个可颂柴犬透明底盲盒", imageCount: 0 },
+              { role: "assistant", text: "已为您生成透明背景手办立绘！", imageCount: 1 },
+            ],
+          };
+        case "doubao_media_generate_audio":
+          return {
+            ok: true,
+            provider: "local-sfx",
+            model: "wonderbox-sfx-synth-v1",
+            seconds: 0.02,
+            data: [{ file: "/mock/doubao-media/api_out/sfx.wav", duration_seconds: 0.28 }],
+            meta: { absFile: "/mock/doubao-media/api_out/sfx.wav" },
+          };
+        case "doubao_media_generate_image":
+        case "doubao_media_continue_conversation":
+        case "doubao_media_generate_voice":
+          return { ok: true, seconds: 1.2, conversationId: "9988776655", assistantReply: "已生成" };
+        case "doubao_media_read_preview_file":
+          return {
+            file: String(args.filePath || ""),
+            mime: "image/png",
+            bytes: 68,
+            dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+          };
+        case "doubao_media_read_logs":
+          return {
+            activity: [{ ts: "2026-12-06T10:00:00.000Z", level: "success", source: "gateway", message: "本地媒体网关已启动", detail: { port: 8787 } }],
+            requests: [{ ts: "2026-12-06T10:05:00.000Z", level: "success", source: "gateway", message: "生图成功 · doubao-seedream-5-5 · 8.4s · 透明通道", detail: { event: "image_ok" } }],
+            boot: ["[2026-12-06 10:00:00] 本地媒体网关已启动（http://127.0.0.1:8787）"],
+          };
+        case "doubao_media_clear_logs":
+        case "doubao_media_open_target":
+          return null;
         default:
           window.__fixture.unknown.push(cmd);
           throw "Mock 禁止非预期 IPC " + cmd;
@@ -774,6 +1634,36 @@ try {
         );
     }
     await resize(1040);
+  }
+  async function assertMemberBadgeIcon(selector) {
+    const info = await ev(`(() => {
+      const tag = document.querySelector(${JSON.stringify(selector)});
+      if (!tag) return { found: false };
+      const svg = tag.querySelector('.vui-tag__icon svg[data-icon="member"]');
+      const path = svg?.querySelector('path');
+      const label = tag.querySelector('.vui-tag__label');
+      if (!svg || !path || !label) return { found: true, hasIcon: false };
+      const tagColor = getComputedStyle(tag).color;
+      const svgColor = getComputedStyle(svg).color;
+      const pathFill = getComputedStyle(path).fill;
+      const svgRect = svg.getBoundingClientRect();
+      const labelRect = label.getBoundingClientRect();
+      return {
+        found: true,
+        hasIcon: true,
+        tagColor,
+        svgColor,
+        pathFill,
+        iconVisible: svgRect.width > 0 && svgRect.height > 0,
+        iconBeforeLabel: svgRect.right <= labelRect.left + 1,
+      };
+    })()`);
+    assert.equal(info.found, true, `member badge not found: ${selector}`);
+    assert.equal(info.hasIcon, true, `member icon missing in: ${selector}`);
+    assert.equal(info.iconVisible, true, `member icon not visible in: ${selector}`);
+    assert.equal(info.iconBeforeLabel, true, `member icon must appear before label in: ${selector}`);
+    assert.equal(info.svgColor, info.tagColor, `member icon color must match tag color: ${selector} (${JSON.stringify(info)})`);
+    assert.equal(info.pathFill, info.tagColor, `member icon path fill must match tag color: ${selector} (${JSON.stringify(info)})`);
   }
   const drawer = '[role="dialog"]';
   const drawerFooter = drawer + " .vui-drawer-footer";
@@ -1013,18 +1903,21 @@ try {
     const resetCalls = '__fixture.calls.filter(([cmd]) => cmd === "accounts_consume_usage_reset").length';
     const resetFirst = '.vui-modal[aria-label="使用额度重置券？"]';
     const resetLast = '.vui-modal[aria-label="再次确认：消耗 1 张重置券"]';
-    await ev("__fixture.setResetAllowance(9)");
-    await waitFor(`${resetButton}?.getAttribute("aria-description")?.includes("低于 10%")`);
+    await ev("__fixture.setResetAllowance(10)");
+    await waitFor(`${resetButton}?.getAttribute("aria-description")?.includes("未低于 10%")`);
     await resetClick();
     assert.equal(await ev(`!!document.querySelector(${JSON.stringify(resetFirst)})`), false);
     await ev("__fixture.setResetAllowance(null)");
     await waitFor(`${resetButton}?.getAttribute("aria-description")?.includes("无法确认")`);
     await resetClick();
     assert.equal(await ev(resetCalls), 0);
-    await ev("__fixture.setResetAllowance(10)");
+    await ev("__fixture.setResetAllowance(0)");
+    await waitFor(`!!${resetButton} && !${resetButton}.hasAttribute("aria-disabled")`);
+    await ev("__fixture.setResetAllowance(9)");
     await waitFor(`!!${resetButton} && !${resetButton}.hasAttribute("aria-disabled")`);
     for (const width of [840, 1040, 1400]) {
       await resize(width);
+      await wait(50);
       const bars = await ev(`(() => {
         const card = ${resetButton}.closest(".accounts-card");
         const main = card.closest("main");
@@ -1032,19 +1925,23 @@ try {
           overflow: main.scrollWidth - main.clientWidth,
           limits: [...card.querySelectorAll(".accounts-limit")].map(limit => {
             const row = limit.getBoundingClientRect();
-            const track = limit.querySelector(".vui-progress__track").getBoundingClientRect();
-            const fill = limit.querySelector(".vui-progress__bar").getBoundingClientRect();
+            const bar = limit.querySelector('.vui-usage-segments[role="progressbar"]');
+            const track = bar.getBoundingClientRect();
+            const percent = Math.round(Number(bar.getAttribute("aria-valuenow")));
+            const segments = Number(bar.style.getPropertyValue("--vui-usage-segments-count"));
+            const filled = Number(bar.style.getPropertyValue("--vui-usage-segments-filled"));
             return {
               fit: Math.abs(row.left - track.left) < 1 && Math.abs(row.right - track.right) < 1,
-              percent: Math.round(fill.width / track.width * 100),
+              percent,
+              segmentsOk: segments >= 20 && filled === Math.floor(percent * segments / 100),
             };
           }),
         };
       })()`);
       assert.deepEqual(bars, {
         overflow: 0,
-        limits: [100, 2, 4].map(percent => ({ fit: true, percent })),
-      }, `quota track and fill must fit the card at ${width}px`);
+        limits: [100, 2, 4].map(percent => ({ fit: true, percent, segmentsOk: true })),
+      }, `quota segmented bar must fit the card at ${width}px`);
     }
     await resize(1040);
     console.log("Codex quota tracks fit within cards at 840/1040/1400px PASS");
@@ -1063,6 +1960,7 @@ try {
     const reviewReset = async () => {
       await resetClick();
       await waitFor(`!!document.querySelector(${JSON.stringify(resetFirst)})`);
+      assert.equal(await ev(`document.querySelector(${JSON.stringify(resetFirst)}).textContent.includes("未低于 10%")`), true);
       await clickText(resetFirst + " button", "继续确认");
       await waitFor(`!!document.querySelector(${JSON.stringify(resetLast)})`);
     };
@@ -1213,8 +2111,285 @@ try {
       'document.querySelector(".accounts-grid")?.innerText.includes("分页测试账号 13")',
     );
     console.log("Codex count and functional pagination share one row PASS");
+    // 校验左侧菜单顺序：Codex 账号 -> Codex 服务 -> Codex 登录 -> Antigravity
+    const navOrder = await ev(
+      `[...document.querySelectorAll('.wishbox-nav .wishbox-nav__item')].map(el => el.getAttribute('aria-label'))`,
+    );
+    assert.equal(navOrder.indexOf("Codex 服务"), navOrder.indexOf("Codex 账号") + 1);
+    assert.equal(navOrder.indexOf("Codex 登录"), navOrder.indexOf("Codex 服务") + 1);
+    assert.equal(navOrder.indexOf("Antigravity"), navOrder.indexOf("Codex 登录") + 1);
+    // 校验账号卡顶部按钮与会员标识：无底部按钮行、无独立详情按钮；顶部保留带状态色的会员标识与「加入 API」->「API」，点击「API」开 API 详情，点击卡片开账号详情
+    assert.equal(
+      await ev(`document.querySelector('.accounts-card .accounts-card__api-row')`),
+      null,
+    );
+    assert.equal(
+      await ev(`document.querySelector('.accounts-card [data-testid="account-detail-btn"]')`),
+      null,
+    );
+    assert.equal(
+      await ev(`document.querySelector('.accounts-card .accounts-card__badges [data-testid="account-plan-badge"]')?.innerText.trim()`),
+      "PLUS",
+    );
+    assert.ok(
+      await ev(`document.querySelector('.accounts-card .accounts-card__badges [data-testid="account-plan-badge"]')?.style.getPropertyValue('--vui-tag-background').includes('purple')`),
+    );
+    await assertMemberBadgeIcon('.accounts-card .accounts-card__badges [data-testid="account-plan-badge"]');
+    assert.equal(
+      await ev(`document.querySelector('.accounts-card .accounts-card__badges [data-testid="account-join-api-btn"]')?.innerText.trim()`),
+      "加入 API",
+    );
+    await ev(`document.querySelector('.accounts-card .accounts-card__badges [data-testid="account-join-api-btn"]').click()`);
+    await waitFor(
+      `document.querySelector('.accounts-card .accounts-card__badges [data-testid="account-api-detail-btn"]')?.innerText.trim() === 'API'`,
+    );
+    assert.equal(await ev(`document.querySelector('[role="dialog"]')`), null);
+    await ev(`document.querySelector('.accounts-card .accounts-card__badges [data-testid="account-api-detail-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label')?.startsWith('API 详情 ·')`);
+    const apiDetailText = await ev(`document.querySelector('[role="dialog"]')?.innerText || ''`);
+    assert.ok(apiDetailText.includes("Codex 服务池状态") && apiDetailText.includes("API 调用统计"));
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await ev(`document.querySelector('.accounts-card').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label')?.startsWith('账号详情 ·')`);
+    await assertMemberBadgeIcon('[role="dialog"] [data-testid="account-detail-plan-badge"]');
+    const detailText = await ev(`document.querySelector('[role="dialog"]')?.innerText || ''`);
+    assert.ok(
+      detailText.includes("身份与状态")
+      && (detailText.includes("订阅与 Token 状态") || detailText.includes("API Provider 配置"))
+      && detailText.includes("账号规则与本地记录"),
+    );
+    assert.notEqual(apiDetailText, detailText);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    console.log("Codex account card top join-API/API action, colored plan badge and card-click detail drawer PASS");
+
+    // 校验置顶 API 服务卡片：永远排在第一个，支持额度池、健康详情、成员管理、服务面板、CLI 快速启动、切换接管与启停
+    assert.equal(
+      await ev(`document.querySelector('.accounts-grid')?.firstElementChild?.getAttribute('data-testid')`),
+      "api-service-card",
+    );
+    await ev(`document.querySelector('[data-testid="api-service-card"] .api-card__pool-pill')?.click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === 'API 服务额度池'`);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    await ev(`document.querySelector('[data-testid="api-service-health-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '账号池状态详情'`);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    await ev(`document.querySelector('[data-testid="api-card-cli-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === 'CLI 快速启动'`);
+    assert.ok(
+      await ev(`(document.querySelector('[role="dialog"] .api-cli-preview code')?.innerText || '').includes('OPENAI_BASE_URL=')`),
+    );
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    await ev(`document.querySelector('[data-testid="api-card-members-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '管理 API 账号池成员'`);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    await ev(`document.querySelector('[data-testid="api-card-panel-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === 'API 服务快捷面板'`);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    // 速度档位与启停开关 + 切换接管
+    await ev(`document.querySelector('[data-testid="api-service-card"] .api-card__speed-btn:nth-child(2)').click()`);
+    await waitFor(`document.querySelector('[data-testid="api-service-card"] .api-card__speed-btn:nth-child(2)')?.classList.contains('is-active')`);
+
+    await ev(`document.querySelector('[data-testid="api-card-activate-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '切换到 API 服务'`);
+    await clickText('[role="dialog"] button', "启用并切换到 API 服务");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await waitFor(`document.querySelector('[data-testid="api-service-current-tag"]')?.innerText.trim() === '当前'`);
+    await waitFor(`document.querySelector('[data-testid="api-service-status-tag"]')?.innerText.trim() === '运行中'`);
+    // 停用服务恢复初始态以便后续 Codex 服务页测试继续验证“启动服务”
+    await ev(`document.querySelector('[data-testid="api-card-power-btn"]').click()`);
+    await waitFor(`document.querySelector('[data-testid="api-service-status-tag"]')?.innerText.trim() === '已停用'`);
+    console.log("Codex pinned first API service card and all quick dialogs/actions PASS");
+
+    // 校验 Codex 服务页面路由、5 个页签、弹窗/抽屉分层交互与启停
+    await cmd("Page.navigate", { url: origin + "/#/codex-service" });
+    await waitFor(`document.querySelector('.cs-hero')?.innerText.includes('Codex 服务')`);
+    await assertMemberBadgeIcon('[data-testid="cs-overview-plan-badge"]');
+    await clickText(".cs-hero button", "启动服务");
+    await waitFor(`document.querySelector('.cs-hero')?.innerText.includes('运行中')`);
+    await clickText("main button", "网络配置");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '网络与端口配置'`);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await clickText("main button", "接入指南");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '多协议兼容与客户端接入指南'`);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    const clickCsTab = (label) => ev(`[...document.querySelectorAll('.vui-tabs__item, [role="tab"]')].find(el => el.innerText.includes(${JSON.stringify(label)})).click()`);
+    await clickCsTab("客户端 Key");
+    await waitFor(`document.querySelector('.cs-key-card')?.innerText.includes('默认密钥')`);
+    await clickText("main button", "新建 Key");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '新建客户端 API Key'`);
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await clickText("main button", "配置策略");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label')?.startsWith('客户端 Key 策略')`);
+    await clickText('[role="dialog"] button', "取消");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    await clickCsTab("账号池与调度");
+    await waitFor(`document.querySelector('main')?.innerText.includes('调度策略')`);
+    for (const width of [1040, 840, 830]) {
+      await resize(width);
+      await waitFor(`(() => {
+        const grid = document.querySelector(".cs-member-grid");
+        const cards = [...document.querySelectorAll(".cs-member-card")];
+        if (!grid || cards.length !== 1) return false;
+        const cols = getComputedStyle(grid).gridTemplateColumns.trim().split(/\\s+/).length;
+        return cols >= 2 && cards[0].getBoundingClientRect().width < grid.getBoundingClientRect().width * 0.6;
+      })()`);
+    }
+    await resize(1040);
+    await clickText("main button", "调度设置");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '调度策略与高级运行选项'`);
+    await clickText('[role="dialog"] button', "取消");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    await clickCsTab("模型与定价");
+    await waitFor(`document.querySelector('main')?.innerText.includes('对外可用模型目录')`);
+    await clickText("main button", "别名与过滤");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '模型别名与过滤规则'`);
+    await clickText('[role="dialog"] button', "取消");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await clickText("main button", "模型单价表");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label')?.startsWith('模型单价表')`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.innerText.includes('GPT-5.4')`);
+    await ev(`document.querySelector('[role="dialog"] [data-testid="pricing-sync-btn"]').click()`);
+    await waitFor(`__fixture.calls.some(([c]) => c === 'model_pricing_sync_catalog')`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.innerText.includes('Gemini 3.1 Pro Preview')`);
+    await ev(`document.querySelector('[role="dialog"] [data-testid="pricing-add-btn"]').click()`);
+    await waitFor(`!!document.querySelector('.vui-modal[aria-label="新增模型定价"] input[placeholder*="claude-sonnet"]')`);
+    await input('.vui-modal[aria-label="新增模型定价"] input[placeholder*="claude-sonnet"]', "my-custom-model");
+    await clickText('.vui-modal[aria-label="新增模型定价"] button', "保存定价");
+    await waitFor(`__fixture.calls.some(([c, a]) => c === 'model_pricing_save' && a.input.modelId === 'my-custom-model')`);
+    await waitFor(`!document.querySelector('.vui-modal[aria-label="新增模型定价"]')`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.innerText.includes('my-custom-model')`);
+    await clickText('[role="dialog"] button', "关闭");
+    await waitFor('!document.querySelector("[role=dialog]")');
+
+    await clickCsTab("统计与日志");
+    await waitFor(`document.querySelector('main')?.innerText.includes('服务调用统计')`);
+    await clickText(".cs-hero button", "停止服务");
+    await waitFor(`document.querySelector('.cs-hero')?.innerText.includes('已停止')`);
+    console.log("Codex Service page tabs, modals/drawers, start/stop and capsule toggle PASS");
   } catch (e) {
     failures.push("Codex: " + e.message);
+  }
+  try {
+    await cmd("Page.navigate", { url: origin + "/#/doubao-media" });
+    await waitFor(`document.querySelector('.dm-hero h1')?.textContent?.trim() === '豆包媒体网关'`);
+    await waitFor(`document.querySelector('.wishbox-nav .wishbox-nav__item[aria-label="豆包媒体网关"]')?.textContent?.trim() === '豆包媒体网关'`);
+    await captureTheme("doubao-media-light");
+    // 一键启动 -> 状态变为网关运行中 + 工位已登录
+    await ev(`document.querySelector('[data-testid="dm-toggle-all"]').click()`);
+    await waitFor(`document.querySelector('.dm-hero')?.innerText.includes('网关运行中')`);
+    await waitFor(`document.querySelector('.dm-hero')?.innerText.includes('工位已登录')`);
+    // 校验 1040px 与 840px 零横向溢出
+    for (const width of [1040, 840]) {
+      await resize(width);
+      await waitFor(`(() => {
+        const el = document.querySelector(".wishbox-content");
+        return el && el.scrollWidth - el.clientWidth <= 0;
+      })()`);
+    }
+    await resize(1040);
+    // 切换 4 个标签页
+    const clickDmTab = async (label) => {
+      await ev(`(() => {
+        const tabs = [...document.querySelectorAll('.dm-view [role="tab"]')];
+        const target = tabs.find((el) => (el.innerText || '').replace(/\\s+/g, '').includes(${JSON.stringify(label)}));
+        if (!target) throw new Error('Tab not found: ' + ${JSON.stringify(label)});
+        target.click();
+      })()`);
+    };
+    const clickDmSeg = async (label, scopeSel = ".dm-view") => {
+      await ev(`(() => {
+        const btns = [...document.querySelectorAll(${JSON.stringify(scopeSel + " .dm-seg button")})];
+        const target = btns.find((el) => (el.innerText || '').includes(${JSON.stringify(label)}));
+        if (!target) throw new Error('Seg not found: ' + ${JSON.stringify(label)});
+        target.click();
+      })()`);
+    };
+    await clickDmTab("方舟密钥池");
+    await waitFor(`document.querySelector('main')?.innerText.includes('主密钥 #1')`);
+    await clickDmTab("会话与预设");
+    await waitFor(`document.querySelector('main')?.innerText.includes('可颂柴犬透明底立绘')`);
+    await clickDmSeg("角色音色");
+    await waitFor(`document.querySelector('main')?.innerText.includes('工坊店主·小桃')`);
+    await clickDmSeg("本地音效");
+    await waitFor(`document.querySelector('main')?.innerText.includes('box_open_pop')`);
+    await clickDmTab("运行日志");
+    await waitFor(`document.querySelector('main')?.innerText.includes('本地媒体网关已启动')`);
+    // 切换新增的「MCP 教程」标签页并检查全部子视图 + 双宽度零溢出
+    await clickDmTab("MCP教程");
+    await waitFor(`document.querySelector('[data-testid="dm-mcp-tab"]')?.innerText.includes('支持一键接入的 AI 客户端')`);
+    await captureTheme("doubao-media-mcp-setup");
+    for (const width of [1040, 840]) {
+      await resize(width);
+      await waitFor(`(() => {
+        const el = document.querySelector(".wishbox-content");
+        return el && el.scrollWidth - el.clientWidth <= 0;
+      })()`);
+    }
+    await resize(1040);
+    await clickDmSeg("Agent 提示词");
+    await waitFor(`document.querySelector('[data-testid="dm-mcp-tab"]')?.innerText.includes('.wishbox.backup')`);
+    await clickText('[data-testid="dm-mcp-tab"] .dm-pill-bar button', "Codex");
+    await waitFor(`document.querySelector('[data-testid="dm-mcp-tab"] pre')?.innerText.includes('[mcp_servers.doubao_media]')`);
+    await captureTheme("doubao-media-mcp-prompt");
+    await clickDmSeg("工具清单");
+    await waitFor(`document.querySelector('[data-testid="dm-mcp-tab"]')?.innerText.includes('doubao_generate_image')`);
+    await captureTheme("doubao-media-mcp-tools");
+    await clickText('[data-testid="dm-mcp-tab"] button', "参数与示例");
+    await waitFor(`document.querySelector('[role="dialog"]')?.innerText.includes('JSON 参数调用示例')`);
+    await key("Escape", "Escape");
+    await waitFor(`!document.querySelector('[role="dialog"]')`);
+    await clickDmSeg("实战教程");
+    await waitFor(`document.querySelector('[data-testid="dm-mcp-tab"]')?.innerText.includes('透明底素材生产')`);
+    await clickDmSeg("API 与排障");
+    await waitFor(`document.querySelector('[data-testid="dm-mcp-tab"]')?.innerText.includes('REF_IMAGE_NOT_RECEIVED')`);
+    for (const width of [1040, 840]) {
+      await resize(width);
+      await waitFor(`(() => {
+        const el = document.querySelector(".wishbox-content");
+        return el && el.scrollWidth - el.clientWidth <= 0;
+      })()`);
+    }
+    await resize(1040);
+    await clickDmTab("服务概览");
+    // 打开 MCP 接入弹窗并一键安装 Antigravity
+    await clickText("main button", "MCP 接入");
+    await waitFor(`document.querySelector('.vui-modal[aria-label="MCP 与 API 接入指南"]')?.innerText.includes('Antigravity')`);
+    await clickText('.vui-modal[aria-label="MCP 与 API 接入指南"] button', "一键安装");
+    await waitFor(`__fixture.calls.some(([c, a]) => c === 'doubao_media_install_mcp' && a.clientId === 'antigravity')`);
+    await clickText('.vui-modal[aria-label="MCP 与 API 接入指南"] button', "完成");
+    await waitFor(`!document.querySelector('.vui-modal[aria-label="MCP 与 API 接入指南"]')`);
+    // 打开创作测试台抽屉并测试本地 SFX
+    await ev(`document.querySelector('[data-testid="dm-open-studio"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.innerText.includes('Seedream 生图')`);
+    await clickDmSeg("本地 SFX", '[role="dialog"]');
+    await ev(`document.querySelector('[data-testid="dm-studio-run"]').click()`);
+    await waitFor(`__fixture.calls.some(([c]) => c === 'doubao_media_generate_audio')`);
+    await clickText('[role="dialog"] button', "关闭");
+    await waitFor(`!document.querySelector('[role="dialog"]')`);
+    // 全部停止恢复初始态
+    await ev(`document.querySelector('[data-testid="dm-toggle-all"]').click()`);
+    await waitFor(`document.querySelector('.dm-hero')?.innerText.includes('网关已停止')`);
+    console.log("Doubao Media page tabs, modals/drawer, start/stop, MCP install and overflow PASS");
+  } catch (e) {
+    failures.push("DoubaoMedia: " + e.message);
   }
   try {
     await cmd("Page.navigate", { url: origin + "/#/antigravity" });
@@ -1251,7 +2426,70 @@ try {
           buttons[5].offsetWidth > buttons[4].offsetWidth;
       })()`);
     }
+    // 包含 830px 以覆盖 macOS WKWebView 在 840px 最小窗口下预留 17px 滚动条槽后的真实可用宽度
+    for (const width of [1040, 840, 830]) {
+      await resize(width);
+      await waitFor(`(() => {
+        const grid = document.querySelector(".ag-accounts-grid");
+        const cards = [...document.querySelectorAll(".ag-card")];
+        if (!grid || cards.length !== 1) return false;
+        const cols = getComputedStyle(grid).gridTemplateColumns.trim().split(/\\s+/).length;
+        return cols >= 2 && cards[0].getBoundingClientRect().width < grid.getBoundingClientRect().width * 0.6;
+      })()`);
+    }
     await resize(1040);
+    console.log("AG single account card does not span full row at 830/840/1040px PASS");
+    // 校验 Antigravity 账号卡不同套餐状态色、底栏左右单行布局与点击卡片直接打开详情抽屉
+    await ev(`__fixture.setAntigravityTier("g1-ultra-tier")`);
+    await waitFor(`document.querySelector('.ag-card [data-testid="ag-tier-badge"]')?.innerText.trim() === 'ULTRA'`);
+    assert.ok(
+      await ev(`document.querySelector('.ag-card [data-testid="ag-tier-badge"]')?.style.getPropertyValue('--vui-tag-background').includes('purple')`),
+    );
+    await assertMemberBadgeIcon('.ag-card [data-testid="ag-tier-badge"]');
+    for (const width of [1080, 1040, 840, 830]) {
+      await resize(width);
+      await waitFor(`(() => {
+        const foot = document.querySelector(".ag-card__foot");
+        const label = foot?.querySelector(":scope > small");
+        const actions = foot?.querySelector(".ag-card__actions");
+        if (!foot || !label || !actions) return false;
+        const buttons = [...actions.querySelectorAll("button")];
+        if (!/^探测：\\d{2}:\\d{2}$/.test(label.textContent.trim())) return false;
+        const footBox = foot.getBoundingClientRect();
+        const labelBox = label.getBoundingClientRect();
+        const actionsBox = actions.getBoundingClientRect();
+        const labelMid = labelBox.top + labelBox.height / 2;
+        const actionsMid = actionsBox.top + actionsBox.height / 2;
+        return label.scrollWidth <= label.clientWidth + 1 &&
+          labelBox.left >= footBox.left - 1 &&
+          labelBox.right <= actionsBox.left + 1 &&
+          actionsBox.right <= footBox.right + 1 &&
+          Math.abs(labelMid - actionsMid) < 4 &&
+          buttons.length === 5 &&
+          buttons.every(button => {
+            const box = button.getBoundingClientRect();
+            return Math.abs((box.top + box.height / 2) - actionsMid) < 4 &&
+              box.right <= footBox.right + 1;
+          });
+      })()`);
+    }
+    await resize(1040);
+    console.log("AG account card footer keeps Codex-style left-right single-row layout at 830/840/1040/1080px PASS");
+    await ev(`__fixture.setAntigravityTier("g1-pro-tier")`);
+    await waitFor(`document.querySelector('.ag-card [data-testid="ag-tier-badge"]')?.innerText.trim() === 'PRO'`);
+    assert.ok(
+      await ev(`document.querySelector('.ag-card [data-testid="ag-tier-badge"]')?.style.getPropertyValue('--vui-tag-background').includes('orange')`),
+    );
+    await assertMemberBadgeIcon('.ag-card [data-testid="ag-tier-badge"]');
+    await ev(`document.querySelector('.ag-card').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label')?.startsWith('模型配额明细 ·')`);
+    await assertMemberBadgeIcon('[role="dialog"] [data-testid="ag-detail-tier-badge"]');
+    await key("Escape", "Escape");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await ev(`__fixture.setAntigravityTier(null)`);
+    await waitFor(`document.querySelector('.ag-card [data-testid="ag-tier-badge"]')?.innerText.trim() === '待探测'`);
+    await assertMemberBadgeIcon('.ag-card [data-testid="ag-tier-badge"]');
+    console.log("AG account card colored tier badges and card-click detail drawer PASS");
     const privacy =
       "document.querySelector('.ag-view .vui-tabs__extra button[aria-label=\"邮箱隐私模式\"]')";
     const privacyBefore = await ev(privacy + '.getAttribute("aria-pressed")');
@@ -1345,19 +2583,10 @@ try {
 
     await key("Escape", "Escape");
     await waitFor("!document.querySelector(" + JSON.stringify(drawer) + ")");
-    await ev("__fixture.holdGoogleOAuthStatus()");
     await ev(
       "document.querySelector('main button[aria-label=\"账号设置\"]').click()",
     );
     await waitFor(`!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("后台定时自动刷新")`);
-    const assertNoManualOAuthInputs = async () => {
-      assert.equal(await ev(`document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("保存 OAuth 客户端")`), false);
-    };
-    await assertNoManualOAuthInputs();
-    await ev("__fixture.releaseGoogleOAuthStatus()");
-    await waitFor(
-      `!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("发布方已配置")`,
-    );
     await assertDrawerFooter(["保存设置"]);
     assert.equal(await ev(`(() => {
       const body = document.querySelector(${JSON.stringify(drawerBody)});
@@ -1412,7 +2641,33 @@ try {
     );
     await key("Escape", "Escape");
     await waitFor('!document.querySelector("[role=dialog]")');
-    await ev("document.querySelector('main .vui-tabs__item').click()");
+    // 校验 Antigravity 会话用量页顶栏「模型单价」抽屉与全系统单价表实时共享
+    await ev(`document.querySelector('.ag-view .vui-tabs__extra button[aria-label="模型单价表"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label')?.startsWith('模型单价表')`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.innerText.includes('my-custom-model')`);
+    await clickText('[role="dialog"] button', "关闭");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    // 校验系统设置页「模型定价」页签（编辑、自定义删除）
+    await ev(`document.querySelector('a[aria-label="通用设置"]').click()`);
+    await waitFor(`!!document.querySelector('section[aria-label="系统设置"] .vui-tabs__item')`);
+    await clickText('section[aria-label="系统设置"] .vui-tabs__item', "模型定价");
+    await waitFor(`document.querySelector('main')?.innerText.includes('my-custom-model')`);
+    await ev(`document.querySelector('main button[aria-label="编辑 my-custom-model"]').click()`);
+    await waitFor(`!!document.querySelector('.vui-modal[aria-label="编辑模型定价"] input[placeholder="例如 2.5"]')`);
+    await input('.vui-modal[aria-label="编辑模型定价"] input[placeholder="例如 2.5"]', "9.9");
+    await clickText('.vui-modal[aria-label="编辑模型定价"] button', "保存定价");
+    await waitFor(`!document.querySelector('.vui-modal[aria-label="编辑模型定价"]')`);
+    await waitFor(`document.querySelector('main')?.innerText.includes('$9.9')`);
+    await ev(`document.querySelector('main button[aria-label="删除 my-custom-model"]').click()`);
+    await waitFor(`!!document.querySelector('.vui-modal[aria-label="删除自定义定价"]')`);
+    await clickText('.vui-modal[aria-label="删除自定义定价"] button', "删除");
+    await waitFor(`__fixture.calls.some(([c, a]) => c === 'model_pricing_delete' && a.modelId === 'my-custom-model')`);
+    await waitFor(`!document.querySelector('main')?.innerText.includes('my-custom-model')`);
+    console.log("System settings model pricing tab edit and delete PASS");
+    await ev(`document.querySelector('a[aria-label="Antigravity"]').click()`);
+    await waitFor('!!document.querySelector(".ag-view .vui-tabs__item")');
+    await ev('document.querySelector(".ag-view .vui-tabs__item").click()');
+    await waitFor('document.querySelector("main")?.innerText.includes("合成 AG 账号")');
     await waitFor(
       'document.querySelector("main")?.innerText.includes("合成 AG 账号")',
     );
@@ -1506,40 +2761,6 @@ try {
     await waitFor('!!document.querySelector("[role=dialog] textarea")');
     await key("Escape", "Escape");
     await waitFor('!document.querySelector("[role=dialog]")');
-    await ev("__fixture.setGoogleOAuthConfigured(false); __fixture.setAntigravityAppInstalled(true)");
-    await clickText(".ag-view .vui-tabs__extra button", "添加账号");
-    await waitFor(`!!(${byText})(${JSON.stringify(drawer + " .vui-tabs__item")}, "Google OAuth")`);
-    await clickText(drawer + " .vui-tabs__item", "Google OAuth");
-    await waitFor(`!!document.querySelector(${JSON.stringify(agAddSection)})`);
-    const officialButton = `${agAddSection} button`;
-    await waitFor(`!!(${byText})(${JSON.stringify(officialButton)}, "打开官方 Antigravity")`);
-    await assertInlineDrawerActions(agAddSection, ["打开官方 Antigravity"]);
-    await waitFor(`Math.abs(document.querySelector(${JSON.stringify(drawer)}).getBoundingClientRect().right - innerWidth) < 0.5`);
-    await captureTheme("antigravity-official-login");
-    await clickText(officialButton, "打开官方 Antigravity");
-    await waitFor('__fixture.calls.some(([cmd]) => cmd === "antigravity_launch_app")');
-    assert.equal(await ev('__fixture.calls.some(([cmd]) => cmd === "antigravity_oauth_start" || cmd === "antigravity_import_local_client" || cmd === "antigravity_import_from_cockpit_tools")'), false);
-    assert.equal(await ev(`document.querySelector(${JSON.stringify(agAddSection)})?.textContent.includes("不会把账号添加到随心百宝")`), true);
-    await key("Escape", "Escape");
-    await waitFor('!document.querySelector("[role=dialog]")');
-    await ev("__fixture.setAntigravityAppInstalled(false)");
-    await clickText(".ag-view .vui-tabs__extra button", "添加账号");
-    await waitFor(`!!(${byText})(${JSON.stringify(officialButton)}, "打开官方下载页")`);
-    await clickText(officialButton, "打开官方下载页");
-    await waitFor('__fixture.calls.some(([cmd, args]) => cmd === "antigravity_open_url" && args.url === "https://antigravity.google/download")');
-    assert.equal(await ev('__fixture.calls.filter(([cmd]) => cmd === "antigravity_launch_app").length'), 1);
-    await key("Escape", "Escape");
-    await waitFor('!document.querySelector("[role=dialog]")');
-    await ev("__fixture.holdGoogleOAuthStatus()");
-    await ev(`document.querySelector('main button[aria-label="账号设置"]').click()`);
-    await waitFor(`!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("正在检查")`);
-    await ev("__fixture.releaseGoogleOAuthStatus(true)");
-    await waitFor(`!!document.querySelector(${JSON.stringify(drawerBody)})?.textContent.includes("暂时无法读取")`);
-    await assertNoManualOAuthInputs();
-    await key("Escape", "Escape");
-    await waitFor('!document.querySelector("[role=dialog]")');
-    console.log("Antigravity settings hide manual OAuth fields while checking or when status cannot be read PASS");
-    console.log("Unconfigured Antigravity opens only the official app or its download page PASS");
     console.log(
       "AG empty state has no duplicate button; toolbar retains all add paths PASS",
     );
@@ -1815,6 +3036,102 @@ try {
     );
   } catch (e) {
     failures.push("Capture UI: " + e.message);
+  }
+  try {
+    await resize(1040, 720);
+    await mode("light");
+    await ev(`document.querySelector('.wishbox-nav .wishbox-nav__item[aria-label="Codex 登录"]').click()`);
+    await waitFor('document.querySelector(".al-hero h1")?.textContent.trim() === "Codex 登录"');
+    await waitFor('document.querySelector(\'[data-testid="auto-login-saved-list"]\')?.innerText.includes("saved-demo@example.invalid")');
+    // 长错误提示使用 VueUI Typography 默认折叠 2 行并支持展开/收起
+    await waitFor(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error.vui-typography .vui-typography__expand')?.textContent?.trim() === '展开'`);
+    const collapsedErrHeight = await ev(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error').getBoundingClientRect().height`);
+    assert.ok(collapsedErrHeight <= 40, `Collapsed 2-line error height expected <= 40px, got ${collapsedErrHeight}`);
+    await captureTheme("auto-login-light");
+    await ev(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error .vui-typography__expand').click()`);
+    await waitFor(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error .vui-typography__expand')?.textContent?.trim() === '收起'`);
+    await waitFor(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error')?.innerText.includes('help.openai.com')`);
+    const expandedErrHeight = await ev(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error').getBoundingClientRect().height`);
+    assert.ok(expandedErrHeight > collapsedErrHeight, `Expanded error height (${expandedErrHeight}) must exceed collapsed height (${collapsedErrHeight})`);
+    await captureTheme("auto-login-light-expanded");
+    await ev(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error .vui-typography__expand').click()`);
+    await waitFor(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error .vui-typography__expand')?.textContent?.trim() === '展开'`);
+    await mode("dark");
+    await captureTheme("auto-login-dark");
+    await mode("light");
+    for (const width of [1040, 840]) {
+      await resize(width, 720);
+      await wait(40);
+      assert.equal(
+        await ev('document.querySelector(".wishbox-content").scrollWidth - document.querySelector(".wishbox-content").clientWidth'),
+        0,
+        `Auto-login page must not overflow horizontally at ${width}px`,
+      );
+    }
+    await resize(1040, 720);
+    // 批量自动登录抽屉
+    await ev(`document.querySelector('[data-testid="auto-login-open-batch-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '批量自动登录'`);
+    await wait(350);
+    await captureTheme("auto-login-batch-drawer");
+    await input('[aria-label="批量密钥账号串输入框"]', 'batch-one@example.invalid----Pass#1----JBSWY3DPEHPK3PXP\nbatch-two@example.invalid----Pass#2----KRSXG5CTMVRXEZLU');
+    await ev(`document.querySelector('[data-testid="auto-login-start-btn"]').click()`);
+    await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_batch")');
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await waitFor('document.querySelector(\'[data-testid="auto-login-job-list"]\')?.innerText.includes("batch-one@example.invalid")');
+    await assertMemberBadgeIcon('[data-testid="auto-login-job-list"] [data-testid="al-job-plan-badge"]');
+    await wait(200);
+    await captureTheme("auto-login-queue-tab");
+    // 邮箱验证码补录抽屉
+    await ev('__fixture.triggerAutoLoginPending("batch-need@example.invalid")');
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '补录邮箱验证码'`);
+    await wait(350);
+    await captureTheme("auto-login-code-drawer");
+    await input('[aria-label="输入邮箱验证码"]', '654321');
+    await clickText('[role="dialog"] button', '提交验证');
+    await waitFor('__fixture.calls.some(([c, a]) => c === "accounts_auto_login_provide_code" && a.code === "654321")');
+    await waitFor('!document.querySelector("[role=dialog]")');
+    // 失败现场截图与诊断预览抽屉
+    await ev('__fixture.triggerAutoLoginFailedWithScreenshot("banned-demo@example.invalid")');
+    await waitFor('!!document.querySelector(\'[data-testid="auto-login-view-screenshot-btn"]\')');
+    assert.equal(
+      await ev(`(() => {
+        const errCard = document.querySelector('[data-testid="auto-login-job-list"] .al-row-card.is-abnormal');
+        const okCard = document.querySelector('[data-testid="auto-login-job-list"] .al-row-card:not(.is-abnormal)');
+        if (!errCard || !okCard) return false;
+        return getComputedStyle(errCard).backgroundColor !== getComputedStyle(okCard).backgroundColor;
+      })()`),
+      true,
+      "Abnormal auto-login job card must have a subtle tinted error background",
+    );
+    await ev(`document.querySelector('[data-testid="auto-login-view-screenshot-btn"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '自动登录失败现场截图'`);
+    await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_read_screenshot")');
+    await waitFor('!!document.querySelector(\'[data-testid="auto-login-screenshot-img"]\')');
+    await clickText('[role="dialog"] button', '关闭');
+    await waitFor('!document.querySelector("[role=dialog]")');
+    // 自动重授权设置抽屉
+    await ev(`document.querySelector('button[aria-label="自动登录设置"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '自动登录与重授权设置'`);
+    await wait(350);
+    await captureTheme("auto-login-settings-drawer");
+    await ev(`document.querySelector('[data-testid="auto-login-save-settings-btn"]').click()`);
+    await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_save_settings")');
+    await waitFor('!document.querySelector("[role=dialog]")');
+    // 已存密钥串：停用、重授权与删除确认
+    await ev(`[...document.querySelectorAll('.vui-tabs__item, [role="tab"]')].find(el => el.innerText.includes('已存密钥串')).click()`);
+    await waitFor('!!document.querySelector(\'[data-testid="auto-login-saved-list"]\')');
+    await clickText('[data-testid="auto-login-saved-list"] button', '停用');
+    await waitFor('__fixture.calls.some(([c, a]) => c === "accounts_auto_login_set_enabled" && a.enabled === false)');
+    await clickText('[data-testid="auto-login-saved-list"] button', '删除');
+    const delModal = '.vui-modal[aria-label="删除本地密钥串"]';
+    await waitFor(`!!document.querySelector(${JSON.stringify(delModal)})`);
+    await clickText(delModal + ' button', '删除');
+    await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_remove")');
+    await waitFor(`!document.querySelector(${JSON.stringify(delModal)})`);
+    console.log("Auto-login standalone menu, tabs, batch/settings/code drawers and saved credential management PASS");
+  } catch (e) {
+    failures.push("Auto-login UI: " + e.message);
   }
   console.log(
     JSON.stringify({

@@ -1943,9 +1943,24 @@ pub fn build_conversation_detail(
         conv.children.len(),
     );
 
+    // 按当前全局模型定价表实时重算单会话摘要与模型拆分费用，保证改价后无需重扫即刻生效
+    let mut model_breakdown = conv.model_breakdown.clone();
+    let mut live_cost = 0.0f64;
+    let mut live_savings = 0.0f64;
+    for slice in &mut model_breakdown {
+        let (c, s) = estimate_exact_cost_usd(&slice.model_id, &slice.exact);
+        slice.estimated_cost_usd = c;
+        slice.cache_savings_usd = s;
+        live_cost += c;
+        live_savings += s;
+    }
+    let mut summary = conv.summary.clone();
+    summary.estimated_cost_usd = (live_cost * 10_000.0).round() / 10_000.0;
+    summary.cache_savings_usd = (live_savings * 10_000.0).round() / 10_000.0;
+
     Ok(ConversationDetail {
-        summary: conv.summary.clone(),
-        model_breakdown: conv.model_breakdown.clone(),
+        summary,
+        model_breakdown,
         turns,
         children: conv.children.clone(),
         audit,

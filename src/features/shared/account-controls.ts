@@ -1,8 +1,11 @@
-import { Fragment, defineComponent, h, useId, type PropType, type Slots, type VNode } from "vue";
+import {
+  Fragment, computed, defineComponent, h, onBeforeUnmount, onMounted, ref, useId,
+  type ComponentPublicInstance, type PropType, type Slots, type VNode,
+} from "vue";
 import {
   Message as VueMessage,
   VuiAlert, VuiButton, VuiCheckboxGroup, VuiContextMenu, VuiDrawer, VuiDrawerBody,
-  VuiDrawerFooter, VuiDrawerHeader, VuiDropdownMenu, VuiPagination, VuiProgress,
+  VuiDrawerFooter, VuiDrawerHeader, VuiDropdownMenu, VuiPagination, VuiProgressSegments,
   useContextMenu, VuiSkeletonParagraph, VuiTable,
   type AlertType, type DropdownMenuItem, type TableColumn as Column,
   type TableRecord,
@@ -178,7 +181,9 @@ export const Table = defineComponent({
       return h(VuiTable, {
         columns, dataSource: rows, rowKey: "_accountTableRow",
         bordered: props.bordered,
-        pagination: props.pagination as InstanceType<typeof VuiTable>["$props"]["pagination"],
+        pagination: (props.pagination && typeof props.pagination === "object"
+          ? props.pagination
+          : undefined) as InstanceType<typeof VuiTable>["$props"]["pagination"],
       });
     };
   },
@@ -217,15 +222,112 @@ export const Pagination = defineComponent({
   },
 });
 
+const DEFAULT_PROGRESS_SEGMENTS = 20;
+const DEFAULT_PROGRESS_SEGMENT_WIDTH = 4;
+const DEFAULT_PROGRESS_GAP = 2;
+
+function parseLengthPx(value: string | number | undefined, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === "string") {
+    const parsed = Number.parseFloat(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallback;
+}
+
+/** 通用进度/占用条统一采用 VueUI 分段占用条，并按容器宽度自适应格数以保持统一竖格比例。 */
 export const Progress = defineComponent({
   name: "AccountQuotaProgress",
-  props: { percent: Number, color: String, size: { type: String as PropType<"small" | "normal">, default: "small" }, showText: Boolean },
+  props: {
+    percent: Number,
+    color: String,
+    size: { type: String as PropType<"small" | "normal">, default: "small" },
+    showText: Boolean,
+    segments: Number,
+    width: [String, Number] as PropType<string | number>,
+    segmentWidth: [String, Number] as PropType<string | number>,
+    height: [String, Number] as PropType<string | number>,
+    gap: [String, Number] as PropType<string | number>,
+    trackColor: String,
+    gradientStart: String,
+    gradientEnd: String,
+  },
   setup(props) {
-    return () => h(VuiProgress, {
+    const measuredWidth = ref(0);
+    let observedEl: HTMLElement | null = null;
+    let observer: ResizeObserver | null = null;
+
+    function stopObserve(): void {
+      observer?.disconnect();
+      observer = null;
+      observedEl = null;
+    }
+
+    function observe(el: HTMLElement | null): void {
+      if (el === observedEl) return;
+      stopObserve();
+      observedEl = el;
+      if (!el) return;
+      const update = (nextWidth: number): void => {
+        if (Number.isFinite(nextWidth) && nextWidth > 0) {
+          measuredWidth.value = nextWidth;
+        }
+      };
+      update(el.getBoundingClientRect().width);
+      if (typeof ResizeObserver !== "undefined") {
+        observer = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            update(entry.contentRect.width);
+          }
+        });
+        observer.observe(el);
+      }
+    }
+
+    function bindRoot(target: Element | ComponentPublicInstance | null): void {
+      const dom = target && "$el" in target ? target.$el : target;
+      observe(dom instanceof HTMLElement ? dom : null);
+    }
+
+    onMounted(() => {
+      if (observedEl) {
+        const nextWidth = observedEl.getBoundingClientRect().width;
+        if (Number.isFinite(nextWidth) && nextWidth > 0) measuredWidth.value = nextWidth;
+      }
+    });
+    onBeforeUnmount(stopObserve);
+
+    const value = computed(() => {
+      const raw = (props.percent ?? 0) * 100;
+      if (!Number.isFinite(raw)) return 0;
+      return Math.min(100, Math.max(0, Math.round(raw * 1e6) / 1e6));
+    });
+
+    const resolvedSegments = computed(() => {
+      if (props.segments != null && Number.isFinite(props.segments)) {
+        return Math.max(1, Math.min(200, Math.floor(props.segments)));
+      }
+      if (measuredWidth.value <= 0) return DEFAULT_PROGRESS_SEGMENTS;
+      const slot = parseLengthPx(props.segmentWidth, DEFAULT_PROGRESS_SEGMENT_WIDTH);
+      const gap = parseLengthPx(props.gap, DEFAULT_PROGRESS_GAP);
+      return Math.max(1, Math.min(200, Math.round((measuredWidth.value + gap) / (slot + gap))));
+    });
+
+    const resolvedHeight = computed(() => props.height ?? (props.size === "normal" ? 10 : 8));
+
+    return () => h(VuiProgressSegments, {
+      ref: bindRoot,
       class: "account-quota-progress-frame",
-      width: "100%",
-      value: Math.min(100, Math.max(0, (props.percent ?? 0) * 100)),
-      progressColor: props.color, size: props.size, showLabel: props.showText,
+      width: props.width ?? "100%",
+      value: value.value,
+      segments: resolvedSegments.value,
+      segmentWidth: props.segmentWidth ?? DEFAULT_PROGRESS_SEGMENT_WIDTH,
+      height: resolvedHeight.value,
+      gap: props.gap ?? DEFAULT_PROGRESS_GAP,
+      progressColor: props.color,
+      trackColor: props.trackColor,
+      gradientStart: props.gradientStart,
+      gradientEnd: props.gradientEnd,
     });
   },
 });

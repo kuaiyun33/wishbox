@@ -1,0 +1,239 @@
+/* 全系统模型定价管理面板样式：遵循 Wishbox --app-* 与 VueUI 双主题变量体系。 */
+
+.mp-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.mp-toolbar__search {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.mp-toolbar__right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mp-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--app-radius-sm);
+  background: var(--app-fill);
+  border: 1px solid var(--app-divider);
+
+  button {
+    border: 0;
+    background: transparent;
+    color: var(--app-text-2);
+    font-size: 12px;
+    line-height: 1;
+    padding: 6px 10px;
+    border-radius: calc(var(--app-radius-sm) - 2px);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease;
+
+    &:hover {
+      color: var(--app-text);
+    }
+
+    &.is-active {
+      background: var(--app-surface);
+      color: var(--app-text);
+      font-weight: var(--vui-font-weight-medium, 500);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+  }
+}
+
+.mp-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+}
+
+.mp-meta-bar__info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--app-text-2);
+
+  strong {
+    color: var(--app-text);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.mp-meta-bar__dot {
+  opacity: 0.45;
+}
+
+.mp-meta-bar__controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mp-interval-select {
+  width: 146px;
+}
+
+.mp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 10px 12px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  transition: border-color 150ms ease, background-color 150ms ease;
+
+  &:hover {
+    border-color: color-mix(in srgb, var(--app-accent) 32%, var(--app-border));
+    background: var(--app-surface-raised);
+  }
+}
+
+.mp-row__ident {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.mp-row__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: var(--vui-font-weight-medium, 500);
+  color: var(--app-text);
+
+  > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.mp-row__id {
+  font-family: var(--vui-font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  color: var(--app-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-row__prices {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--app-text-2);
+  font-variant-numeric: tabular-nums;
+
+  .mp-price-chip {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    white-space: nowrap;
+
+    em {
+      font-style: normal;
+      font-size: 11px;
+      color: var(--app-muted);
+    }
+
+    strong {
+      font-weight: var(--vui-font-weight-medium, 500);
+      color: var(--app-text);
+    }
+  }
+}
+
+.mp-row__ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mp-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 4px;
+}
+
+.mp-footer__summary {
+  font-size: 12px;
+  color: var(--app-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.mp-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.mp-form-hint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--app-text-2);
+}
+
+.mp-root--compact {
+  .mp-row {
+    padding: 9px 11px;
+  }
+
+  .mp-row__prices {
+    gap: 4px 10px;
+  }
+}
+
+@media (max-width: 620px) {
+  .mp-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

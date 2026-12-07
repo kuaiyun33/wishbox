@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { VuiButton as Button, VuiCheckbox as Checkbox, VuiDescription as Descriptions, VuiDescriptionItem as DescriptionsItem, VuiInput as Input, VuiInputPassword as InputPassword, VuiSpace as Space, VuiTabs as Tabs, VuiTabPanel as TabPane } from "vueui";
-import { Alert, CheckboxGroup, Drawer, Table, TableColumn } from "../shared/account-controls";
+import { VuiButton as Button, VuiCheckbox as Checkbox, VuiDescription as Descriptions, VuiDescriptionItem as DescriptionsItem, VuiInput as Input, VuiInputPassword as InputPassword, VuiSpace as Space, VuiSwitch as Switch, VuiTabs as Tabs, VuiTabPanel as TabPane } from "vueui";
+import { Alert, CheckboxGroup, Drawer, Message, Table, TableColumn } from "../shared/account-controls";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { confirmAction } from "../../components/app-dialog-state";
@@ -14,6 +14,7 @@ const tab = ref("export");
 const password = ref("");
 const conversations = ref(false);
 const restoreConversations = ref(false);
+const joinApi = ref(true);
 const selectedIds = ref<string[]>(props.controller.store?.profiles.map(p => p.id) || []);
 const path = ref("");
 const preview = shallowRef<BundleManifest | null>(null);
@@ -44,10 +45,16 @@ async function importBundle(): Promise<void> {
     content: `将导入 ${preview.value.profileCount} 个账号及所选配置文件，同身份账号会按原版规则合并。`,
     okText: "导入账号包",
   })) return;
-  await props.controller.execute(async () => {
+  const result = await props.controller.execute(async () => {
+    const before = props.controller.snapshotProfileVersions();
     await invoke("accounts_import_accounts_bundle", { bundlePath: path.value, password: password.value, restoreConversations: restoreConversations.value, codexHome: props.controller.store?.settings.codexHome || null });
     await props.controller.reload();
-  }, "账号包已导入");
+    const joinedCount = joinApi.value ? await props.controller.appendImportedToApiPool(before) : 0;
+    return { joinedCount };
+  });
+  if (result) {
+    Message.success(result.joinedCount > 0 ? `账号包已导入，并自动加入 API 账号池（${result.joinedCount} 个）` : "账号包已导入");
+  }
 }
 </script>
 
@@ -67,6 +74,13 @@ async function importBundle(): Promise<void> {
         <Alert v-if="!preview" type="info">先预览内容，再确认导入</Alert>
         <Descriptions v-else :grid="2"><DescriptionsItem label="账号数量">{{ preview.profileCount }}</DescriptionsItem><DescriptionsItem label="配置文件">{{ preview.files.length }}</DescriptionsItem><DescriptionsItem label="导出时间">{{ preview.exportedAt }}</DescriptionsItem><DescriptionsItem label="来源平台">{{ preview.platform }}</DescriptionsItem></Descriptions>
         <div class="accounts-block"><Checkbox v-model:checked="restoreConversations" value="on">恢复包内的会话与历史记录</Checkbox></div>
+        <label class="accounts-join-api-bar accounts-block">
+          <div>
+            <strong>导入后自动加入 API</strong>
+            <small>开启后本次导入的账号将自动纳入 Codex 服务账号池</small>
+          </div>
+          <Switch v-model:checked="joinApi" aria-label="导入账号包后自动加入 API" />
+        </label>
       </template>
     </template>
     <template v-if="!eventsOnly" #footer>

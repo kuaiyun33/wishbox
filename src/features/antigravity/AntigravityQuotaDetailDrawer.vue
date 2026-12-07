@@ -3,11 +3,11 @@ import { VuiButton as Button, VuiEmpty as Empty, VuiInput as Input, VuiTag as Ta
 import { Drawer, Progress } from "../shared/account-controls";
 import { RefreshCw, Search } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
+import MemberIcon from "../../components/MemberIcon.vue";
+import ResetTimeBadge from "../shared/ResetTimeBadge.vue";
 import type { AntigravityAccountView } from "../../types/antigravity";
 import {
   formatAccountCredits,
-  formatDateTimeFull,
-  formatResetDetailed,
   formatUnixSecondsDetailed,
   getGroupedModelQuotaItems,
   getQuotaPoolItems,
@@ -52,12 +52,6 @@ const pools = computed(() => {
   return getQuotaPoolItems(props.account).map((pool) => ({
     ...pool,
     tone: getQuotaTone(pool.percentage, pool.blockedByWeekly, props.lowThreshold),
-    reset: formatResetDetailed(
-      pool.resetTime,
-      props.nowMs,
-      pool.percentage,
-      pool.blockedByWeekly,
-    ),
   }));
 });
 
@@ -84,7 +78,6 @@ const filteredGroups = computed(() => {
         .map((item) => ({
           ...item,
           tone: getQuotaTone(item.percentage, false, props.lowThreshold),
-          reset: formatResetDetailed(item.resetTime, props.nowMs, item.percentage, false),
         })),
     }))
     .filter((g) => g.items.length > 0);
@@ -112,7 +105,10 @@ function progressColor(tone: "high" | "medium" | "low"): string {
         <div class="ag-qdrawer__profile-main">
           <div class="ag-qdrawer__profile-row">
             <strong>{{ account.name || displayEmail }}</strong>
-            <Tag size="small" color="green">{{ tierBadge.label }}</Tag>
+            <Tag size="small" :color="tierBadge.color" data-testid="ag-detail-tier-badge">
+              <template #icon><MemberIcon /></template>
+              {{ tierBadge.label }}
+            </Tag>
             <Tag v-if="credits" size="small">积分 {{ credits }}</Tag>
           </div>
           <div class="ag-qdrawer__profile-sub">
@@ -154,10 +150,15 @@ function progressColor(tone: "high" | "medium" | "low"): string {
               :show-text="false"
               :color="progressColor(pool.tone)"
             />
-            <Tooltip v-if="pool.reset.fullDateTime" :content="pool.reset.fullDateTime">
-              <span class="ag-qpool__reset">{{ pool.reset.combined }}</span>
-            </Tooltip>
-            <span v-else class="ag-qpool__reset">{{ pool.reset.combined }}</span>
+            <ResetTimeBadge
+              class="ag-qpool__reset"
+              :reset-at="pool.resetTime"
+              :now-ms="nowMs"
+              :percentage="pool.percentage"
+              :blocked-by-weekly="pool.blockedByWeekly"
+              show-waiting-when-full
+              align="start"
+            />
           </div>
         </div>
       </section>
@@ -214,17 +215,15 @@ function progressColor(tone: "high" | "medium" | "low"): string {
                   >
                     <span class="ag-qrow__name">{{ item.label }}</span>
                   </Tooltip>
-                  <Tooltip
-                    v-if="item.reset.fullDateTime"
-                    :content="
-                      item.reset.waitingActivation
-                        ? item.reset.fullDateTime
-                        : `重置时刻：${formatDateTimeFull(item.resetTime)}`
-                    "
-                  >
-                    <span class="ag-qrow__reset">{{ item.reset.combined }}</span>
-                  </Tooltip>
-                  <span v-else class="ag-qrow__reset">{{ item.reset.combined }}</span>
+                  <ResetTimeBadge
+                    class="ag-qrow__reset"
+                    :reset-at="item.resetTime"
+                    :now-ms="nowMs"
+                    :percentage="item.percentage"
+                    show-waiting-when-full
+                    tooltip-prefix="重置时刻："
+                    align="start"
+                  />
                 </div>
 
                 <div class="ag-qrow__right">

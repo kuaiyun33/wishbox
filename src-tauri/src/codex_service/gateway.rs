@@ -1,0 +1,2808 @@
+//! Codex 服务高并发本地多协议 HTTP API 网关。
+
+use super::models::*;
+use super::protocol::*;
+use super::routing::*;
+use super::store::*;
+use crate::accounts::{
+    AccountProfile, ProxySettings, build_probe_client, decrypt_secret, display_err, encrypt_secret,
+    load_master_key, load_store, mutate_store, now_string, push_event,
+    refresh_auth_json_with_client, routing_anthropic, routing_protocol, should_refresh_access_token,
+    summarize_auth,
+};
+use reqwest::blocking::Client;
+use reqwest::header::{HeaderName, HeaderValue};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
+use std::net::{TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use uuid::Uuid;
+
+const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 512 * 1024;
+const MAX_BUFFER_TRANSFORM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UPSTREAM_CLIENTS: usize = 64;
+const HTTP2_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const HTTP1_FALLBACK_TTL: Duration = Duration::from_secs(300);
+const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const CHATGPT_CODEX_COMPACT_URL: &str = "https://chatgpt.com/backend-api/codex/responses/compact";
+const DEFAULT_CODEX_ORIGINATOR: &str = "codex_cli_rs";
+const TURN_STATE_HEADER: &str = "x-codex-turn-state";
+const TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
+const ROUTING_HINT_HEADER: &str = "x-codex-routing-hint";
+const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+const EXPOSE_HEADERS: &str = "x-request-id, x-oai-request-id, retry-after, location, x-codex-turn-state";
+
+struct GatewayServerHandle {
+    bind_host: String,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+static SERVER_HANDLE: OnceLock<Mutex<Option<GatewayServerHandle>>> = OnceLock::new();
+static LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static ACTIVE_CONNECTIONS: AtomicU32 = AtomicU32::new(0);
+
+fn server_slot() -> &'static Mutex<Option<GatewayServerHandle>> {
+    SERVER_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+fn last_error_slot() -> &'static Mutex<Option<String>> {
+    LAST_ERROR.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn set_last_error(message: Option<String>) {
+    if let Ok(mut guard) = last_error_slot().lock() {
+        *guard = message;
+    }
+}
+
+pub(crate) fn get_last_error() -> Option<String> {
+    last_error_slot().lock().ok().and_then(|g| g.clone())
+}
+
+pub(crate) fn is_running() -> bool {
+    server_slot().lock().ok().is_some_and(|g| g.is_some())
+}
+
+pub(crate) fn active_connections() -> u32 {
+    ACTIVE_CONNECTIONS.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn running_port() -> Option<u16> {
+    server_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.port))
+}
+
+pub(crate) fn detect_lan_ip() -> Option<String> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+pub(crate) fn service_base_url(collection: &CodexServiceCollection) -> String {
+    format!(
+        "http://{}:{}/v1",
+        collection.client_base_url_host.as_str(),
+        collection.port
+    )
+}
+
+pub(crate) fn service_lan_base_url(collection: &CodexServiceCollection) -> Option<String> {
+    if collection.access_scope != AccessScope::Lan {
+        return None;
+    }
+    detect_lan_ip().map(|ip| format!("http://{}:{}/v1", ip, collection.port))
+}
+
+fn stop_handle(slot: &mut Option<GatewayServerHandle>) {
+    if let Some(mut handle) = slot.take() {
+        handle.stop.store(true, Ordering::Relaxed);
+        // 用一次短连接唤醒可能阻塞中的 accept
+        let wake_host = if handle.bind_host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            handle.bind_host.as_str()
+        };
+        let _ = std::net::TcpStream::connect_timeout(
+            &format!("{wake_host}:{}", handle.port)
+                .parse()
+                .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], handle.port))),
+            Duration::from_millis(120),
+        );
+        if let Some(join) = handle.thread.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+pub(crate) fn start_gateway(app: &AppHandle, collection: &CodexServiceCollection) -> Result<(), String> {
+    let bind_host = collection.access_scope.bind_host().to_string();
+    let port = collection.port;
+    let mut guard = server_slot().lock().map_err(display_err)?;
+    if guard
+        .as_ref()
+        .is_some_and(|h| h.bind_host == bind_host && h.port == port)
+    {
+        set_last_error(None);
+        return Ok(());
+    }
+    stop_handle(&mut guard);
+
+    let server = Server::http((bind_host.as_str(), port)).map_err(|error| {
+        let msg = format!("Codex 服务启动失败（端口 {port}）：{error}");
+        set_last_error(Some(msg.clone()));
+        msg
+    })?;
+    let server = Arc::new(server);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let thread_app = app.clone();
+    let thread_server = server.clone();
+
+    let handle = thread::Builder::new()
+        .name(format!("codex-service-{port}"))
+        .spawn(move || accept_loop(thread_app, thread_server, thread_stop))
+        .map_err(|e| format!("无法启动网关监听线程：{e}"))?;
+
+    *guard = Some(GatewayServerHandle {
+        bind_host,
+        port,
+        stop,
+        thread: Some(handle),
+    });
+    set_last_error(None);
+    let _ = app.emit("codex-service://updated", ());
+    Ok(())
+}
+
+pub(crate) fn stop_gateway(app: &AppHandle) -> Result<(), String> {
+    let mut guard = server_slot().lock().map_err(display_err)?;
+    stop_handle(&mut guard);
+    set_last_error(None);
+    let _ = app.emit("codex-service://updated", ());
+    Ok(())
+}
+
+pub(crate) fn restart_gateway(app: &AppHandle, collection: &CodexServiceCollection) -> Result<(), String> {
+    stop_gateway(app)?;
+    if collection.enabled {
+        start_gateway(app, collection)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn allocate_free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("分配可用随机端口失败：{e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取随机端口失败：{e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+/// 尝试释放被其他进程占用的目标监听端口（绝不终止自身进程）。
+pub(crate) fn kill_port_listeners(port: u16) -> Result<u32, String> {
+    #[cfg(unix)]
+    {
+        let self_pid = std::process::id();
+        let output = std::process::Command::new("lsof")
+            .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+            .output()
+            .map_err(|e| format!("查询端口占用进程失败：{e}"))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut killed = 0u32;
+        for line in text.lines() {
+            let Ok(pid) = line.trim().parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            killed += 1;
+        }
+        if killed > 0 {
+            thread::sleep(Duration::from_millis(350));
+        }
+        Ok(killed)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = port;
+        Err("当前系统暂不支持自动释放端口".to_string())
+    }
+}
+
+fn accept_loop(app: AppHandle, server: Arc<Server>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        match server.recv_timeout(Duration::from_millis(300)) {
+            Ok(Some(request)) => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let req_app = app.clone();
+                let _ = thread::Builder::new()
+                    .name("codex-svc-req".to_string())
+                    .spawn(move || {
+                        ACTIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+                        handle_http_request(req_app, request);
+                        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+                    });
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientProtocol {
+    Responses,
+    ResponsesCompact,
+    ChatCompletions,
+    AnthropicMessages,
+    ImageGeneration,
+    ImageEdit,
+}
+
+impl ClientProtocol {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::ResponsesCompact => "responses_compact",
+            Self::ChatCompletions => "chat_completions",
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::ImageGeneration => "image_generation",
+            Self::ImageEdit => "image_edit",
+        }
+    }
+
+    fn request_kind(self) -> RequestKind {
+        match self {
+            Self::ImageGeneration => RequestKind::ImageGeneration,
+            Self::ImageEdit => RequestKind::ImageEdit,
+            _ => RequestKind::Text,
+        }
+    }
+}
+
+fn request_headers_list(request: &Request) -> Vec<(String, String)> {
+    request
+        .headers()
+        .iter()
+        .map(|h| {
+            (
+                h.field.as_str().to_string().to_ascii_lowercase(),
+                h.value.as_str().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn header_first<'a>(headers: &'a [(String, String)], name_lower: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name_lower))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+fn header_all<'a>(headers: &'a [(String, String)], name_lower: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name_lower))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+fn connection_scoped_headers(headers: &[(String, String)]) -> HashSet<String> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|field| field.trim().to_ascii_lowercase())
+        .filter(|field| !field.is_empty())
+        .collect()
+}
+
+/// 判断下游客户端请求头是否应透传至上游（与 cockpit-tools `outbound_headers` 口径对齐）。
+/// 保留 `x-codex-turn-state`、`session-id`、`thread-id`、`x-client-request-id`、`x-codex-window-id`、
+/// `x-codex-turn-metadata`、`x-codex-beta-features`、`x-codex-installation-id`、`originator`、`user-agent` 等所有会话与缓存粘性路由头。
+pub(crate) fn should_forward_request_header(
+    name_lower: &str,
+    connection_scoped: &HashSet<String>,
+) -> bool {
+    if name_lower.is_empty()
+        || name_lower.starts_with("x-wishbox-")
+        || connection_scoped.contains(name_lower)
+    {
+        return false;
+    }
+    !matches!(
+        name_lower,
+        "chatgpt-account-id"
+            | "x-api-key"
+            | "x-goog-api-key"
+            | "host"
+            | "authorization"
+            | "cookie"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "accept"
+            | "accept-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "expect"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-extensions"
+            | "sec-websocket-protocol"
+            // 入口代理元数据不应带入新的上游连接
+            | "forwarded"
+            | "x-forwarded-for"
+            | "x-forwarded-host"
+            | "x-forwarded-proto"
+            | "x-forwarded-port"
+            | "x-forwarded-server"
+            | "x-real-ip"
+            | "true-client-ip"
+            | "cf-connecting-ip"
+            | "cf-connecting-ipv6"
+            | "cf-pseudo-ipv4"
+            | "cf-ipcountry"
+            | "cf-ray"
+            | "cf-visitor"
+            | "cf-warp-tag-id"
+            | "cf-worker"
+            | "cf-ew-via"
+            | "cdn-loop"
+    )
+}
+
+/// 判断上游 HTTP 响应头是否应透传回客户端（与 cockpit-tools `downstream_response` 口径对齐）。
+/// 关键：保留 `x-codex-turn-state`、`x-request-id`、`x-oai-request-id`、`retry-after`、`x-models-etag` 等。
+pub(crate) fn should_forward_response_header(
+    name_lower: &str,
+    connection_scoped: &HashSet<String>,
+) -> bool {
+    if name_lower.is_empty()
+        || name_lower.starts_with("x-wishbox-")
+        || connection_scoped.contains(name_lower)
+        || [
+            "x-litellm-",
+            "helicone-",
+            "x-portkey-",
+            "cf-aig-",
+            "x-kong-",
+            "x-bt-",
+        ]
+        .iter()
+        .any(|prefix| name_lower.starts_with(prefix))
+    {
+        return false;
+    }
+    !matches!(
+        name_lower,
+        "content-length"
+            | "content-encoding"
+            | "content-type"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "set-cookie"
+            | "upgrade"
+            | "date"
+            | "server"
+            | "access-control-allow-origin"
+            | "access-control-allow-methods"
+            | "access-control-allow-headers"
+            | "access-control-allow-credentials"
+            | "access-control-expose-headers"
+            | "access-control-max-age"
+            | "x-cpa-trace-id"
+    )
+}
+
+/// 将上游 `reqwest::header::HeaderMap` 中允许透传的响应头转换为 `tiny_http::Header`。
+pub(crate) fn collect_downstream_response_headers(
+    upstream_headers: &reqwest::header::HeaderMap,
+) -> Vec<Header> {
+    let connection_scoped: HashSet<String> = upstream_headers
+        .get_all(reqwest::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for (name, value) in upstream_headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if !should_forward_response_header(&lower, &connection_scoped) {
+            continue;
+        }
+        if let Ok(header) = Header::from_bytes(name.as_str().as_bytes(), value.as_bytes()) {
+            out.push(header);
+        }
+    }
+    out
+}
+
+/// 解压入站请求体（支持 Codex 客户端常用的 `zstd` 压缩，并严格限制解压后体积防炸弹）。
+pub(crate) fn decode_inbound_request_body(
+    raw_body: &[u8],
+    headers: &[(String, String)],
+    max_bytes: usize,
+) -> Result<Vec<u8>, (u16, String)> {
+    let encodings: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity")
+        .collect();
+    if encodings.is_empty() {
+        return Ok(raw_body.to_vec());
+    }
+    let mut current = raw_body.to_vec();
+    for encoding in encodings.iter().rev() {
+        match encoding.as_str() {
+            "zstd" => {
+                let decoder = zstd::stream::read::Decoder::new(Cursor::new(current.as_slice()))
+                    .map_err(|e| (400, format!("zstd 请求体解压初始化失败：{e}")))?;
+                let mut decoded = Vec::new();
+                decoder
+                    .take((max_bytes as u64).saturating_add(1))
+                    .read_to_end(&mut decoded)
+                    .map_err(|e| (400, format!("zstd 请求体解压失败：{e}")))?;
+                if decoded.len() > max_bytes {
+                    return Err((413, "解压后的请求体超过最大限制（32MB）".to_string()));
+                }
+                current = decoded;
+            }
+            other => {
+                return Err((
+                    415,
+                    format!("不支持的请求体压缩格式：{other}（当前支持 identity、zstd）"),
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn extract_client_api_key(headers: &[(String, String)], url: &str) -> Option<String> {
+    if let Some(auth) = header_first(headers, "authorization") {
+        if let Some(rest) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            let token = rest.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    if let Some(key) = header_first(headers, "x-api-key") {
+        return Some(key.to_string());
+    }
+    if let Some(key) = header_first(headers, "x-goog-api-key") {
+        return Some(key.to_string());
+    }
+    if let Some((_, query)) = url.split_once('?') {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && (k == "key" || k == "api_key")
+                && !v.trim().is_empty()
+            {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn authenticate_key<'a>(
+    collection: &'a CodexServiceCollection,
+    token: Option<&str>,
+) -> Result<&'a ServiceApiKey, (u16, String)> {
+    let Some(token) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((401, "缺少 API Key（请通过 Authorization: Bearer 或 x-api-key 传入）".to_string()));
+    };
+    let Some(found) = collection.api_keys.iter().find(|item| item.key == token) else {
+        return Err((401, "无效的 API Key".to_string()));
+    };
+    if !found.enabled {
+        return Err((403, format!("API Key「{}」已被禁用", found.label)));
+    }
+    if let Some(limit) = found.token_limit
+        && limit > 0
+        && found.token_used >= limit
+    {
+        return Err((
+            429,
+            format!(
+                "API Key「{}」已达到 Token 上限（{} / {}）",
+                found.label, found.token_used, limit
+            ),
+        ));
+    }
+    Ok(found)
+}
+
+fn cors_headers(requested_headers: Option<&str>) -> Vec<Header> {
+    let allow_headers = requested_headers
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+        .unwrap_or("*");
+    let pairs = [
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        ("Access-Control-Allow-Headers", allow_headers),
+        ("Access-Control-Expose-Headers", EXPOSE_HEADERS),
+    ];
+    pairs
+        .iter()
+        .filter_map(|(k, v)| Header::from_bytes(k.as_bytes(), v.as_bytes()).ok())
+        .collect()
+}
+
+fn respond_json(request: Request, status: u16, value: &Value) {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut headers = cors_headers(None);
+    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]) {
+        headers.push(h);
+    }
+    let response = Response::new(
+        StatusCode(status),
+        headers,
+        Cursor::new(body),
+        None,
+        None,
+    );
+    let _ = request.respond(response);
+}
+
+fn respond_error_json(request: Request, status: u16, protocol: Option<ClientProtocol>, message: &str) {
+    let payload = if protocol == Some(ClientProtocol::AnthropicMessages) {
+        json!({
+            "type": "error",
+            "error": {
+                "type": if status == 401 { "authentication_error" } else if status == 429 { "rate_limit_error" } else { "api_error" },
+                "message": message
+            }
+        })
+    } else {
+        json!({
+            "error": {
+                "message": message,
+                "type": if status == 401 { "authentication_error" } else if status == 429 { "rate_limit_error" } else { "server_error" },
+                "code": status
+            }
+        })
+    };
+    respond_json(request, status, &payload);
+}
+
+fn handle_http_request(app: AppHandle, mut request: Request) {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let full_url = request.url().to_string();
+    let path = full_url.split('?').next().unwrap_or(&full_url).trim_end_matches('/').to_string();
+    let path = if path.is_empty() { "/".to_string() } else { path };
+    let headers = request_headers_list(&request);
+    let peer_ip = request
+        .remote_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+
+    if method == Method::Options {
+        let req_headers = header_first(&headers, "access-control-request-headers");
+        let response = Response::new(
+            StatusCode(204),
+            cors_headers(req_headers),
+            Cursor::new(Vec::new()),
+            None,
+            None,
+        );
+        let _ = request.respond(response);
+        return;
+    }
+
+    // 共享 1455 端口时，优先透传自动登录的 OAuth 回调请求，不中断在线 API 服务
+    if method == Method::Get && path == "/auth/callback" {
+        if let Some((status, html)) =
+            crate::accounts::auto_login::handle_gateway_oauth_callback(&full_url)
+        {
+            let mut response = Response::from_string(html).with_status_code(StatusCode(status));
+            if let Ok(header) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
+                response = response.with_header(header);
+            }
+            let _ = request.respond(response);
+            return;
+        }
+    }
+
+    let Ok(collection) = load_collection(&app) else {
+        respond_error_json(request, 500, None, "无法读取 Codex 服务配置");
+        return;
+    };
+
+    // 健康检查无需鉴权
+    if method == Method::Get && (path == "/health" || path == "/v1/health") {
+        let store = load_store(&app).ok();
+        let profiles = store.as_ref().map(|s| s.profiles.as_slice()).unwrap_or(&[]);
+        let overview = compute_pool_quota_overview(&collection, profiles);
+        respond_json(
+            request,
+            200,
+            &json!({
+                "status": "ok",
+                "service": "wishbox-codex-service",
+                "port": collection.port,
+                "activeConnections": active_connections(),
+                "totalAccounts": overview.total_accounts,
+                "availableAccounts": overview.available_accounts,
+                "fiveHourRemainingPercent": overview.five_hour_remaining_percent,
+                "weeklyRemainingPercent": overview.weekly_remaining_percent
+            }),
+        );
+        return;
+    }
+
+    // 内部实时额度聚合接口（供本机状态胶囊与健康探针调用）
+    if method == Method::Get && path == "/__codex_service/quota" {
+        let store = load_store(&app).ok();
+        let profiles = store.as_ref().map(|s| s.profiles.as_slice()).unwrap_or(&[]);
+        let overview = compute_pool_quota_overview(&collection, profiles);
+        respond_json(request, 200, &serde_json::to_value(&overview).unwrap_or_else(|_| json!({})));
+        return;
+    }
+
+    // 模型列表接口（支持 OpenAI / Gemini / Ollama，兼容带或不带 Key）
+    if method == Method::Get && matches!(path.as_str(), "/v1/models" | "/models" | "/v1beta/models" | "/api/tags") {
+        let token = extract_client_api_key(&headers, &full_url);
+        let matched_key = match token.as_deref() {
+            Some(tok) => match authenticate_key(&collection, Some(tok)) {
+                Ok(key) => Some(key),
+                Err((status, msg)) => {
+                    respond_error_json(request, status, None, &msg);
+                    return;
+                }
+            },
+            None => None,
+        };
+        let store = load_store(&app).ok();
+        let profiles = store.as_ref().map(|s| s.profiles.as_slice()).unwrap_or(&[]);
+        let models = effective_model_catalog(&collection, profiles, matched_key);
+        let payload = match path.as_str() {
+            "/v1beta/models" => build_gemini_models_json(&models),
+            "/api/tags" => build_ollama_tags_json(&models),
+            _ => build_openai_models_json(&models),
+        };
+        respond_json(request, 200, &payload);
+        return;
+    }
+
+    // 推断客户端协议
+    let client_protocol = if method == Method::Post {
+        match path.as_str() {
+            "/v1/responses" | "/responses" | "/backend-api/codex/responses" => {
+                Some(ClientProtocol::Responses)
+            }
+            "/v1/responses/compact"
+            | "/responses/compact"
+            | "/backend-api/codex/responses/compact" => Some(ClientProtocol::ResponsesCompact),
+            "/v1/chat/completions" | "/chat/completions" => Some(ClientProtocol::ChatCompletions),
+            "/v1/messages" => Some(ClientProtocol::AnthropicMessages),
+            "/v1/images/generations" => Some(ClientProtocol::ImageGeneration),
+            "/v1/images/edits" => Some(ClientProtocol::ImageEdit),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let Some(client_protocol) = client_protocol else {
+        respond_error_json(request, 404, None, &format!("未找到接口路径：{path}"));
+        return;
+    };
+
+    // 鉴权
+    let token = extract_client_api_key(&headers, &full_url);
+    let api_key = match authenticate_key(&collection, token.as_deref()) {
+        Ok(k) => k.clone(),
+        Err((status, msg)) => {
+            respond_error_json(request, status, Some(client_protocol), &msg);
+            return;
+        }
+    };
+
+    // 读取请求体
+    let mut raw_body = Vec::new();
+    let read_result = request
+        .as_reader()
+        .take(MAX_REQUEST_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut raw_body);
+    if let Err(err) = read_result {
+        respond_error_json(request, 400, Some(client_protocol), &format!("读取请求体失败：{err}"));
+        return;
+    }
+    if raw_body.len() > MAX_REQUEST_BODY_BYTES {
+        respond_error_json(request, 413, Some(client_protocol), "请求体超过最大限制（32MB）");
+        return;
+    }
+
+    let raw_body = if client_protocol == ClientProtocol::ImageEdit {
+        raw_body
+    } else {
+        match decode_inbound_request_body(&raw_body, &headers, MAX_REQUEST_BODY_BYTES) {
+            Ok(decoded) => decoded,
+            Err((status, message)) => {
+                respond_error_json(request, status, Some(client_protocol), &message);
+                return;
+            }
+        }
+    };
+
+    let request_id = header_first(&headers, "x-client-request-id")
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("req_{}", Uuid::new_v4().simple()));
+
+    match handle_proxy_request(
+        app.clone(),
+        &collection,
+        &api_key,
+        client_protocol,
+        &headers,
+        &raw_body,
+        &request_id,
+        &peer_ip,
+        started,
+    ) {
+        Ok(response) => {
+            let _ = request.respond(response);
+        }
+        Err(ProxyFailure {
+            status,
+            category,
+            message,
+            account_id,
+            account_alias,
+            account_email,
+            requested_model,
+            upstream_model,
+            session_id,
+            thread_id,
+            attempts_json,
+        }) => {
+            let _ = insert_request_log(
+                &app,
+                NewRequestLogRecord {
+                    timestamp: now_ms(),
+                    request_id,
+                    account_id,
+                    account_alias,
+                    account_email,
+                    api_key_id: api_key.id.clone(),
+                    api_key_label: api_key.label.clone(),
+                    client_protocol: client_protocol.as_str().to_string(),
+                    upstream_protocol: "unknown".to_string(),
+                    model_id: requested_model.clone(),
+                    requested_model,
+                    upstream_model,
+                    request_kind: client_protocol.request_kind(),
+                    reasoning_effort: None,
+                    success: false,
+                    http_status: Some(status),
+                    error_category: category,
+                    error_message: message.clone(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    first_response_ms: None,
+                    output_generation_ms: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    total_tokens: 0,
+                    cached_tokens: 0,
+                    reasoning_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    session_id,
+                    thread_id,
+                    peer_ip,
+                    fallback_note: None,
+                    request_payload: collection
+                        .request_payload_logging
+                        .then(|| String::from_utf8_lossy(&raw_body).into_owned()),
+                    response_payload: Some(message.clone()),
+                    attempts_json,
+                },
+                collection.log_retention_days,
+            );
+            let _ = app.emit("codex-service://updated", ());
+            respond_error_json(request, status, Some(client_protocol), &message);
+        }
+    }
+}
+
+struct ProxyFailure {
+    status: u16,
+    category: String,
+    message: String,
+    account_id: String,
+    account_alias: String,
+    account_email: String,
+    requested_model: String,
+    upstream_model: String,
+    session_id: Option<String>,
+    thread_id: Option<String>,
+    attempts_json: Option<String>,
+}
+
+/// 从入站请求头与请求体中提取的会话/线程/缓存键/粘性路由令牌。
+/// `raw_*` 与 `prompt_cache_key` 严格保留客户端原始大小写供上游透传；`session_id` / `thread_id` 供本地亲和与日志检索。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequestIdentities {
+    pub(crate) raw_session_id: Option<String>,
+    pub(crate) raw_thread_id: Option<String>,
+    pub(crate) prompt_cache_key: Option<String>,
+    pub(crate) claude_cache_scope: Option<String>,
+    pub(crate) chat_cache_scope: Option<String>,
+    pub(crate) incoming_turn_states: Vec<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) thread_id: Option<String>,
+}
+
+fn non_empty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(ToString::to_string)
+}
+
+fn cache_digest(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn extract_claude_cache_scope(headers: &[(String, String)], body: &Value) -> Option<String> {
+    let stable_id = |value: &str| -> Option<String> {
+        let trimmed = value.trim();
+        (!trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control))
+            .then(|| trimmed.to_string())
+    };
+    let metadata_user = body
+        .pointer("/metadata/user_id")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() <= 4096)
+        .unwrap_or_default();
+    let structured = metadata_user
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(metadata_user).ok())
+        .flatten();
+    let session = header_first(headers, "x-claude-code-session-id")
+        .and_then(stable_id)
+        .or_else(|| {
+            structured
+                .as_ref()?
+                .get("session_id")?
+                .as_str()
+                .and_then(stable_id)
+        })
+        .or_else(|| {
+            let (_, suffix) = metadata_user.rsplit_once("_session_")?;
+            stable_id(suffix)
+                .filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        })?;
+    let agent = header_first(headers, "x-claude-code-agent-id")
+        .and_then(stable_id)
+        .unwrap_or_else(|| "main".to_string());
+    Some(cache_digest(&[&session, &agent]))
+}
+
+pub(crate) fn extract_request_identities(
+    headers: &[(String, String)],
+    json_body: &Value,
+) -> RequestIdentities {
+    let flat = json_body.get("client_metadata");
+    let body_turn_meta = flat
+        .and_then(|m| m.get(TURN_METADATA_HEADER))
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object);
+    let header_turn_meta = header_first(headers, TURN_METADATA_HEADER)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object);
+    let canonical = body_turn_meta.as_ref().or(header_turn_meta.as_ref());
+
+    let raw_session_id = non_empty_str(canonical.and_then(|v| v.get("session_id")))
+        .or_else(|| non_empty_str(flat.and_then(|v| v.get("session_id"))))
+        .or_else(|| header_first(headers, "session-id").map(ToString::to_string))
+        .or_else(|| header_first(headers, "session_id").map(ToString::to_string))
+        .or_else(|| header_first(headers, "x-session-id").map(ToString::to_string));
+
+    let prompt_cache_key = non_empty_str(json_body.get("prompt_cache_key"))
+        .or_else(|| non_empty_str(canonical.and_then(|v| v.get("prompt_cache_key"))));
+
+    let raw_thread_id = non_empty_str(canonical.and_then(|v| v.get("thread_id")))
+        .or_else(|| non_empty_str(flat.and_then(|v| v.get("thread_id"))))
+        .or_else(|| header_first(headers, "thread-id").map(ToString::to_string))
+        .or_else(|| header_first(headers, "x-codex-thread-id").map(ToString::to_string))
+        .or_else(|| header_first(headers, "conversation_id").map(ToString::to_string))
+        .or_else(|| header_first(headers, "x-conversation-id").map(ToString::to_string))
+        .or_else(|| header_first(headers, "x-client-request-id").map(ToString::to_string))
+        .or_else(|| prompt_cache_key.clone())
+        .or_else(|| non_empty_str(json_body.get("conversation_id")))
+        .or_else(|| non_empty_str(json_body.get("thread_id")));
+
+    let claude_cache_scope = extract_claude_cache_scope(headers, json_body);
+    let chat_cache_scope = raw_session_id
+        .clone()
+        .or_else(|| raw_thread_id.clone())
+        .or_else(|| non_empty_str(json_body.pointer("/metadata/user_id")))
+        .or_else(|| non_empty_str(json_body.get("user")));
+
+    let mut incoming_turn_states = Vec::new();
+    let mut push_turn_state = |candidate: Option<String>| {
+        if let Some(tok) = candidate
+            && !incoming_turn_states.iter().any(|existing| existing == &tok)
+        {
+            incoming_turn_states.push(tok);
+        }
+    };
+    for value in header_all(headers, TURN_STATE_HEADER) {
+        if !value.chars().any(char::is_control) {
+            push_turn_state(Some(value.to_string()));
+        }
+    }
+    push_turn_state(non_empty_str(flat.and_then(|v| v.get(TURN_STATE_HEADER))));
+    push_turn_state(non_empty_str(
+        body_turn_meta.as_ref().and_then(|v| v.get(TURN_STATE_HEADER)),
+    ));
+    push_turn_state(non_empty_str(
+        header_turn_meta
+            .as_ref()
+            .and_then(|v| v.get(TURN_STATE_HEADER)),
+    ));
+
+    let thread_id = raw_thread_id
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let session_id = raw_session_id
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            claude_cache_scope
+                .as_deref()
+                .map(|s| format!("cc_{}", &s[..s.len().min(24)]))
+        })
+        .or_else(|| {
+            prompt_cache_key
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| thread_id.clone())
+        .or_else(|| {
+            non_empty_str(json_body.pointer("/metadata/user_id"))
+                .or_else(|| non_empty_str(json_body.get("user")))
+                .map(|u| format!("u_{}", &cache_digest(&[&u])[..16]))
+        });
+
+    RequestIdentities {
+        raw_session_id,
+        raw_thread_id,
+        prompt_cache_key,
+        claude_cache_scope,
+        chat_cache_scope,
+        incoming_turn_states,
+        session_id,
+        thread_id,
+    }
+}
+
+/// 跨账号故障转移或切换账号时，剥离旧账号签发的 `x-codex-turn-state`（Header、`client_metadata` 及嵌套 `x-codex-turn-metadata` JSON）。
+pub(crate) fn strip_turn_state_from_headers_and_body(
+    headers: &mut Vec<(String, String)>,
+    body: &mut Value,
+) {
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(TURN_STATE_HEADER));
+    for (k, v) in headers.iter_mut() {
+        if k.eq_ignore_ascii_case(TURN_METADATA_HEADER)
+            && let Ok(mut parsed) = serde_json::from_str::<Value>(v)
+            && let Some(obj) = parsed.as_object_mut()
+            && obj.remove(TURN_STATE_HEADER).is_some()
+            && let Ok(serialized) = serde_json::to_string(&parsed)
+        {
+            *v = serialized;
+        }
+    }
+    if let Some(meta) = body.get_mut("client_metadata").and_then(Value::as_object_mut) {
+        meta.remove(TURN_STATE_HEADER);
+        if let Some(raw) = meta.get(TURN_METADATA_HEADER).and_then(Value::as_str)
+            && let Ok(mut parsed) = serde_json::from_str::<Value>(raw)
+            && let Some(obj) = parsed.as_object_mut()
+            && obj.remove(TURN_STATE_HEADER).is_some()
+            && let Ok(serialized) = serde_json::to_string(&parsed)
+        {
+            meta.insert(TURN_METADATA_HEADER.to_string(), Value::String(serialized));
+        }
+    }
+}
+
+/// 官方 ChatGPT Codex OAuth `reasoning` 历史项清洗（对齐 cockpit-tools `codex_cpa_wire.rs`）：
+/// 保留缺失、`null` 或空数组 `[]` 的 `content` 原样不变，避免将 `[]` 错改为 `null` 破坏官方请求保真度；
+/// 仅当 `content` 为非空数组且 `summary` 为空时迁移其中的 `reasoning_text` 到 `summary` 后置为 `[]`。
+pub(crate) fn sanitize_codex_oauth_reasoning(body: &mut Value) {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        if item.get("type").and_then(Value::as_str).map(str::trim) != Some("reasoning") {
+            continue;
+        }
+        let Some(parts) = item
+            .get("content")
+            .and_then(Value::as_array)
+            .filter(|parts| !parts.is_empty())
+        else {
+            continue;
+        };
+        let needs_summary = item.get("summary").is_none_or(|summary| {
+            summary.is_null() || summary.as_array().is_some_and(Vec::is_empty)
+        });
+        let migrated_summary = if needs_summary {
+            parts
+                .iter()
+                .filter(|part| {
+                    part.get("type").and_then(Value::as_str).map(str::trim) == Some("reasoning_text")
+                })
+                .filter_map(|part| {
+                    let text = match part.get("text") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(other) => other.to_string(),
+                    };
+                    (!text.is_empty()).then(|| json!({ "type": "summary_text", "text": text }))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if let Some(obj) = item.as_object_mut() {
+            if !migrated_summary.is_empty() {
+                obj.insert("summary".to_string(), Value::Array(migrated_summary));
+            }
+            obj.insert("content".to_string(), json!([]));
+        }
+    }
+}
+
+/// 生成官方 ChatGPT Codex 后端路由提示头（对齐 cockpit-tools `codex_wire_headers.rs`）。
+pub(crate) fn format_codex_routing_hint(
+    model: &str,
+    service_tier: Option<&str>,
+) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() || model.chars().any(char::is_control) {
+        return None;
+    }
+    let mut hint = format!("model={model}");
+    if let Some(tier) = service_tier
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+    {
+        hint.push_str(";tier=");
+        hint.push_str(tier);
+    }
+    Some(hint)
+}
+
+/// 为 ChatGPT Codex OAuth 上游准备最终出站请求头、请求体与 `Accept` 头（纯函数，便于单元测试）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_codex_oauth_upstream_request(
+    client_protocol: ClientProtocol,
+    json_body: &Value,
+    client_headers: &[(String, String)],
+    identities: &RequestIdentities,
+    api_key_id: &str,
+    account_id: &str,
+    upstream_model: &str,
+    effective_speed: AccountSpeedTier,
+    strip_turn_state: bool,
+) -> Result<(Vec<(String, String)>, Value, &'static str), String> {
+    let is_compact = client_protocol == ClientProtocol::ResponsesCompact;
+    let mut responses_body = match client_protocol {
+        ClientProtocol::ChatCompletions => chat_request_to_responses(json_body, upstream_model)?,
+        ClientProtocol::AnthropicMessages => anthropic_request_to_responses(json_body, upstream_model)?,
+        ClientProtocol::ImageGeneration => {
+            let prompt = json_body
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("Generate an image");
+            json!({
+                "model": "gpt-5.4",
+                "instructions": "Generate the requested image using the image_generation tool.",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": prompt }]
+                }],
+                "tools": [{ "type": "image_generation" }],
+                "stream": true,
+                "store": false
+            })
+        }
+        _ => {
+            let mut body = json_body.clone();
+            body["model"] = Value::String(upstream_model.to_string());
+            if let Some(input_str) = body
+                .get("input")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+            {
+                body["input"] = json!([{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": input_str }]
+                }]);
+            }
+            if body.get("instructions").is_none_or(Value::is_null) {
+                body["instructions"] = Value::String(String::new());
+            }
+            if is_compact {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("stream");
+                }
+            } else {
+                body["store"] = Value::Bool(false);
+                body["stream"] = Value::Bool(true);
+            }
+            body
+        }
+    };
+
+    // 规范化或按单账号/服务默认速度档位补齐 service_tier
+    if let Some(tier_raw) = responses_body
+        .get("service_tier")
+        .and_then(Value::as_str)
+        .map(|t| t.trim().to_ascii_lowercase())
+    {
+        if tier_raw == "fast" {
+            responses_body["service_tier"] = Value::String("priority".to_string());
+        } else if tier_raw.is_empty()
+            && let Some(obj) = responses_body.as_object_mut()
+        {
+            obj.remove("service_tier");
+        }
+    } else if responses_body.get("service_tier").is_none_or(Value::is_null) {
+        if let Some(obj) = responses_body.as_object_mut() {
+            obj.remove("service_tier");
+        }
+        if !is_compact && let Some(wire) = effective_speed.service_tier_wire() {
+            responses_body["service_tier"] = Value::String(wire.to_string());
+        }
+    }
+
+    sanitize_codex_oauth_reasoning(&mut responses_body);
+
+    let connection_scoped = connection_scoped_headers(client_headers);
+    let mut outbound_headers: Vec<(String, String)> = Vec::new();
+    let mut has_session_id = false;
+    let mut has_originator = false;
+
+    for (name, value) in client_headers {
+        let lower = name.to_ascii_lowercase();
+        if !should_forward_request_header(&lower, &connection_scoped) {
+            continue;
+        }
+        // 清理 Claude Code 私有头与旧映射前 routing hint，避免透传给 OpenAI 后端
+        if matches!(
+            lower.as_str(),
+            "x-claude-code-session-id"
+                | "x-claude-code-agent-id"
+                | "x-codex-routing-hint"
+                | "session_id"
+        ) {
+            continue;
+        }
+        if client_protocol == ClientProtocol::AnthropicMessages && lower.starts_with("anthropic-") {
+            continue;
+        }
+        if lower == "session-id" {
+            if value.trim().is_empty() {
+                continue;
+            }
+            has_session_id = true;
+        }
+        if lower == "originator" {
+            if value.trim().is_empty() {
+                continue;
+            }
+            has_originator = true;
+        }
+        if lower == TURN_STATE_HEADER && value.trim().is_empty() {
+            continue;
+        }
+        outbound_headers.push((lower, value.clone()));
+    }
+
+    // 兼容旧客户端下划线写法 `session_id`，统一升级为官方规范头 `session-id`
+    if !has_session_id
+        && let Some(legacy) = header_first(client_headers, "session_id")
+    {
+        outbound_headers.push(("session-id".to_string(), legacy.to_string()));
+        has_session_id = true;
+    }
+
+    // 为 Chat Completions / Anthropic (Claude Code) 与未显式携带 prompt_cache_key 的 Responses 补齐稳定缓存键
+    if client_protocol != ClientProtocol::ImageGeneration {
+        let body_cache_key = non_empty_str(responses_body.get("prompt_cache_key"));
+        let mut current_cache_key = body_cache_key
+            .clone()
+            .or_else(|| identities.prompt_cache_key.clone());
+        if !is_compact
+            && body_cache_key.is_none()
+            && let Some(ref key) = current_cache_key
+        {
+            responses_body["prompt_cache_key"] = Value::String(key.clone());
+        }
+        if current_cache_key.is_none() {
+            let derived = match client_protocol {
+                ClientProtocol::AnthropicMessages => identities
+                    .claude_cache_scope
+                    .as_deref()
+                    .map(|scope| {
+                        cache_digest(&[
+                            "wishbox-claude-cache",
+                            api_key_id,
+                            account_id,
+                            upstream_model,
+                            scope,
+                        ])
+                    }),
+                ClientProtocol::ChatCompletions => identities
+                    .chat_cache_scope
+                    .as_deref()
+                    .map(|scope| {
+                        cache_digest(&[
+                            "wishbox-chat-cache",
+                            api_key_id,
+                            account_id,
+                            upstream_model,
+                            scope,
+                        ])
+                    }),
+                ClientProtocol::Responses => outbound_headers
+                    .iter()
+                    .find(|(k, _)| k == "session-id")
+                    .map(|(_, v)| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+                _ => None,
+            };
+            if let Some(key) = derived {
+                responses_body["prompt_cache_key"] = Value::String(key.clone());
+                current_cache_key = Some(key);
+            }
+        }
+        if !has_session_id
+            && let Some(session_val) = current_cache_key
+                .or_else(|| identities.raw_session_id.clone())
+                .or_else(|| identities.raw_thread_id.clone())
+        {
+            outbound_headers.push(("session-id".to_string(), session_val));
+        }
+    }
+
+    if !has_originator {
+        outbound_headers.push((
+            "originator".to_string(),
+            DEFAULT_CODEX_ORIGINATOR.to_string(),
+        ));
+    }
+
+    if strip_turn_state {
+        strip_turn_state_from_headers_and_body(&mut outbound_headers, &mut responses_body);
+    }
+
+    let hint_model = responses_body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(upstream_model);
+    let hint_tier = responses_body.get("service_tier").and_then(Value::as_str);
+    if let Some(hint) = format_codex_routing_hint(hint_model, hint_tier) {
+        outbound_headers.push((ROUTING_HINT_HEADER.to_string(), hint));
+    }
+
+    let accept = if is_compact {
+        "application/json"
+    } else {
+        "text/event-stream"
+    };
+
+    Ok((outbound_headers, responses_body, accept))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct UpstreamClientKey {
+    account_id: String,
+    proxy_url: Option<String>,
+    connect_timeout_ms: u64,
+    total_timeout_ms: u64,
+    http1_only: bool,
+}
+
+impl UpstreamClientKey {
+    fn base_scope(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.account_id,
+            self.proxy_url.as_deref().unwrap_or(""),
+            self.connect_timeout_ms,
+            self.total_timeout_ms
+        )
+    }
+}
+
+struct CachedUpstreamClient {
+    client: Client,
+    last_used: u64,
+}
+
+struct TransportRecoveryEntry {
+    first_failure: Instant,
+    fallback_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct UpstreamClientCache {
+    entries: HashMap<UpstreamClientKey, CachedUpstreamClient>,
+    recovery: HashMap<String, TransportRecoveryEntry>,
+    clock: u64,
+}
+
+static UPSTREAM_CLIENT_CACHE: OnceLock<Mutex<UpstreamClientCache>> = OnceLock::new();
+
+fn upstream_client_cache() -> &'static Mutex<UpstreamClientCache> {
+    UPSTREAM_CLIENT_CACHE.get_or_init(|| Mutex::new(UpstreamClientCache::default()))
+}
+
+fn resolve_proxy_url(
+    collection: &CodexServiceCollection,
+    global_proxy: &ProxySettings,
+) -> Option<String> {
+    collection
+        .upstream_proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            global_proxy
+                .enabled
+                .then(|| global_proxy.url.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn is_http1_fallback_active(cache: &mut UpstreamClientCache, scope: &str, now: Instant) -> bool {
+    cache.recovery.retain(|_, entry| {
+        entry.fallback_until.map_or_else(
+            || now.saturating_duration_since(entry.first_failure) < HTTP2_FAILURE_WINDOW,
+            |until| now < until,
+        )
+    });
+    cache
+        .recovery
+        .get(scope)
+        .is_some_and(|entry| entry.fallback_until.is_some())
+}
+
+/// 按账号+代理+超时维度复用持久化 `reqwest::blocking::Client`（启用 HTTP/2 连接池与 keepalive），
+/// 避免每次请求重新建立 TCP/TLS 连接并保持单账号隔离（对齐 cockpit-tools `NativeHttpClientCache`）。
+pub(crate) fn get_or_build_upstream_client(
+    account_id: &str,
+    proxy_url: Option<String>,
+    connect_timeout_ms: u64,
+    total_timeout_ms: u64,
+) -> Result<(Client, UpstreamClientKey), String> {
+    let connect_timeout_ms = connect_timeout_ms.clamp(2_000, 120_000);
+    let total_timeout_ms = total_timeout_ms.clamp(10_000, 1_800_000);
+    let mut key = UpstreamClientKey {
+        account_id: account_id.to_string(),
+        proxy_url,
+        connect_timeout_ms,
+        total_timeout_ms,
+        http1_only: false,
+    };
+    let scope = key.base_scope();
+    let now = Instant::now();
+
+    if let Ok(mut cache) = upstream_client_cache().lock() {
+        key.http1_only = is_http1_fallback_active(&mut cache, &scope, now);
+        let next_clock = cache.clock.saturating_add(1);
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.last_used = next_clock;
+            let client = entry.client.clone();
+            cache.clock = next_clock;
+            return Ok((client, key));
+        }
+    }
+
+    // 在锁外构建客户端，避免 TLS 初始化阻塞其他账号请求
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(key.connect_timeout_ms))
+        .timeout(Duration::from_millis(key.total_timeout_ms))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(30));
+
+    if key.http1_only {
+        builder = builder.http1_only();
+    } else {
+        builder = builder.http2_adaptive_window(true);
+    }
+
+    if let Some(ref proxy_url) = key.proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|e| format!("无效的上游代理地址「{proxy_url}」：{e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    let built = builder
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败：{e}"))?;
+
+    let mut evicted: Vec<Client> = Vec::new();
+    let final_client = if let Ok(mut cache) = upstream_client_cache().lock() {
+        let next_clock = cache.clock.saturating_add(1);
+        if let Some(existing) = cache.entries.get_mut(&key) {
+            existing.last_used = next_clock;
+            let client = existing.client.clone();
+            cache.clock = next_clock;
+            evicted.push(built);
+            client
+        } else {
+            cache.clock = next_clock;
+            cache.entries.insert(
+                key.clone(),
+                CachedUpstreamClient {
+                    client: built.clone(),
+                    last_used: next_clock,
+                },
+            );
+            while cache.entries.len() > MAX_UPSTREAM_CLIENTS {
+                let oldest = cache
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone());
+                let Some(oldest_key) = oldest else {
+                    break;
+                };
+                if let Some(removed) = cache.entries.remove(&oldest_key) {
+                    evicted.push(removed.client);
+                }
+            }
+            built
+        }
+    } else {
+        built
+    };
+    drop(evicted);
+    Ok((final_client, key))
+}
+
+/// 当上游连接出现网络/TLS/HTTP2 异常时驱逐对应连接池；若 60s 内连续两次触发 HTTP/2 故障，则临时降级 HTTP/1.1 300s。
+pub(crate) fn invalidate_upstream_client(key: &UpstreamClientKey, record_h2_failure: bool) {
+    let removed = if let Ok(mut cache) = upstream_client_cache().lock() {
+        let entry = cache.entries.remove(key);
+        if record_h2_failure && !key.http1_only {
+            let scope = key.base_scope();
+            let now = Instant::now();
+            is_http1_fallback_active(&mut cache, &scope, now);
+            if let Some(rec) = cache.recovery.get_mut(&scope) {
+                if rec.fallback_until.is_none() {
+                    rec.fallback_until = Some(now + HTTP1_FALLBACK_TTL);
+                }
+            } else {
+                cache.recovery.insert(
+                    scope,
+                    TransportRecoveryEntry {
+                        first_failure: now,
+                        fallback_until: None,
+                    },
+                );
+            }
+        }
+        entry.map(|e| e.client)
+    } else {
+        None
+    };
+    drop(removed);
+}
+
+fn is_probable_h2_transport_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http2")
+        || lower.contains("h2 protocol")
+        || lower.contains("goaway")
+        || lower.contains("stream error")
+        || lower.contains("connection reset")
+        || lower.contains("tls")
+}
+
+fn apply_header_pairs(
+    mut req: reqwest::blocking::RequestBuilder,
+    pairs: &[(String, String)],
+) -> reqwest::blocking::RequestBuilder {
+    for (name, value) in pairs {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            req = req.header(hn, hv);
+        }
+    }
+    req
+}
+
+fn refresh_oauth_profile_blocking(app: &AppHandle, profile_id: &str) -> Result<String, String> {
+    let store = load_store(app)?;
+    let key = load_master_key(app)?;
+    let proxy = store.settings.probe_proxy.clone();
+    let profile = store
+        .profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .ok_or_else(|| "账号不存在".to_string())?;
+    if profile.api_config.is_some() {
+        return Err("API 账号无需 OAuth 刷新".to_string());
+    }
+    let auth_json = String::from_utf8(decrypt_secret(&profile.encrypted_auth_json, &key)?)
+        .map_err(display_err)?;
+    let client = build_probe_client(&proxy)?;
+    let rt = tokio::runtime::Runtime::new().map_err(display_err)?;
+    let updated = rt.block_on(refresh_auth_json_with_client(&client, &auth_json))?;
+    let summary = summarize_auth(&updated)?;
+    let encrypted = encrypt_secret(updated.as_bytes(), &key)?;
+    mutate_store(app, |s| {
+        let mut refreshed_alias = None;
+        if let Some(p) = s.profiles.iter_mut().find(|p| p.id == profile_id) {
+            p.summary = summary;
+            p.encrypted_auth_json = encrypted;
+            p.usage.last_token_refresh_at = Some(now_string());
+            p.usage.last_token_refresh_status = Some("ok".to_string());
+            p.usage.last_token_refresh_error = None;
+            refreshed_alias = Some(p.alias.clone());
+        }
+        if let Some(alias) = refreshed_alias {
+            push_event(s, "info", &format!("Codex 服务已自动刷新账号「{alias}」的 OAuth Token"));
+        }
+        Ok(())
+    })?;
+    Ok(updated)
+}
+
+/// 判断向 `selected_account_id` 发送请求时是否必须剥离入站 `x-codex-turn-state`：
+/// - 已知该令牌归属于另一账号；
+/// - 当前会话已绑定到另一账号（说明本次因额度耗尽/冷却/暂停发生了切号）；
+/// - 同一次请求的重试循环中已尝试过另一账号（故障转移，注意同账号 401 刷新 Token 重试不剥离）。
+pub(crate) fn should_strip_turn_state_for_account(
+    selected_account_id: &str,
+    turn_state_owner: Option<&str>,
+    session_bound_account: Option<&str>,
+    tried_other_account: bool,
+) -> bool {
+    tried_other_account
+        || turn_state_owner.is_some_and(|owner| owner != selected_account_id)
+        || session_bound_account.is_some_and(|bound| bound != selected_account_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_proxy_request(
+    app: AppHandle,
+    collection: &CodexServiceCollection,
+    api_key: &ServiceApiKey,
+    client_protocol: ClientProtocol,
+    headers: &[(String, String)],
+    raw_body: &[u8],
+    request_id: &str,
+    peer_ip: &str,
+    started: Instant,
+) -> Result<Response<Box<dyn Read + Send>>, ProxyFailure> {
+    let fail = |status: u16, category: &str, message: String| ProxyFailure {
+        status,
+        category: category.to_string(),
+        message,
+        account_id: String::new(),
+        account_alias: String::new(),
+        account_email: String::new(),
+        requested_model: String::new(),
+        upstream_model: String::new(),
+        session_id: None,
+        thread_id: None,
+        attempts_json: None,
+    };
+
+    let mut json_body: Value = if client_protocol == ClientProtocol::ImageEdit {
+        json!({ "model": "gpt-image-1" })
+    } else {
+        serde_json::from_slice(raw_body)
+            .map_err(|e| fail(400, "invalid_json", format!("请求体不是合法 JSON：{e}")))?
+    };
+
+    let identities = extract_request_identities(headers, &json_body);
+    let session_id = identities.session_id.clone();
+    let thread_id = identities.thread_id.clone();
+    let raw_model = json_body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("gpt-5.4");
+    let (requested_model, upstream_model) = resolve_requested_model(collection, api_key, raw_model)
+        .map_err(|msg| ProxyFailure {
+            status: 400,
+            category: "model_policy".to_string(),
+            message: msg,
+            account_id: String::new(),
+            account_alias: String::new(),
+            account_email: String::new(),
+            requested_model: raw_model.to_string(),
+            upstream_model: raw_model.to_string(),
+            session_id: session_id.clone(),
+            thread_id: thread_id.clone(),
+            attempts_json: None,
+        })?;
+
+    let client_streaming = json_body
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // 读取思考强度并按 Key 上限裁剪
+    let requested_effort = json_body
+        .pointer("/reasoning/effort")
+        .or_else(|| json_body.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let effective_effort = clamp_reasoning_effort(
+        requested_effort.as_deref(),
+        api_key.max_reasoning_effort.as_deref(),
+    );
+    if let Some(ref eff) = effective_effort {
+        if json_body.get("reasoning").is_some() {
+            json_body["reasoning"]["effort"] = Value::String(eff.clone());
+        } else if json_body.get("reasoning_effort").is_some() {
+            json_body["reasoning_effort"] = Value::String(eff.clone());
+        }
+    }
+
+    let store = load_store(&app).map_err(|e| fail(500, "store_error", e))?;
+    let master_key = load_master_key(&app).map_err(|e| fail(500, "key_error", e))?;
+    let proxy_url = resolve_proxy_url(collection, &store.settings.probe_proxy);
+
+    let max_attempts = (collection.max_retry_credentials.saturating_add(1)).clamp(1, 16) as usize;
+    let is_image = matches!(
+        client_protocol,
+        ClientProtocol::ImageGeneration | ClientProtocol::ImageEdit
+    );
+
+    // 解析入站 x-codex-turn-state 所属账号，并从 SQLite 回源重启前保存的会话亲和绑定
+    let turn_state_owner = (!is_image)
+        .then(|| {
+            identities
+                .incoming_turn_states
+                .iter()
+                .find_map(|tok| lookup_turn_state_owner(tok))
+        })
+        .flatten();
+    let session_bound_account = if collection.session_affinity && !is_image {
+        if let Some(ref key) = session_id {
+            lookup_session_affinity(Some(key)).or_else(|| {
+                let (acc_id, expires_at_ms) = load_session_affinity(&app, key)?;
+                hydrate_session_affinity(key, &acc_id, expires_at_ms);
+                Some(acc_id)
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut attempted = HashSet::new();
+    let mut ever_tried = HashSet::new();
+    let mut attempt_records: Vec<Value> = Vec::new();
+    let mut last_failure: Option<ProxyFailure> = None;
+
+    for attempt_idx in 0..max_attempts {
+        if attempt_idx > 0 && collection.max_retry_interval_ms > 0 {
+            thread::sleep(Duration::from_millis(collection.max_retry_interval_ms));
+        }
+
+        let current_store = load_store(&app).unwrap_or_else(|_| store.clone());
+        let selected = match select_upstream_account(
+            collection,
+            api_key,
+            &current_store.profiles,
+            &upstream_model,
+            session_id.as_deref(),
+            turn_state_owner.as_deref(),
+            &attempted,
+            is_image,
+        ) {
+            Ok(p) => p,
+            Err(msg) => {
+                if let Some(mut prev) = last_failure {
+                    prev.attempts_json = serde_json::to_string(&attempt_records).ok();
+                    return Err(prev);
+                }
+                return Err(ProxyFailure {
+                    status: 503,
+                    category: "no_available_account".to_string(),
+                    message: msg,
+                    account_id: String::new(),
+                    account_alias: String::new(),
+                    account_email: String::new(),
+                    requested_model,
+                    upstream_model,
+                    session_id,
+                    thread_id,
+                    attempts_json: serde_json::to_string(&attempt_records).ok(),
+                });
+            }
+        };
+        let tried_other_account = ever_tried.iter().any(|id| id != &selected.id);
+        let strip_turn_state = should_strip_turn_state_for_account(
+            &selected.id,
+            turn_state_owner.as_deref(),
+            session_bound_account.as_deref(),
+            tried_other_account,
+        );
+        attempted.insert(selected.id.clone());
+        ever_tried.insert(selected.id.clone());
+
+        let (client, client_key) = get_or_build_upstream_client(
+            &selected.id,
+            proxy_url.clone(),
+            collection.timeouts.upstream_connect_timeout_ms,
+            collection.timeouts.request_timeout_ms,
+        )
+        .map_err(|e| fail(500, "client_error", e))?;
+
+        let conn_guard = acquire_connection(&selected.id, is_image);
+        let mut auth_json = match decrypt_secret(&selected.encrypted_auth_json, &master_key)
+            .and_then(|bytes| String::from_utf8(bytes).map_err(display_err))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                mark_account_failure(
+                    &selected.id,
+                    None,
+                    "credential_error",
+                    &err,
+                    collection.disable_cooling,
+                );
+                attempt_records.push(json!({
+                    "sequence": attempt_idx + 1,
+                    "accountId": selected.id,
+                    "alias": selected.alias,
+                    "success": false,
+                    "error": err
+                }));
+                last_failure = Some(ProxyFailure {
+                    status: 500,
+                    category: "credential_error".to_string(),
+                    message: err,
+                    account_id: selected.id.clone(),
+                    account_alias: selected.alias.clone(),
+                    account_email: selected.summary.email.clone().unwrap_or_default(),
+                    requested_model: requested_model.clone(),
+                    upstream_model: upstream_model.clone(),
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    attempts_json: None,
+                });
+                continue;
+            }
+        };
+
+        // OAuth 账号临近过期提前自动刷新
+        if selected.api_config.is_none()
+            && should_refresh_access_token(selected.summary.access_token_exp, 120)
+        {
+            if let Ok(refreshed) = refresh_oauth_profile_blocking(&app, &selected.id) {
+                auth_json = refreshed;
+            }
+        }
+
+        let attempt_started = Instant::now();
+        let send_outcome = send_to_upstream(
+            &client,
+            collection,
+            api_key,
+            &selected,
+            &auth_json,
+            client_protocol,
+            &json_body,
+            raw_body,
+            headers,
+            &identities,
+            &upstream_model,
+            client_streaming,
+            strip_turn_state,
+        );
+
+        let (upstream_resp, upstream_protocol, actual_upstream_model) = match send_outcome {
+            Ok(tuple) => tuple,
+            Err(err_msg) => {
+                invalidate_upstream_client(&client_key, is_probable_h2_transport_error(&err_msg));
+                mark_account_failure(
+                    &selected.id,
+                    None,
+                    "network_error",
+                    &err_msg,
+                    collection.disable_cooling,
+                );
+                attempt_records.push(json!({
+                    "sequence": attempt_idx + 1,
+                    "accountId": selected.id,
+                    "alias": selected.alias,
+                    "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                    "success": false,
+                    "error": err_msg
+                }));
+                last_failure = Some(ProxyFailure {
+                    status: 502,
+                    category: "network_error".to_string(),
+                    message: err_msg,
+                    account_id: selected.id.clone(),
+                    account_alias: selected.alias.clone(),
+                    account_email: selected.summary.email.clone().unwrap_or_default(),
+                    requested_model: requested_model.clone(),
+                    upstream_model: upstream_model.clone(),
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    attempts_json: None,
+                });
+                continue;
+            }
+        };
+
+        let status = upstream_resp.status().as_u16();
+
+        // 401/403 且是 OAuth 账号时，尝试刷新 Token 重试同账号一次
+        if matches!(status, 401 | 403)
+            && selected.api_config.is_none()
+            && attempt_idx + 1 < max_attempts
+            && refresh_oauth_profile_blocking(&app, &selected.id).is_ok()
+        {
+            attempted.remove(&selected.id);
+            attempt_records.push(json!({
+                "sequence": attempt_idx + 1,
+                "accountId": selected.id,
+                "alias": selected.alias,
+                "status": status,
+                "note": "token_refreshed_retry"
+            }));
+            continue;
+        }
+
+        // 可重试状态码（429 / 500 / 502 / 503 / 504 / 529）时切换下一账号
+        if matches!(status, 429 | 500 | 502 | 503 | 504 | 529) && attempt_idx + 1 < max_attempts {
+            let mut err_bytes = Vec::new();
+            let _ = upstream_resp
+                .take(MAX_ERROR_BODY_BYTES as u64)
+                .read_to_end(&mut err_bytes);
+            let err_summary = summarize_http_error(&err_bytes, status);
+            let category = if status == 429 {
+                "rate_limited"
+            } else {
+                "upstream_overloaded"
+            };
+            mark_account_failure(
+                &selected.id,
+                Some(status),
+                category,
+                &err_summary,
+                collection.disable_cooling,
+            );
+            attempt_records.push(json!({
+                "sequence": attempt_idx + 1,
+                "accountId": selected.id,
+                "alias": selected.alias,
+                "status": status,
+                "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                "success": false,
+                "error": err_summary
+            }));
+            last_failure = Some(ProxyFailure {
+                status,
+                category: category.to_string(),
+                message: err_summary,
+                account_id: selected.id.clone(),
+                account_alias: selected.alias.clone(),
+                account_email: selected.summary.email.clone().unwrap_or_default(),
+                requested_model: requested_model.clone(),
+                upstream_model: actual_upstream_model,
+                session_id: session_id.clone(),
+                thread_id: thread_id.clone(),
+                attempts_json: None,
+            });
+            continue;
+        }
+
+        // 成功或不可重试的确定响应 -> 绑定并持久化会话亲和、记录上游 x-codex-turn-state 归属并构建返回流
+        if status < 400 && !is_image {
+            if collection.session_affinity
+                && let Some(ref key) = session_id
+                && let Some(expires_at_ms) = bind_session_affinity(
+                    Some(key),
+                    &selected.id,
+                    collection.session_affinity_ttl_ms,
+                )
+            {
+                save_session_affinity(&app, key, &selected.id, expires_at_ms);
+            }
+            for value in upstream_resp.headers().get_all(TURN_STATE_HEADER) {
+                if let Ok(token) = value.to_str() {
+                    record_turn_state_owner(token, &selected.id);
+                }
+            }
+        }
+
+        let fallback_note = (attempt_idx > 0).then(|| format!("故障转移（第 {} 次尝试）", attempt_idx + 1));
+        attempt_records.push(json!({
+            "sequence": attempt_idx + 1,
+            "accountId": selected.id,
+            "alias": selected.alias,
+            "status": status,
+            "latencyMs": attempt_started.elapsed().as_millis() as u64,
+            "success": status < 400
+        }));
+
+        return build_client_response(
+            app,
+            collection.clone(),
+            api_key.clone(),
+            selected,
+            conn_guard,
+            upstream_resp,
+            client_protocol,
+            upstream_protocol,
+            requested_model,
+            actual_upstream_model,
+            effective_effort,
+            client_streaming,
+            request_id.to_string(),
+            session_id,
+            thread_id,
+            peer_ip.to_string(),
+            fallback_note,
+            collection
+                .request_payload_logging
+                .then(|| String::from_utf8_lossy(raw_body).into_owned()),
+            serde_json::to_string(&attempt_records).ok(),
+            started,
+        );
+    }
+
+    Err(last_failure.unwrap_or_else(|| fail(503, "no_available_account", "没有可用的上游账号".to_string())))
+}
+
+fn filter_provider_forward_headers(
+    client_headers: &[(String, String)],
+    strip_turn_state: bool,
+    keep_anthropic_headers: bool,
+) -> Vec<(String, String)> {
+    let connection_scoped = connection_scoped_headers(client_headers);
+    client_headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let lower = name.to_ascii_lowercase();
+            if !should_forward_request_header(&lower, &connection_scoped) {
+                return None;
+            }
+            if lower == LITE_HEADER {
+                return None;
+            }
+            if strip_turn_state && lower == TURN_STATE_HEADER {
+                return None;
+            }
+            if !keep_anthropic_headers && lower.starts_with("anthropic-") {
+                return None;
+            }
+            Some((lower, value.clone()))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_to_upstream(
+    client: &Client,
+    collection: &CodexServiceCollection,
+    api_key_record: &ServiceApiKey,
+    profile: &AccountProfile,
+    auth_json: &str,
+    client_protocol: ClientProtocol,
+    json_body: &Value,
+    raw_body: &[u8],
+    client_headers: &[(String, String)],
+    identities: &RequestIdentities,
+    upstream_model: &str,
+    client_streaming: bool,
+    strip_turn_state: bool,
+) -> Result<(reqwest::blocking::Response, String, String), String> {
+    let auth: Value = serde_json::from_str(auth_json).map_err(display_err)?;
+
+    // 分支 A：第三方 API Key 供应商账号
+    if let Some(api_cfg) = &profile.api_config {
+        let api_key = auth
+            .get("OPENAI_API_KEY")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "API 账号缺少 OPENAI_API_KEY".to_string())?;
+        let base = api_cfg.base_url.trim_end_matches('/');
+        let target_model = if api_cfg.model.trim().is_empty() {
+            upstream_model.to_string()
+        } else {
+            api_cfg.model.clone()
+        };
+
+        // 如果客户端协议和上游原生协议一致，直接透传（最高保真）
+        if client_protocol == ClientProtocol::ImageGeneration {
+            let url = format!("{base}/images/generations");
+            let resp = client
+                .post(&url)
+                .bearer_auth(api_key)
+                .header("content-type", "application/json")
+                .body(raw_body.to_vec())
+                .send()
+                .map_err(|e| format!("上游图片请求失败：{e}"))?;
+            return Ok((resp, "images".to_string(), target_model));
+        }
+
+        if client_protocol == ClientProtocol::ChatCompletions
+            && api_cfg.wire_api == "chat_completions"
+        {
+            let mut body = json_body.clone();
+            body["model"] = Value::String(target_model.clone());
+            let mut forwarded = filter_provider_forward_headers(client_headers, strip_turn_state, false);
+            if strip_turn_state {
+                strip_turn_state_from_headers_and_body(&mut forwarded, &mut body);
+            }
+            let url = format!("{base}/chat/completions");
+            let req = apply_header_pairs(client.post(&url), &forwarded)
+                .bearer_auth(api_key)
+                .header("content-type", "application/json")
+                .header(
+                    "accept",
+                    if client_streaming {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                );
+            let resp = req
+                .json(&body)
+                .send()
+                .map_err(|e| format!("上游 Chat 请求失败：{e}"))?;
+            return Ok((resp, "chat_completions_direct".to_string(), target_model));
+        }
+
+        if client_protocol == ClientProtocol::AnthropicMessages
+            && api_cfg.wire_api == "anthropic_messages"
+        {
+            let mut body = json_body.clone();
+            body["model"] = Value::String(target_model.clone());
+            // 保留客户端传入的 anthropic-version / anthropic-beta（如 prompt-caching 特性头）
+            let mut forwarded = filter_provider_forward_headers(client_headers, strip_turn_state, true);
+            if !forwarded.iter().any(|(k, v)| k == "anthropic-version" && !v.trim().is_empty()) {
+                forwarded.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+            }
+            let url = if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            };
+            let req = apply_header_pairs(client.post(&url), &forwarded)
+                .header("x-api-key", api_key)
+                .header("content-type", "application/json")
+                .header(
+                    "accept",
+                    if client_streaming {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                );
+            let resp = req
+                .json(&body)
+                .send()
+                .map_err(|e| format!("上游 Anthropic 请求失败：{e}"))?;
+            return Ok((resp, "anthropic_direct".to_string(), target_model));
+        }
+
+        // 其余组合：统一经 Responses 中间格式 + 现有 routing_protocol 转换到目标供应商协议
+        let mut responses_body = match client_protocol {
+            ClientProtocol::ChatCompletions => chat_request_to_responses(json_body, &target_model)?,
+            ClientProtocol::AnthropicMessages => anthropic_request_to_responses(json_body, &target_model)?,
+            _ => json_body.clone(),
+        };
+        if client_protocol == ClientProtocol::Responses {
+            responses_body["stream"] = Value::Bool(client_streaming);
+        }
+        let mut forwarded = filter_provider_forward_headers(
+            client_headers,
+            strip_turn_state,
+            api_cfg.wire_api == "anthropic_messages",
+        );
+        if strip_turn_state {
+            strip_turn_state_from_headers_and_body(&mut forwarded, &mut responses_body);
+        }
+        let prepared = routing_protocol::prepare_api_request(
+            &api_cfg.provider_id,
+            &api_cfg.base_url,
+            &target_model,
+            &api_cfg.wire_api,
+            responses_body,
+        )?;
+        let mut req = apply_header_pairs(client.post(&prepared.endpoint), &forwarded)
+            .header("content-type", "application/json")
+            .header(
+                "accept",
+                if prepared.streaming {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            );
+        req = if prepared.protocol == routing_protocol::WireProtocol::AnthropicMessages {
+            if !forwarded.iter().any(|(k, v)| k == "anthropic-version" && !v.trim().is_empty()) {
+                req = req.header("anthropic-version", "2023-06-01");
+            }
+            req.header("x-api-key", api_key)
+        } else {
+            req.bearer_auth(api_key)
+        };
+        let resp = req
+            .body(prepared.body)
+            .send()
+            .map_err(|e| format!("上游 API 请求失败：{e}"))?;
+        return Ok((
+            resp,
+            format!("provider_{}", prepared.protocol.canonical()),
+            target_model,
+        ));
+    }
+
+    // 分支 B：ChatGPT Codex OAuth 账号（完整透传粘性路由与会话缓存头）
+    let access_token = auth
+        .pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "OAuth 账号缺少 access_token".to_string())?;
+
+    let effective_speed = collection
+        .account_speeds
+        .get(&profile.id)
+        .copied()
+        .unwrap_or(collection.default_speed_tier);
+
+    let (outbound_headers, responses_body, accept) = prepare_codex_oauth_upstream_request(
+        client_protocol,
+        json_body,
+        client_headers,
+        identities,
+        &api_key_record.id,
+        &profile.id,
+        upstream_model,
+        effective_speed,
+        strip_turn_state,
+    )?;
+
+    let url = if client_protocol == ClientProtocol::ResponsesCompact {
+        CHATGPT_CODEX_COMPACT_URL
+    } else {
+        CHATGPT_CODEX_RESPONSES_URL
+    };
+
+    let mut req = apply_header_pairs(client.post(url), &outbound_headers)
+        .bearer_auth(access_token)
+        .header("content-type", "application/json")
+        .header("accept", accept);
+
+    let chatgpt_account_id = profile
+        .summary
+        .account_id
+        .as_deref()
+        .or_else(|| auth.pointer("/tokens/account_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(account_id) = chatgpt_account_id {
+        req = req.header("chatgpt-account-id", account_id);
+    }
+
+    let body_bytes =
+        serde_json::to_vec(&responses_body).map_err(|e| format!("序列化上游请求体失败：{e}"))?;
+    let resp = req
+        .body(body_bytes)
+        .send()
+        .map_err(|e| format!("请求 ChatGPT Codex 上游失败：{e}"))?;
+
+    Ok((resp, "codex_oauth_responses".to_string(), upstream_model.to_string()))
+}
+
+fn summarize_http_error(body: &[u8], status: u16) -> String {
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        if let Some(msg) = val
+            .pointer("/error/message")
+            .or_else(|| val.get("detail"))
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return msg.chars().take(360).collect();
+        }
+    }
+    let text = String::from_utf8_lossy(body).trim().to_string();
+    if text.is_empty() {
+        format!("上游返回 HTTP {status}")
+    } else {
+        text.chars().take(360).collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_client_response(
+    app: AppHandle,
+    collection: CodexServiceCollection,
+    api_key: ServiceApiKey,
+    profile: AccountProfile,
+    conn_guard: ConnectionGuard,
+    mut upstream: reqwest::blocking::Response,
+    client_protocol: ClientProtocol,
+    upstream_protocol: String,
+    requested_model: String,
+    upstream_model: String,
+    reasoning_effort: Option<String>,
+    client_streaming: bool,
+    request_id: String,
+    session_id: Option<String>,
+    thread_id: Option<String>,
+    peer_ip: String,
+    fallback_note: Option<String>,
+    request_payload: Option<String>,
+    attempts_json: Option<String>,
+    started: Instant,
+) -> Result<Response<Box<dyn Read + Send>>, ProxyFailure> {
+    let status = upstream.status().as_u16();
+    let upstream_ct = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+
+    let mut headers = cors_headers(None);
+    // 透传上游非 hop-by-hop 响应头（关键：包含 x-codex-turn-state 粘性路由令牌、x-request-id、retry-after 等）
+    headers.extend(collect_downstream_response_headers(upstream.headers()));
+    for (k, v) in [
+        ("x-wishbox-request-id", request_id.as_str()),
+        ("x-wishbox-account-id", profile.id.as_str()),
+        ("x-wishbox-account-alias", profile.alias.as_str()),
+        ("x-wishbox-model", upstream_model.as_str()),
+    ] {
+        if let Ok(h) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            headers.push(h);
+        }
+    }
+
+    // 上游返回错误状态码：直接读取错误体并记录失败
+    if status >= 400 {
+        let mut body = Vec::new();
+        let _ = (&mut upstream)
+            .take(MAX_ERROR_BODY_BYTES as u64)
+            .read_to_end(&mut body);
+        let err_msg = summarize_http_error(&body, status);
+        mark_account_failure(
+            &profile.id,
+            Some(status),
+            "upstream_http_error",
+            &err_msg,
+            collection.disable_cooling,
+        );
+        let ct = if upstream_ct.is_empty() {
+            "application/json"
+        } else {
+            upstream_ct.as_str()
+        };
+        if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
+            headers.push(h);
+        }
+        let reader = ObservedResponseReader::new(
+            Box::new(Cursor::new(body)),
+            app,
+            collection,
+            api_key,
+            profile,
+            conn_guard,
+            client_protocol,
+            upstream_protocol,
+            requested_model,
+            upstream_model,
+            reasoning_effort,
+            request_id,
+            session_id,
+            thread_id,
+            peer_ip,
+            fallback_note,
+            request_payload,
+            attempts_json,
+            started,
+            status,
+            Some(err_msg),
+        );
+        return Ok(Response::new(
+            StatusCode(status),
+            headers,
+            Box::new(reader) as Box<dyn Read + Send>,
+            None,
+            None,
+        ));
+    }
+
+    // 决定响应体如何转换回客户端期望的格式
+    let upstream_is_sse = upstream_ct.to_ascii_lowercase().contains("text/event-stream");
+    let direct_passthrough = matches!(
+        upstream_protocol.as_str(),
+        "chat_completions_direct" | "anthropic_direct" | "images"
+    );
+
+    let (body_reader, content_type): (Box<dyn Read + Send>, &'static str) = if direct_passthrough {
+        let ct = if upstream_is_sse {
+            "text/event-stream; charset=utf-8"
+        } else {
+            "application/json; charset=utf-8"
+        };
+        (Box::new(upstream), ct)
+    } else if upstream_protocol == "provider_chat_completions"
+        || upstream_protocol == "provider_anthropic_messages"
+    {
+        // 先转换成标准 Responses 格式
+        let responses_reader: Box<dyn Read + Send> = if upstream_is_sse {
+            if upstream_protocol == "provider_chat_completions" {
+                routing_protocol::chat_sse_reader(Box::new(upstream))
+            } else {
+                routing_anthropic::anthropic_sse_reader(Box::new(upstream))
+            }
+        } else {
+            let mut raw = Vec::new();
+            let _ = (&mut upstream)
+                .take(MAX_BUFFER_TRANSFORM_BYTES as u64)
+                .read_to_end(&mut raw);
+            let transformed = if upstream_protocol == "provider_chat_completions" {
+                routing_protocol::transform_chat_response(&raw, Some(&upstream_ct), true)
+            } else {
+                routing_anthropic::transform_anthropic_response(&raw, Some(&upstream_ct), true)
+            }
+            .unwrap_or(routing_protocol::TransformedResponse {
+                body: raw,
+                content_type: "application/json",
+            });
+            Box::new(Cursor::new(transformed.body))
+        };
+        convert_responses_stream_for_client(
+            responses_reader,
+            client_protocol,
+            client_streaming,
+            &requested_model,
+        )
+    } else {
+        // ChatGPT OAuth / Responses 上游（始终返回 Responses SSE 或 JSON）
+        convert_responses_stream_for_client(
+            Box::new(upstream),
+            client_protocol,
+            client_streaming,
+            &requested_model,
+        )
+    };
+
+    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
+        headers.push(h);
+    }
+
+    let final_reader: Box<dyn Read + Send> =
+        if collection.immediate_sse_response && content_type.starts_with("text/event-stream") {
+            Box::new(Cursor::new(b": accepted\n\n".to_vec()).chain(body_reader))
+        } else {
+            body_reader
+        };
+
+    let observed = ObservedResponseReader::new(
+        final_reader,
+        app,
+        collection,
+        api_key,
+        profile,
+        conn_guard,
+        client_protocol,
+        upstream_protocol,
+        requested_model,
+        upstream_model,
+        reasoning_effort,
+        request_id,
+        session_id,
+        thread_id,
+        peer_ip,
+        fallback_note,
+        request_payload,
+        attempts_json,
+        started,
+        status,
+        None,
+    );
+
+    Ok(Response::new(
+        StatusCode(status),
+        headers,
+        Box::new(observed) as Box<dyn Read + Send>,
+        None,
+        None,
+    ))
+}
+
+fn convert_responses_stream_for_client(
+    responses_stream: Box<dyn Read + Send>,
+    client_protocol: ClientProtocol,
+    client_streaming: bool,
+    requested_model: &str,
+) -> (Box<dyn Read + Send>, &'static str) {
+    match client_protocol {
+        ClientProtocol::Responses | ClientProtocol::ResponsesCompact => {
+            if client_streaming {
+                (responses_stream, "text/event-stream; charset=utf-8")
+            } else {
+                let mut raw = Vec::new();
+                let mut reader = responses_stream;
+                let _ = (&mut reader)
+                    .take(MAX_BUFFER_TRANSFORM_BYTES as u64)
+                    .read_to_end(&mut raw);
+                let agg = aggregate_responses_bytes(&raw, requested_model);
+                let obj = agg.raw_response_obj.unwrap_or_else(|| {
+                    json!({
+                        "id": agg.id,
+                        "object": "response",
+                        "status": if agg.error.is_some() { "failed" } else { "completed" },
+                        "model": requested_model,
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": agg.text }]
+                        }],
+                        "usage": {
+                            "input_tokens": agg.usage.input_tokens,
+                            "output_tokens": agg.usage.output_tokens,
+                            "total_tokens": agg.usage.total_tokens,
+                            "input_tokens_details": { "cached_tokens": agg.usage.cached_tokens },
+                            "output_tokens_details": { "reasoning_tokens": agg.usage.reasoning_tokens }
+                        }
+                    })
+                });
+                let bytes = serde_json::to_vec(&obj).unwrap_or(raw);
+                (Box::new(Cursor::new(bytes)), "application/json; charset=utf-8")
+            }
+        }
+        ClientProtocol::ChatCompletions => {
+            if client_streaming {
+                (
+                    Box::new(ResponsesToChatSseReader::new(
+                        responses_stream,
+                        requested_model.to_string(),
+                    )),
+                    "text/event-stream; charset=utf-8",
+                )
+            } else {
+                let mut raw = Vec::new();
+                let mut reader = responses_stream;
+                let _ = (&mut reader)
+                    .take(MAX_BUFFER_TRANSFORM_BYTES as u64)
+                    .read_to_end(&mut raw);
+                let agg = aggregate_responses_bytes(&raw, requested_model);
+                let chat = aggregated_to_chat_json(&agg, requested_model);
+                let bytes = serde_json::to_vec(&chat).unwrap_or_default();
+                (Box::new(Cursor::new(bytes)), "application/json; charset=utf-8")
+            }
+        }
+        ClientProtocol::AnthropicMessages => {
+            if client_streaming {
+                (
+                    Box::new(ResponsesToAnthropicSseReader::new(
+                        responses_stream,
+                        requested_model.to_string(),
+                    )),
+                    "text/event-stream; charset=utf-8",
+                )
+            } else {
+                let mut raw = Vec::new();
+                let mut reader = responses_stream;
+                let _ = (&mut reader)
+                    .take(MAX_BUFFER_TRANSFORM_BYTES as u64)
+                    .read_to_end(&mut raw);
+                let agg = aggregate_responses_bytes(&raw, requested_model);
+                let msg = aggregated_to_anthropic_json(&agg, requested_model);
+                let bytes = serde_json::to_vec(&msg).unwrap_or_default();
+                (Box::new(Cursor::new(bytes)), "application/json; charset=utf-8")
+            }
+        }
+        ClientProtocol::ImageGeneration | ClientProtocol::ImageEdit => {
+            let mut raw = Vec::new();
+            let mut reader = responses_stream;
+            let _ = (&mut reader)
+                .take(MAX_BUFFER_TRANSFORM_BYTES as u64)
+                .read_to_end(&mut raw);
+            (Box::new(Cursor::new(raw)), "application/json; charset=utf-8")
+        }
+    }
+}
+
+/// 包装客户端响应流：读取过程中实时采集 TTFT、流式生成时长、Token 用量，结束时自动落库与更新健康状态。
+struct ObservedResponseReader {
+    inner: Box<dyn Read + Send>,
+    app: AppHandle,
+    collection: CodexServiceCollection,
+    api_key: ServiceApiKey,
+    profile: AccountProfile,
+    _conn_guard: ConnectionGuard,
+    client_protocol: ClientProtocol,
+    upstream_protocol: String,
+    requested_model: String,
+    upstream_model: String,
+    reasoning_effort: Option<String>,
+    request_id: String,
+    session_id: Option<String>,
+    thread_id: Option<String>,
+    peer_ip: String,
+    fallback_note: Option<String>,
+    request_payload: Option<String>,
+    attempts_json: Option<String>,
+    started: Instant,
+    http_status: u16,
+    initial_error: Option<String>,
+    probe: StreamUsageProbe,
+    finished: bool,
+}
+
+impl ObservedResponseReader {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        inner: Box<dyn Read + Send>,
+        app: AppHandle,
+        collection: CodexServiceCollection,
+        api_key: ServiceApiKey,
+        profile: AccountProfile,
+        conn_guard: ConnectionGuard,
+        client_protocol: ClientProtocol,
+        upstream_protocol: String,
+        requested_model: String,
+        upstream_model: String,
+        reasoning_effort: Option<String>,
+        request_id: String,
+        session_id: Option<String>,
+        thread_id: Option<String>,
+        peer_ip: String,
+        fallback_note: Option<String>,
+        request_payload: Option<String>,
+        attempts_json: Option<String>,
+        started: Instant,
+        http_status: u16,
+        initial_error: Option<String>,
+    ) -> Self {
+        let capture = collection.request_payload_logging;
+        Self {
+            inner,
+            app,
+            collection,
+            api_key,
+            profile,
+            _conn_guard: conn_guard,
+            client_protocol,
+            upstream_protocol,
+            requested_model,
+            upstream_model,
+            reasoning_effort,
+            request_id,
+            session_id,
+            thread_id,
+            peer_ip,
+            fallback_note,
+            request_payload,
+            attempts_json,
+            started,
+            http_status,
+            initial_error,
+            probe: StreamUsageProbe::new(started, capture),
+            finished: false,
+        }
+    }
+
+    fn flush_observed_turn_states(&mut self) {
+        if self.http_status >= 400 {
+            let _ = self.probe.take_observed_turn_states();
+            return;
+        }
+        for token in self.probe.take_observed_turn_states() {
+            record_turn_state_owner(&token, &self.profile.id);
+        }
+    }
+
+    fn finalize(&mut self, io_error: Option<String>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.probe.finish();
+        self.flush_observed_turn_states();
+
+        let err = io_error
+            .or_else(|| self.probe.error.clone())
+            .or_else(|| self.initial_error.clone());
+        let success = self.http_status < 400 && err.is_none();
+        if success {
+            mark_account_success(&self.profile.id);
+        } else if self.initial_error.is_none() {
+            mark_account_failure(
+                &self.profile.id,
+                Some(self.http_status),
+                "stream_error",
+                err.as_deref().unwrap_or("流式响应失败"),
+                self.collection.disable_cooling,
+            );
+        }
+
+        let usage = &self.probe.usage;
+        let cost = estimate_cost_usd(
+            &self.upstream_model,
+            usage.input_tokens,
+            usage.cached_tokens,
+            usage.output_tokens,
+        );
+        let now = now_ms();
+        let response_payload = if self.probe.capture_payload && !self.probe.payload_buf.is_empty() {
+            Some(String::from_utf8_lossy(&self.probe.payload_buf).into_owned())
+        } else {
+            None
+        };
+
+        let _ = insert_request_log(
+            &self.app,
+            NewRequestLogRecord {
+                timestamp: now,
+                request_id: self.request_id.clone(),
+                account_id: self.profile.id.clone(),
+                account_alias: self.profile.alias.clone(),
+                account_email: self
+                    .profile
+                    .summary
+                    .email
+                    .clone()
+                    .or_else(|| self.profile.api_config.as_ref().map(|c| c.base_url.clone()))
+                    .unwrap_or_default(),
+                api_key_id: self.api_key.id.clone(),
+                api_key_label: self.api_key.label.clone(),
+                client_protocol: self.client_protocol.as_str().to_string(),
+                upstream_protocol: self.upstream_protocol.clone(),
+                model_id: self.requested_model.clone(),
+                requested_model: self.requested_model.clone(),
+                upstream_model: self.upstream_model.clone(),
+                request_kind: self.client_protocol.request_kind(),
+                reasoning_effort: self.reasoning_effort.clone(),
+                success,
+                http_status: Some(self.http_status),
+                error_category: if success {
+                    String::new()
+                } else if self.http_status >= 400 {
+                    format!("http_{}", self.http_status)
+                } else {
+                    "stream_error".to_string()
+                },
+                error_message: err.unwrap_or_default(),
+                latency_ms: self.started.elapsed().as_millis() as u64,
+                first_response_ms: self.probe.first_response_ms(),
+                output_generation_ms: self.probe.output_generation_ms(),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                total_tokens: usage.total_tokens,
+                cached_tokens: usage.cached_tokens,
+                reasoning_tokens: usage.reasoning_tokens,
+                estimated_cost_usd: cost,
+                session_id: self.session_id.clone(),
+                thread_id: self.thread_id.clone(),
+                peer_ip: self.peer_ip.clone(),
+                fallback_note: self.fallback_note.clone(),
+                request_payload: self.request_payload.clone(),
+                response_payload,
+                attempts_json: self.attempts_json.clone(),
+            },
+            self.collection.log_retention_days,
+        );
+
+        // 更新 API Key 的最后使用时间与累计 Token
+        let key_id = self.api_key.id.clone();
+        let added_tokens = usage.total_tokens;
+        let _ = mutate_collection(&self.app, |col| {
+            if let Some(k) = col.api_keys.iter_mut().find(|k| k.id == key_id) {
+                k.last_used_at = Some(now);
+                k.token_used = k.token_used.saturating_add(added_tokens);
+            }
+            Ok(())
+        });
+
+        let _ = self.app.emit("codex-service://updated", ());
+    }
+}
+
+impl Read for ObservedResponseReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(0) => {
+                self.finalize(None);
+                Ok(0)
+            }
+            Ok(n) => {
+                self.probe.observe(&buf[..n]);
+                self.flush_observed_turn_states();
+                Ok(n)
+            }
+            Err(err) => {
+                self.finalize(Some(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for ObservedResponseReader {
+    fn drop(&mut self) {
+        self.finalize(None);
+    }
+}
