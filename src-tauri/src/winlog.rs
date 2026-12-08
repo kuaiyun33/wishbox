@@ -5,16 +5,42 @@
 //! visible / key / main / level。时间戳由 applog 加在行首（UTC）。
 //! AppKit 只能在主线程读：已在主线程时就地读，否则排到主线程，最多等 READ_WAIT
 
+use std::sync::OnceLock;
+
 use tauri::AppHandle;
 
 use crate::applog::log_line;
+
+/// 控制窗口焦点/激活调试日志开关的环境变量名（默认关闭）
+const DEBUG_ENV: &str = "WISHBOX_DEBUG_WINSTATE";
 
 /// 从后台线程读状态时最多等主线程多久
 #[cfg(target_os = "macos")]
 const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// 解析调试开关环境变量值；仅 `"1"` / `"true"` / `"yes"`（忽略大小写与首尾空白）为开启
+fn parse_flag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+}
+
+/// 是否开启窗口焦点/激活调试日志（读取 `WISHBOX_DEBUG_WINSTATE`，默认关闭）
+pub(crate) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(DEBUG_ENV)
+            .map(|value| parse_flag(&value))
+            .unwrap_or(false)
+    })
+}
+
 /// 写一行状态快照；stage 写明是哪一步、谁调用的
 pub(crate) fn log(app: &AppHandle, stage: &str) {
+    if !enabled() {
+        return;
+    }
     match read(app) {
         Ok(text) => log_line!("[winstate] {stage}：{text}"),
         Err(error) => log_line!("[winstate] {stage}：读取失败：{error}"),
@@ -97,5 +123,24 @@ pub(crate) fn policy_name(policy: objc2_app_kit::NSApplicationActivationPolicy) 
         "prohibited".to_string()
     } else {
         format!("unknown({})", policy.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_flag;
+
+    #[test]
+    fn parse_flag_accepts_truthy_values_case_insensitively() {
+        for raw in ["1", " 1 ", "true", "TRUE", "True", " true\n", "yes", "YES", "Yes"] {
+            assert!(parse_flag(raw), "期望 {raw:?} 解析为开启");
+        }
+    }
+
+    #[test]
+    fn parse_flag_rejects_falsy_and_unknown_values() {
+        for raw in ["", "   ", "0", "false", "FALSE", "no", "NO", "off", "on", "2", "true1", "y"] {
+            assert!(!parse_flag(raw), "期望 {raw:?} 解析为关闭");
+        }
     }
 }

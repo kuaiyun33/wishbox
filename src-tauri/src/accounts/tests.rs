@@ -1976,4 +1976,247 @@ command = "demo-server"
                 .contains("hour")
         );
     }
+
+    #[test]
+    fn write_store_without_new_event_does_not_replay_ghost_event_or_wake_runtime() {
+        let dir = tempdir().unwrap();
+        let mut store = AppStore::default();
+        let profile = test_profile("profile-1", "acc-1", "one@example.com");
+        store.profiles.push(profile);
+        push_event(&mut store, "info", "初始事件-仅写一次");
+
+        let first = write_store_in_dir(dir.path(), &store, None, None).unwrap();
+        assert!(first.should_notify_runtime);
+        assert!(first.has_profile_delta);
+        assert_eq!(
+            first.logged_events,
+            vec![("info".to_string(), "初始事件-仅写一次".to_string())]
+        );
+
+        let log_path = app_log_path(dir.path(), Local::now());
+        let count_exact_event = |needle: &str| -> usize {
+            fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row.get("message").and_then(Value::as_str) == Some(needle))
+                .count()
+        };
+        assert_eq!(count_exact_event("初始事件-仅写一次"), 1);
+        let lines_after_first = fs::read_to_string(&log_path).unwrap().lines().count();
+
+        // 仅变更 last_probe_at，不追加新事件：不得复读旧 events[0]，也不得自唤醒 runtime
+        store.profiles[0].usage.last_probe_at = Some("2026-08-01T00:05:00Z".to_string());
+        let second = write_store_in_dir(dir.path(), &store, None, None).unwrap();
+        assert!(!second.should_notify_runtime);
+        assert!(!second.has_profile_delta);
+        assert!(second.logged_events.is_empty());
+        assert_eq!(second.trigger, "state_update");
+
+        let third = write_store_in_dir(dir.path(), &store, Some("route_started"), None).unwrap();
+        assert!(!third.should_notify_runtime);
+        assert!(third.logged_events.is_empty());
+        assert_eq!(third.trigger, "route_started");
+
+        assert_eq!(count_exact_event("初始事件-仅写一次"), 1);
+        if std::env::var("WISHBOX_DEBUG_STORE_LOG").ok().as_deref() != Some("1") {
+            let lines_after_third = fs::read_to_string(&log_path).unwrap().lines().count();
+            assert_eq!(lines_after_third, lines_after_first);
+        }
+
+        // 旧事件从 events[1] 前移到 events[0] 时同样不得复读
+        let mut with_two = store.clone();
+        push_event(&mut with_two, "info", "较新事件");
+        let mut head_removed = with_two.clone();
+        head_removed.events.remove(0);
+        assert!(detect_new_events(Some(&with_two), &head_removed).is_empty());
+
+        // settings 或 profile.enabled 变更时应当唤醒 runtime
+        store.settings.auto_probe_enabled = false;
+        let settings_write =
+            write_store_in_dir(dir.path(), &store, Some("save_auto_settings"), None).unwrap();
+        assert!(settings_write.should_notify_runtime);
+
+        store.profiles[0].enabled = false;
+        let toggle_write = write_store_in_dir(dir.path(), &store, None, None).unwrap();
+        assert!(toggle_write.should_notify_runtime);
+
+        // 确认提交后无残留唯一临时文件
+        let stray_temps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("store.json.tmp."))
+            })
+            .collect();
+        assert!(stray_temps.is_empty());
+    }
+
+    #[test]
+    fn auto_probe_dirty_check_ignores_last_probe_at_and_detects_material_changes() {
+        let mut before = test_profile("profile-1", "acc-1", "one@example.com");
+        before.usage.last_probe_at = Some("2026-08-01T00:00:00Z".to_string());
+        before.usage.last_probe_status = Some("200".to_string());
+        before.usage.detected_limits = vec![DetectedLimit {
+            window: "5小时".to_string(),
+            used: None,
+            limit: None,
+            remaining: None,
+            used_percent: Some(20),
+            remaining_percent: Some(80),
+            reset_at: Some("2026-08-01T05:00:00Z".to_string()),
+            label: Some("5小时".to_string()),
+        }];
+
+        let mut timestamp_only = before.clone();
+        timestamp_only.usage.last_probe_at = Some("2026-08-01T00:05:00Z".to_string());
+        timestamp_only.updated_at = "2026-08-01T00:05:00Z".to_string();
+        assert!(!usage::usage_materially_changed(
+            &before.usage,
+            &timestamp_only.usage
+        ));
+        assert!(!usage::profile_probe_materially_changed(
+            &before,
+            &timestamp_only
+        ));
+
+        let mut quota_changed = before.clone();
+        quota_changed.usage.detected_limits[0].used_percent = Some(35);
+        quota_changed.usage.detected_limits[0].remaining_percent = Some(65);
+        assert!(usage::profile_probe_materially_changed(
+            &before,
+            &quota_changed
+        ));
+
+        let mut status_changed = before.clone();
+        status_changed.usage.last_probe_status = Some("401".to_string());
+        assert!(usage::profile_probe_materially_changed(
+            &before,
+            &status_changed
+        ));
+
+        let mut error_changed = before.clone();
+        error_changed.usage.last_error = Some("HTTP 401".to_string());
+        assert!(usage::profile_probe_materially_changed(
+            &before,
+            &error_changed
+        ));
+
+        let mut plan_changed = before.clone();
+        plan_changed.summary.plan = Some("pro".to_string());
+        assert!(usage::profile_probe_materially_changed(
+            &before,
+            &plan_changed
+        ));
+    }
+
+    #[test]
+    fn cleanup_expired_app_logs_removes_only_files_older_than_retention() {
+        let dir = tempdir().unwrap();
+        for name in [
+            "app-2026-07-19.jsonl",
+            "app-2026-07-20.jsonl",
+            "app-2026-07-21.jsonl",
+            "app-2026-07-28.jsonl",
+            "app-not-a-date.jsonl",
+            "other.jsonl",
+        ] {
+            fs::write(dir.path().join(name), "{}\n").unwrap();
+        }
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 7, 28).unwrap();
+        let removed = cleanup_expired_app_logs_in_dir(dir.path(), today, 7);
+        assert_eq!(removed, 2);
+        assert!(!dir.path().join("app-2026-07-19.jsonl").exists());
+        assert!(!dir.path().join("app-2026-07-20.jsonl").exists());
+        assert!(dir.path().join("app-2026-07-21.jsonl").exists());
+        assert!(dir.path().join("app-2026-07-28.jsonl").exists());
+        assert!(dir.path().join("app-not-a-date.jsonl").exists());
+        assert!(dir.path().join("other.jsonl").exists());
+    }
+
+    #[test]
+    fn switch_diagnostics_rotates_to_single_backup_when_exceeding_limit() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(SWITCH_DIAGNOSTICS_FILE);
+        let backup = dir.path().join("switch-diagnostics.log.1");
+
+        append_switch_diagnostic_line(&path, &serde_json::json!({"seq": 1, "pad": "aaaaaaaaaa"}), 16)
+            .unwrap();
+        assert!(!backup.exists());
+
+        append_switch_diagnostic_line(&path, &serde_json::json!({"seq": 2}), 16).unwrap();
+        assert!(backup.exists());
+        assert!(fs::read_to_string(&backup).unwrap().contains("\"seq\":1"));
+        assert!(fs::read_to_string(&path).unwrap().contains("\"seq\":2"));
+    }
+
+    #[test]
+    fn non_2xx_probe_uses_warn_level_and_preserves_last_error() {
+        assert_eq!(usage::probe_http_event_level(200), "info");
+        assert_eq!(usage::probe_http_event_level(204), "info");
+        assert_eq!(usage::probe_http_event_level(302), "warn");
+        assert_eq!(usage::probe_http_event_level(401), "warn");
+        assert_eq!(usage::probe_http_event_level(403), "warn");
+        assert_eq!(usage::probe_http_event_level(429), "warn");
+        assert_eq!(usage::probe_http_event_level(500), "warn");
+
+        let mut profile = test_profile("profile-1", "acc-1", "one@example.com");
+        profile.usage.detected_summary = Some("5小时: 剩余 80% · 12:00".to_string());
+        profile.usage.reset_lowest_remaining_percent = Some(80);
+        let err_body = serde_json::json!({ "detail": "Unauthorized" });
+
+        let usable = usage::apply_oauth_http_probe_to_profile(
+            &mut profile,
+            401,
+            None,
+            Some(br#"{"detail":"Unauthorized"}"#),
+            Some(&err_body),
+            "2026-08-01T00:01:00Z".to_string(),
+            1_785_542_460_000,
+        );
+        assert!(!usable);
+        assert_eq!(profile.usage.last_probe_status.as_deref(), Some("401"));
+        assert_eq!(profile.usage.last_error.as_deref(), Some("HTTP 401"));
+        assert!(profile.usage.reset_lowest_remaining_percent.is_none());
+        assert_eq!(
+            profile.usage.detected_summary.as_deref(),
+            Some("5小时: 剩余 80% · 12:00")
+        );
+
+        let ok_body = serde_json::json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": { "used_percent": 15, "limit_window_seconds": 18000 }
+            }
+        });
+        let _ = usage::apply_oauth_http_probe_to_profile(
+            &mut profile,
+            200,
+            None,
+            None,
+            Some(&ok_body),
+            "2026-08-01T00:06:00Z".to_string(),
+            1_785_542_760_000,
+        );
+        assert_eq!(profile.usage.last_probe_status.as_deref(), Some("200"));
+        assert!(profile.usage.last_error.is_none());
+    }
+
+    #[test]
+    fn default_auto_probe_interval_is_300_and_keeps_legacy_60_from_disk() {
+        assert_eq!(AppSettings::default().auto_probe_interval_secs, 300);
+        let legacy: AppStore = serde_json::from_str(
+            r#"{"settings":{"codexHome":null,"currentProfileId":null,"autoSwitchEnabled":true,"autoProbeIntervalSecs":60}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.settings.auto_probe_interval_secs, 60);
+        let missing: AppStore = serde_json::from_str(
+            r#"{"settings":{"codexHome":null,"currentProfileId":null,"autoSwitchEnabled":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(missing.settings.auto_probe_interval_secs, 300);
+    }
 }

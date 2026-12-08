@@ -96,7 +96,7 @@ pub(crate) fn get_store(app: AppHandle) -> Result<StoreView, String> {
             }
         }
         if changed {
-            save_store(&app, &store)?;
+            save_store_with_trigger(&app, &store, "get_store_repair", None)?;
         }
     }
     Ok(store_view(store))
@@ -304,9 +304,7 @@ pub(crate) fn upsert_auth_profile_in_store(
         encrypted_auth_json: encrypt_secret(auth_json.as_bytes(), key)?,
         api_config: None,
         usage,
-        route_health: existing_index
-            .map(|idx| store.profiles[idx].route_health.clone())
-            .unwrap_or_default(),
+        route_health: RouteHealth::default(),
         source_device_name: existing_index
             .and_then(|idx| store.profiles[idx].source_device_name.clone()),
         source_device_ip: existing_index
@@ -317,8 +315,11 @@ pub(crate) fn upsert_auth_profile_in_store(
         updated_at: now,
     };
 
+    let saved_id = profile.id.clone();
     if let Some(idx) = existing_index {
         store.profiles[idx] = profile;
+        // 账号重新授权/覆盖导入凭据后立即解除 Codex 服务的旧冷却与鉴权失败残留
+        crate::codex_service::routing::recover_accounts(std::slice::from_ref(&saved_id));
     } else {
         store.profiles.push(profile);
     }
@@ -618,11 +619,13 @@ pub(crate) fn update_profile_details(
             // carry a previous provider's 429/network cooldown into it.
             profile.cooldown_until = None;
             profile.route_health = RouteHealth::default();
+            crate::codex_service::routing::recover_accounts(std::slice::from_ref(&profile.id));
         }
     }
     profile.updated_at = now_string();
     push_event(&mut store, "info", "已更新账号信息");
     save_store(&app, &store)?;
+    let _ = app.emit("codex-service://updated", ());
     Ok(store_view(store))
 }
 

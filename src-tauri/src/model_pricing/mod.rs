@@ -243,13 +243,15 @@ pub(crate) fn init(app: AppHandle) {
 
                 match sync_from_catalog(&app) {
                     Ok(res) => {
-                        log_line!(
-                            "[model-pricing] 自动同步完成（{}）：更新 {}，新增 {}，自定义跳过 {}",
-                            res.source,
-                            res.updated,
-                            res.added,
-                            res.skipped_custom
-                        );
+                        if res.updated > 0 || res.added > 0 {
+                            log_line!(
+                                "[model-pricing] 自动同步完成（{}）：更新 {}，新增 {}，自定义跳过 {}",
+                                res.source,
+                                res.updated,
+                                res.added,
+                                res.skipped_custom
+                            );
+                        }
                     }
                     Err(err) => {
                         log_line!("[model-pricing] 自动同步失败（将在下个周期重试）：{err}");

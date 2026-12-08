@@ -22,6 +22,7 @@ import { getDataDir, getEnv } from './env_loader.mjs'
 import {
   getAllDoubaoStatuses,
   runDoubaoImage,
+  runDoubaoVideo,
   continueDoubaoConversation,
   listDoubaoConversations,
   readDoubaoConversation,
@@ -44,6 +45,17 @@ const API_PORT = Number(getEnv('MEDIA_API_PORT', '27613'))
 const API_BASE = `http://127.0.0.1:${API_PORT}`
 const DOUBAO_CDP_PORT = Number(getEnv('DOUBAO_CDP_PORT', '9226'))
 
+/** 位于当前工作目录内返回相对路径，跨目录外部路径直接返回绝对路径避免 `../../../../`。 */
+function formatCliFilePath(baseDir, savedPath) {
+  const full = String(savedPath || '')
+  if (!full) return ''
+  const rel = path.relative(baseDir, full).replace(/\\/g, '/')
+  if (!rel || rel.startsWith('../') || rel === '..' || path.isAbsolute(rel)) {
+    return full
+  }
+  return rel
+}
+
 function parseArgs(argv) {
   const args = { _: [], refs: [] }
   for (let i = 0; i < argv.length; i++) {
@@ -53,7 +65,7 @@ function parseArgs(argv) {
       continue
     }
     const key = a.slice(2)
-    if (key === 'transparent' || key === 'no-transparent' || key === 'keep-background' || key === 'no-xml' || key === 'no-gateway' || key === 'new-chat' || key === 'same-chat' || key === 'text-only' || key === 'no-auto-retry' || key === 'vocal' || key === 'watermark' || key === 'help') {
+    if (key === 'transparent' || key === 'no-transparent' || key === 'keep-background' || key === 'no-xml' || key === 'no-gateway' || key === 'new-chat' || key === 'same-chat' || key === 'text-only' || key === 'video' || key === 'download-existing' || key === 'no-wait-rendering' || key === 'no-auto-confirm' || key === 'auto-confirm' || key === 'with-watermark' || key === 'no-auto-retry' || key === 'vocal' || key === 'watermark' || key === 'help') {
       args[key] = true
       continue
     }
@@ -173,9 +185,11 @@ async function cmdHealth(args) {
     gatewayUrl: API_BASE,
     mode: gateway?.ok ? 'gateway' : 'direct (daemon-free)',
     imageReady,
+    videoReady: imageReady,
     imageRecoveryHint,
     defaults: {
       image: 'doubao-cdp',
+      video: 'doubao-cdp',
       bgm: ark.configured ? 'ark' : (imageReady ? 'doubao-cdp' : 'unavailable'),
       sfx: ark.configured ? 'ark' : (localSfxOk ? 'local-sfx' : 'unavailable'),
       voice: ark.voiceTtsConfigured ? 'tts2' : (ark.configured ? 'ark' : 'unavailable'),
@@ -267,7 +281,7 @@ async function cmdImage(args) {
       accountId: resp.accountId || resp.meta?.accountId || null,
       accountLabel: resp.accountLabel || resp.meta?.accountLabel || '',
       cdpPort: resp.cdpPort || resp.meta?.cdpPort || null,
-      file: path.relative(callerBase, resp.meta?.absFile || absOut).replace(/\\/g, '/'),
+      file: formatCliFilePath(callerBase, resp.meta?.absFile || absOut),
       absFile: resp.meta?.absFile || absOut,
       width: first.width,
       height: first.height,
@@ -336,6 +350,122 @@ async function cmdImage(args) {
   }
 }
 
+async function cmdVideo(args, { forceDownloadExisting = false } = {}) {
+  const downloadExisting = forceDownloadExisting || Boolean(args['download-existing'])
+  const waitIfRendering = !args['no-wait-rendering']
+  const prompt = String(args.prompt || '').trim()
+  const conversationId = String(args['conversation-id'] || args.conv || args.id || '').trim()
+  if (downloadExisting) {
+    if (!conversationId) throw new Error('video --download-existing / fetch-video requires --conversation-id <id>')
+  } else if (!prompt) {
+    throw new Error('video requires --prompt "..." (or pass --download-existing --conversation-id <id>)')
+  }
+  const out = String(args.out || `.tmp/api_out/${downloadExisting ? 'vid_fetch' : 'vid'}_${Date.now()}.mp4`)
+  const model = String(args.model || 'auto').trim() || 'auto'
+  const ratio = String(args.ratio || '').trim()
+  const rawDuration = args.duration !== undefined ? args.duration : args['duration-seconds']
+  const durationSec = rawDuration !== undefined && rawDuration !== true && String(rawDuration).trim() !== ''
+    ? rawDuration
+    : null
+  const refs = downloadExisting ? [] : (args.refs || [])
+  const callerBase = process.cwd()
+  const absOut = path.isAbsolute(out) ? out : path.resolve(callerBase, out)
+  const absRefs = refs.map((r) => (path.isAbsolute(r) || /^(https?:\/\/|data:)/i.test(r) ? r : path.resolve(callerBase, r)))
+  const accountId = String(args.account || args['account-id'] || '').trim()
+  const autoConfirm = !args['no-auto-confirm']
+  const preferUnwatermarked = !args['with-watermark']
+  const autoRetryOnRefDrop = !args['no-auto-retry']
+  const timeoutMs = Number(args.timeout || 360000)
+
+  const gateway = args['no-gateway'] ? null : await probeGateway()
+  if (gateway?.ok) {
+    const route = downloadExisting ? '/v1/videos/fetch' : '/v1/videos/generations'
+    const resp = await postGateway(route, {
+      ...(downloadExisting ? { download_existing: true, wait_if_rendering: waitIfRendering } : { prompt }),
+      workspace_root: callerBase,
+      output_path: absOut,
+      provider: 'doubao-cdp',
+      model,
+      ratio: ratio || undefined,
+      duration_seconds: durationSec !== null ? Number(String(durationSec).replace(/s$/i, '')) : undefined,
+      refs: absRefs,
+      auto_confirm: autoConfirm,
+      prefer_unwatermarked: preferUnwatermarked,
+      new_chat: conversationId ? false : (args['same-chat'] ? false : true),
+      same_chat: Boolean(args['same-chat']),
+      conversation_id: conversationId || undefined,
+      account_id: accountId || undefined,
+      auto_retry_ref_drop: autoRetryOnRefDrop,
+      timeout_ms: timeoutMs,
+    }, timeoutMs + 45000)
+    const first = resp.data?.[0] || {}
+    const savedPath = resp.meta?.absFile || (resp.status === 'awaiting_confirmation' ? '' : absOut)
+    return {
+      ok: true,
+      via: 'gateway',
+      ...(resp.status ? { status: resp.status } : {}),
+      ...(resp.fetchedExisting || resp.meta?.fetchedExisting ? {
+        fetchedExisting: true,
+        waitedForRender: Boolean(resp.waitedForRender || resp.meta?.waitedForRender),
+      } : {}),
+      kind: resp.kind || 'video',
+      provider: resp.provider,
+      model: resp.model,
+      modelLabel: resp.modelLabel || resp.meta?.modelLabel || '',
+      accountId: resp.accountId || resp.meta?.accountId || null,
+      accountLabel: resp.accountLabel || resp.meta?.accountLabel || '',
+      cdpPort: resp.cdpPort || resp.meta?.cdpPort || null,
+      ...(savedPath ? {
+        file: formatCliFilePath(callerBase, savedPath),
+        absFile: savedPath,
+      } : {}),
+      width: first.width ?? resp.meta?.width,
+      height: first.height ?? resp.meta?.height,
+      durationSec: first.duration_seconds ?? resp.meta?.durationSec,
+      bytes: first.bytes ?? resp.meta?.bytes,
+      unwatermarked: first.unwatermarked ?? resp.meta?.unwatermarked,
+      ratio: first.ratio ?? resp.meta?.ratio,
+      coverUrl: first.cover_url ?? resp.meta?.coverUrl ?? '',
+      conversationId: resp.conversationId || resp.meta?.conversationId || null,
+      conversationTitle: resp.conversationTitle || resp.meta?.conversationTitle || '',
+      assistantReply: resp.assistantReply || resp.meta?.assistantReply || '',
+      followUp: resp.followUp || resp.meta?.followUp || null,
+      turnCount: resp.turnCount || resp.meta?.turnCount || 1,
+      autoConfirmed: Boolean(resp.autoConfirmed || resp.meta?.autoConfirmed),
+      autoRecovered: Boolean(resp.autoRecovered || resp.meta?.autoRecovered),
+      canContinue: Boolean(resp.conversationId || resp.meta?.conversationId),
+      seconds: resp.seconds,
+      meta: resp.meta,
+    }
+  }
+
+  const result = await runDoubaoVideo({
+    prompt,
+    out: absOut,
+    model,
+    ratio,
+    durationSec,
+    refs: absRefs,
+    autoConfirm,
+    preferUnwatermarked,
+    downloadExisting,
+    waitIfRendering,
+    timeout: timeoutMs,
+    newChat: conversationId ? false : (args['same-chat'] ? false : true),
+    sameChat: Boolean(args['same-chat']),
+    conversationId,
+    accountId,
+    autoRetryOnRefDrop,
+  })
+  return {
+    ok: true,
+    via: 'direct',
+    ...result,
+    ...(result.absFile ? { file: formatCliFilePath(callerBase, result.absFile) } : {}),
+    meta: result,
+  }
+}
+
 async function cmdContinue(args) {
   const conversationId = String(args['conversation-id'] || args.conv || args.id || '').trim()
   const accountId = String(args.account || args['account-id'] || '').trim()
@@ -343,9 +473,14 @@ async function cmdContinue(args) {
   if (!conversationId) throw new Error('continue requires --conversation-id <id>')
   if (!prompt) throw new Error('continue requires --prompt "..."')
 
-  const expectImage = !args['text-only']
+  const expectVideo = Boolean(args.video)
+  const expectImage = expectVideo ? false : !args['text-only']
   const callerBase = process.cwd()
-  const out = args.out ? String(args.out) : (expectImage ? `.tmp/api_out/cont_${conversationId.slice(-6)}_${Date.now()}.png` : '')
+  const out = args.out
+    ? String(args.out)
+    : (expectVideo
+      ? `.tmp/api_out/cont_vid_${conversationId.slice(-6)}_${Date.now()}.mp4`
+      : (expectImage ? `.tmp/api_out/cont_${conversationId.slice(-6)}_${Date.now()}.png` : ''))
   const absOut = out ? (path.isAbsolute(out) ? out : path.resolve(callerBase, out)) : ''
   const absRefs = (args.refs || []).map((r) => (path.isAbsolute(r) || /^(https?:\/\/|data:)/i.test(r) ? r : path.resolve(callerBase, r)))
   const explicitTransparent = args['no-transparent'] || args['keep-background']
@@ -353,8 +488,18 @@ async function cmdContinue(args) {
     : (args.transparent === true ? true : undefined)
   const backgroundArg = args['keep-background'] ? 'keep' : (args.background !== undefined ? String(args.background) : undefined)
   const size = String(args.size || '')
-  const ratio = size || args.ratio ? inferRatioFromSize(size, String(args.ratio || '')) : ''
+  const ratio = expectVideo
+    ? String(args.ratio || '').trim()
+    : (size || args.ratio ? inferRatioFromSize(size, String(args.ratio || '')) : '')
+  const rawDuration = args.duration !== undefined ? args.duration : args['duration-seconds']
+  const durationSec = rawDuration !== undefined && rawDuration !== true && String(rawDuration).trim() !== ''
+    ? rawDuration
+    : null
+  const model = String(args.model || 'auto').trim() || 'auto'
+  const autoConfirm = !args['no-auto-confirm']
+  const preferUnwatermarked = !args['with-watermark']
   const writeXml = !args['no-xml'] && expectImage
+  const timeoutMs = Number(args.timeout || (expectVideo ? 360000 : 180000))
 
   const gateway = args['no-gateway'] ? null : await probeGateway()
   if (gateway?.ok) {
@@ -363,6 +508,11 @@ async function cmdContinue(args) {
       account_id: accountId || undefined,
       prompt,
       expect_image: expectImage,
+      expect_video: expectVideo || undefined,
+      model: expectVideo ? model : undefined,
+      duration_seconds: expectVideo && durationSec !== null ? Number(String(durationSec).replace(/s$/i, '')) : undefined,
+      auto_confirm: expectVideo ? autoConfirm : undefined,
+      prefer_unwatermarked: expectVideo ? preferUnwatermarked : undefined,
       workspace_root: callerBase,
       output_path: absOut || undefined,
       ratio: ratio || undefined,
@@ -372,9 +522,10 @@ async function cmdContinue(args) {
       refs: absRefs,
       urhox_srgb: writeXml,
       auto_retry_ref_drop: !args['no-auto-retry'],
-      timeout_ms: Number(args.timeout || 180000),
-    })
-    return { ...resp, via: 'gateway' }
+      timeout_ms: timeoutMs,
+    }, timeoutMs + 45000)
+    const savedPath = resp.absFile || resp.meta?.absFile || ''
+    return { ...resp, ...(savedPath ? { file: formatCliFilePath(callerBase, savedPath) } : {}), via: 'gateway' }
   }
   const res = await continueDoubaoConversation({
     conversationId,
@@ -382,16 +533,21 @@ async function cmdContinue(args) {
     prompt,
     out: absOut,
     expectImage,
+    expectVideo,
+    model,
     ratio,
+    durationSec,
+    autoConfirm,
+    preferUnwatermarked,
     transparent: explicitTransparent,
     background: backgroundArg,
     size,
     refs: absRefs,
-    timeout: Number(args.timeout || 180000),
+    timeout: timeoutMs,
     autoRetryOnRefDrop: !args['no-auto-retry'],
     writeXml,
   })
-  return { ...res, via: 'direct' }
+  return { ...res, ...(res.absFile ? { file: formatCliFilePath(callerBase, res.absFile) } : {}), via: 'direct' }
 }
 
 async function cmdConversations(args) {
@@ -575,11 +731,13 @@ async function cmdKeys(args) {
 
 function printHelp() {
   console.log(JSON.stringify({
-    usage: 'node tools/media_cli.mjs <health|voices|image|bgm|sfx|voice> [options]',
+    usage: 'node tools/media_cli.mjs <health|voices|image|video|continue|conversations|bgm|sfx|voice> [options]',
     examples: {
       health: 'node tools/media_cli.mjs health',
       voices: 'node tools/media_cli.mjs voices',
       image:  'node tools/media_cli.mjs image --prompt "..." --out assets/image/toys/toy_x.png --transparent --size 256x320 --ratio 3:4',
+      video:  'node tools/media_cli.mjs video --prompt "秋叶缓缓飘落平静水面，电影质感" --model seedance-2.0-mini --ratio 16:9 --duration 5 --out assets/video/leaf.mp4',
+      fetchVideo: 'node tools/media_cli.mjs video --download-existing --conversation-id <id> --out assets/video/leaf.mp4',
       bgm:    'node tools/media_cli.mjs bgm --prompt "..." --out assets/audio/bgm_twilight_waltz.ogg --duration 65 --loop 2.5 --lufs -16',
       sfx:    'node tools/media_cli.mjs sfx --prompt "..." --out assets/audio/sfx_box_shake.ogg --duration 2 --lufs -14',
       sfxLocal: 'node tools/media_cli.mjs sfx --preset ui_click --out assets/audio/sfx_ui_click.ogg --provider local-sfx',
@@ -601,12 +759,14 @@ async function main() {
   else if (cmd === 'accounts') res = await cmdAccounts(args)
   else if (cmd === 'keys') res = await cmdKeys(args)
   else if (cmd === 'image') res = await cmdImage(args)
+  else if (cmd === 'video') res = await cmdVideo(args)
+  else if (cmd === 'fetch-video') res = await cmdVideo(args, { forceDownloadExisting: true })
   else if (cmd === 'continue') res = await cmdContinue(args)
   else if (cmd === 'conversations' || cmd === 'history') res = await cmdConversations(args)
   else if (cmd === 'bgm' || cmd === 'music') res = await cmdAudio('bgm', args)
   else if (cmd === 'sfx') res = await cmdAudio('sfx', args)
   else if (cmd === 'voice' || cmd === 'speech' || cmd === 'tts') res = await cmdVoice(args)
-  else throw new Error(`Unknown command: ${cmd}. Expected health|voices|accounts|keys|image|continue|conversations|bgm|sfx|voice`)
+  else throw new Error(`Unknown command: ${cmd}. Expected health|voices|accounts|keys|image|video|continue|conversations|bgm|sfx|voice`)
 
   console.log(JSON.stringify(res, null, 2))
 }

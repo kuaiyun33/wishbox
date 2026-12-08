@@ -2,9 +2,10 @@ use super::{
     AccountProfile, AppStore, ROUTER_PROVIDER_ID, RouteHealth, RoutingMode, RoutingSettings,
     app_data_dir, append_app_log, build_probe_client, decrypt_secret,
     default_routing_log_retention_days, display_err, encrypt_secret, load_master_key, load_store,
-    mutate_store, now_string, parse_time, push_event, refresh_auth_json_with_client,
-    refresh_error_requires_relogin, replace_file_with_rollback, resolve_codex_home, save_store,
-    should_refresh_access_token, summarize_auth,
+    mutate_store, mutate_store_with_trigger, now_string, parse_time, push_event,
+    refresh_auth_json_with_client, refresh_error_requires_relogin, replace_file_with_rollback,
+    resolve_codex_home, save_store, save_store_with_trigger, should_refresh_access_token,
+    summarize_auth,
 };
 use crate::accounts::routing_anthropic::{anthropic_sse_reader, transform_anthropic_response};
 use crate::accounts::routing_protocol::{
@@ -284,7 +285,7 @@ pub(crate) fn start(app: AppHandle) -> Result<RoutingStatus, String> {
         )?;
         ensure_access_key(&app, &mut store)?;
         store.settings.routing.enabled = true;
-        save_store(&app, &store)?;
+        save_store_with_trigger(&app, &store, "routing_start", None)?;
     }
 
     let settings = load_store(&app)?.settings.routing;
@@ -1738,7 +1739,7 @@ fn refresh_due_profiles(
         }
     }
     if changed {
-        save_store(app, store)?;
+        save_store_with_trigger(app, store, "routing_refresh_tokens", None)?;
     }
     Ok(())
 }
@@ -1855,7 +1856,7 @@ fn quota_remaining(profile: &AccountProfile) -> i64 {
 
 fn mark_route_started(app: &AppHandle, profile_id: &str) {
     ACTIVE_CONNECTIONS.fetch_add(1, AtomicOrdering::Relaxed);
-    update_profile_health(app, profile_id, |health, profile| {
+    update_profile_health(app, profile_id, "route_started", |health, profile| {
         health.active_connections = health.active_connections.saturating_add(1);
         health.last_route_at = Some(now_string());
         profile.usage.last_used_at = Some(now_string());
@@ -1865,7 +1866,7 @@ fn mark_route_started(app: &AppHandle, profile_id: &str) {
 
 fn mark_route_finished(app: &AppHandle, profile_id: &str, status: u16, error: Option<String>) {
     ACTIVE_CONNECTIONS.fetch_sub(1, AtomicOrdering::Relaxed);
-    update_profile_health(app, profile_id, |health, profile| {
+    update_profile_health(app, profile_id, "route_finished", |health, profile| {
         health.active_connections = health.active_connections.saturating_sub(1);
         let succeeded = status < 400 && error.is_none();
         health.last_status = Some(if status < 400 && !succeeded {
@@ -1891,7 +1892,7 @@ fn mark_route_finished(app: &AppHandle, profile_id: &str, status: u16, error: Op
 }
 
 fn mark_route_failure(app: &AppHandle, profile_id: &str, status: Option<u16>, error: &str) {
-    update_profile_health(app, profile_id, |health, profile| {
+    update_profile_health(app, profile_id, "route_failure", |health, profile| {
         health.consecutive_failures = health.consecutive_failures.saturating_add(1);
         health.last_route_at = Some(now_string());
         health.last_status = status.map(|value| value.to_string());
@@ -1913,9 +1914,10 @@ fn mark_route_failure(app: &AppHandle, profile_id: &str, status: Option<u16>, er
 fn update_profile_health(
     app: &AppHandle,
     profile_id: &str,
+    trigger: &str,
     update: impl FnOnce(&mut RouteHealth, &mut AccountProfile),
 ) {
-    let _ = mutate_store(app, |store| {
+    let _ = mutate_store_with_trigger(app, trigger, |store| {
         if let Some(profile) = store
             .profiles
             .iter_mut()
@@ -2249,6 +2251,9 @@ fn prune_log_path(
     } else {
         format!("{}\n", retained.join("\n"))
     };
+    if output == text {
+        return Ok(());
+    }
     fs::write(path, output).map_err(display_err)
 }
 
@@ -2654,5 +2659,51 @@ codex_switcher_router = true
         assert!(text.contains("recent"));
         assert!(!text.contains("expired"));
         assert!(!text.contains("not-json"));
+    }
+
+    #[test]
+    fn prune_log_path_skips_rewrite_when_no_lines_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing-logs.jsonl");
+        let recent = RoutingLogEntry {
+            ts: "2026-07-27T12:00:00Z".to_string(),
+            request_id: Some("recent".to_string()),
+            method: Some("POST".to_string()),
+            path: None,
+            wire_protocol: None,
+            upstream_url: None,
+            session_hash: None,
+            profile_id: None,
+            alias: None,
+            requested_model: None,
+            actual_model: None,
+            status: "ok".to_string(),
+            http_status: Some(200),
+            latency_ms: 1,
+            fallback: None,
+            error: None,
+        };
+        let content = format!("{}\n", serde_json::to_string(&recent).unwrap());
+        fs::write(&path, &content).unwrap();
+
+        let fixed_mtime = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+
+        prune_log_path(
+            &path,
+            7,
+            DateTime::parse_from_rfc3339("2026-07-28T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        )
+        .unwrap();
+
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), fixed_mtime);
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
     }
 }

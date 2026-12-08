@@ -160,34 +160,59 @@ export const useAntigravityStore = defineStore("antigravity", () => {
 
   // ---------- 账号总览动作 ----------
 
+  let accountsLoadInflight: Promise<void> | null = null;
+  let accountsLoadSeq = 0;
+
   async function loadAccounts(silent = false): Promise<void> {
+    if (accountsLoadInflight) {
+      return accountsLoadInflight;
+    }
+    accountsLoadSeq += 1;
     if (!silent) {
       loadingAccounts.value = true;
       accountsError.value = null;
     }
-    try {
-      const snapshot = await invoke<AntigravityAccountsSnapshot>("antigravity_accounts_snapshot");
-      applySnapshot(snapshot);
-    } catch (err) {
-      if (!silent) {
-        accountsError.value = extractErrorMessage(err);
+    accountsLoadInflight = (async () => {
+      try {
+        const snapshot = await invoke<AntigravityAccountsSnapshot>("antigravity_accounts_snapshot");
+        applySnapshot(snapshot);
+      } catch (err) {
+        if (!silent) {
+          accountsError.value = extractErrorMessage(err);
+        }
+      } finally {
+        if (!silent) {
+          loadingAccounts.value = false;
+        }
+        accountsLoadInflight = null;
       }
-    } finally {
-      if (!silent) {
-        loadingAccounts.value = false;
-      }
-    }
+    })();
+    return accountsLoadInflight;
   }
 
   async function saveSettings(next: AntigravitySettings): Promise<AntigravitySettings> {
     savingSettings.value = true;
+    const seqBefore = accountsLoadSeq;
     try {
       const saved = await invoke<AntigravitySettings>("antigravity_save_settings", {
         settings: next,
       });
       settings.value = saved;
-      // 拉回最新的计划下次刷新时间和操作记录
-      await loadAccounts(true);
+      // 后端会 emit `antigravity://accounts-updated`；若保存期间已由事件触发快照拉取则复用/等待，
+      // 避免重复请求两次 snapshot；若视图未挂载（无监听）或仅存在保存前的旧请求，则主动拉取一次。
+      if (accountsLoadSeq > seqBefore) {
+        if (accountsLoadInflight) {
+          await accountsLoadInflight;
+        }
+      } else {
+        if (accountsLoadInflight) {
+          await accountsLoadInflight;
+        }
+        if (accountsLoadSeq === seqBefore) {
+          await loadAccounts(true);
+        }
+      }
+      settings.value = saved;
       return saved;
     } finally {
       savingSettings.value = false;

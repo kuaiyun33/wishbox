@@ -12,7 +12,7 @@ import {
   VuiTextarea as Textarea,
 } from "vueui";
 import { Alert, Drawer, Message } from "../shared/account-controls";
-import { FolderOpen, ImagePlus, Play, Sparkles, X } from "@lucide/vue";
+import { Check, Download, FolderOpen, ImagePlus, Play, Sparkles, X } from "@lucide/vue";
 import { computed, reactive, ref, watch } from "vue";
 import { useDoubaoMediaStore } from "../../stores/doubaoMedia";
 import type { StudioMode, StudioPrefill } from "../../types/doubaoMedia";
@@ -46,6 +46,18 @@ const imgForm = reactive({
   accountId: "",
   expectImage: true,
   urhoxSrgb: false,
+  refs: [] as string[],
+});
+
+const videoForm = reactive({
+  prompt: "",
+  model: "seedance-2.0-mini",
+  ratio: "16:9",
+  durationSec: 5,
+  conversationId: "",
+  accountId: "",
+  autoConfirm: true,
+  preferUnwatermarked: true,
   refs: [] as string[],
 });
 
@@ -92,6 +104,25 @@ const ratioOptions = [
   { value: "16:9", label: "16:9（宽屏壁纸）" },
   { value: "2:3", label: "2:3" },
   { value: "3:2", label: "3:2" },
+];
+
+const videoModelOptions = [
+  { value: "auto", label: "自动（使用账号当前默认免费模型）" },
+  { value: "seedance-2.0-mini", label: "Seedance 2.0 Mini（免费 · 日常生成）" },
+  { value: "seedance-2.0-fast", label: "Seedance 2.0 Fast（免费 · 快速出片）" },
+  { value: "seedance-2.0", label: "Seedance 2.0（需会员升级 · 2x 消耗）" },
+  { value: "seedance-2.5-flash", label: "Seedance 2.5 Flash（需会员升级 · 2x 消耗）" },
+  { value: "seedance-2.5", label: "Seedance 2.5（需会员升级 · 5x 消耗）" },
+];
+
+const videoRatioOptions = [
+  { value: "auto", label: "自动" },
+  { value: "16:9", label: "16:9（横屏电影）" },
+  { value: "9:16", label: "9:16（竖屏短视频）" },
+  { value: "1:1", label: "1:1（正方形）" },
+  { value: "4:3", label: "4:3（标准横屏）" },
+  { value: "3:4", label: "3:4（标准竖屏）" },
+  { value: "21:9", label: "21:9（超宽银幕）" },
 ];
 
 const bgOptions = [
@@ -148,6 +179,43 @@ const resultWarning = computed(() => {
   const nested = (resultMeta.value?.meta as Record<string, unknown> | undefined)?.warning;
   return String(top || nested || "");
 });
+const resultIsAwaitingConfirm = computed(() => resultMeta.value?.status === "awaiting_confirmation");
+const resultFetchedExisting = computed(() => {
+  const top = resultMeta.value?.fetchedExisting;
+  const nested = (resultMeta.value?.meta as Record<string, unknown> | undefined)?.fetchedExisting;
+  return Boolean(top || nested);
+});
+const resultStillRendering = computed(() => {
+  if (resultMeta.value?.stillRendering === true) return true;
+  const msg = errorMsg.value;
+  return Boolean(msg && /后台渲染|云端渲染|download_existing|stillRendering/i.test(msg));
+});
+const resultVideoMeta = computed(() => {
+  const r = resultMeta.value;
+  if (!r) return null;
+  const nested = r.meta as Record<string, unknown> | undefined;
+  const first = Array.isArray(r.data) ? (r.data[0] as Record<string, unknown> | undefined) : undefined;
+  const isVid =
+    r.kind === "video" ||
+    nested?.kind === "video" ||
+    previewMime.value.startsWith("video/") ||
+    r.status === "awaiting_confirmation";
+  if (!isVid) return null;
+  const width = Number(first?.width ?? nested?.width ?? r.width ?? 0) || 0;
+  const height = Number(first?.height ?? nested?.height ?? r.height ?? 0) || 0;
+  const rawDur = first?.duration_seconds ?? nested?.durationSec ?? r.durationSec;
+  const durationSec = typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0 ? rawDur : null;
+  const rawUnwm = first?.unwatermarked ?? nested?.unwatermarked ?? r.unwatermarked;
+  const hasUnwmFlag = typeof rawUnwm === "boolean";
+  const modelLabel = String(r.modelLabel || nested?.modelLabel || r.model || nested?.model || "").trim();
+  return {
+    modelLabel,
+    resolution: width > 0 && height > 0 ? `${width}×${height}` : "",
+    durationText: durationSec !== null ? `${Number(durationSec.toFixed(1))}s` : "",
+    hasUnwmFlag,
+    unwatermarked: Boolean(rawUnwm),
+  };
+});
 
 const poolAccounts = computed(() => store.state?.accountPool?.accounts ?? []);
 const accountOptions = computed(() => [
@@ -163,7 +231,7 @@ const accountOptions = computed(() => [
 ]);
 
 const resolvedBoundAccount = computed(() => {
-  const cid = imgForm.conversationId.trim();
+  const cid = mode.value === "video" ? videoForm.conversationId.trim() : imgForm.conversationId.trim();
   if (!cid) return "";
   const hit = store.conversations.find((c) => c.conversationId === cid);
   if (hit && (hit.accountLabel || hit.accountId)) {
@@ -185,20 +253,31 @@ watch(
     void store.loadPresets();
     mode.value = pre.mode || "image";
     errorMsg.value = "";
-    if (pre.conversationId !== undefined) imgForm.conversationId = pre.conversationId;
+    if (pre.conversationId !== undefined) {
+      if (mode.value === "video") videoForm.conversationId = pre.conversationId;
+      else imgForm.conversationId = pre.conversationId;
+    }
     if (pre.conversationId?.trim()) {
       imgForm.accountId = "";
+      videoForm.accountId = "";
       prefillBound.value = {
         conversationId: pre.conversationId.trim(),
         accountLabel: pre.accountLabel || pre.accountId || "",
       };
     } else if (pre.conversationId !== undefined) {
       imgForm.accountId = pre.accountId ?? "";
+      videoForm.accountId = pre.accountId ?? "";
       prefillBound.value = { conversationId: "", accountLabel: "" };
     } else if (pre.accountId !== undefined && !imgForm.conversationId.trim()) {
       imgForm.accountId = pre.accountId;
+      videoForm.accountId = pre.accountId;
     }
-    if (pre.ratio) imgForm.ratio = pre.ratio;
+    if (pre.ratio) {
+      if (mode.value === "video") videoForm.ratio = pre.ratio;
+      else imgForm.ratio = pre.ratio;
+    }
+    if (pre.model) videoForm.model = pre.model;
+    if (typeof pre.durationSec === "number") videoForm.durationSec = Math.min(15, Math.max(4, Math.round(pre.durationSec)));
     if (typeof pre.transparent === "boolean") {
       imgForm.background = pre.transparent ? "transparent" : "keep";
     }
@@ -206,6 +285,7 @@ watch(
     if (pre.sfxPreset) sfxForm.preset = pre.sfxPreset;
     if (pre.prompt) {
       if (mode.value === "image") imgForm.prompt = pre.prompt;
+      else if (mode.value === "video") videoForm.prompt = pre.prompt;
       else if (mode.value === "audio") audioForm.prompt = pre.prompt;
       else if (mode.value === "voice") voiceForm.text = pre.prompt;
       else sfxForm.prompt = pre.prompt;
@@ -223,7 +303,7 @@ function resetPreview(): void {
   previewBytes.value = 0;
 }
 
-async function pickRefImages(): Promise<void> {
+async function pickRefImages(target: "image" | "video" = "image"): Promise<void> {
   try {
     const picked = await openFileDialog({
       title: "选择参考图（支持多选，小于 64px 将自动等比放大防拒收）",
@@ -232,16 +312,21 @@ async function pickRefImages(): Promise<void> {
     });
     if (!picked) return;
     const arr = Array.isArray(picked) ? picked : [picked];
+    const bucket = target === "video" ? videoForm.refs : imgForm.refs;
     for (const p of arr) {
-      if (p && !imgForm.refs.includes(p)) imgForm.refs.push(p);
+      if (p && !bucket.includes(p)) bucket.push(p);
     }
   } catch (cause) {
     Message.error(extractErrorMessage(cause));
   }
 }
 
-function removeRef(path: string): void {
-  imgForm.refs = imgForm.refs.filter((r) => r !== path);
+function removeRef(path: string, target: "image" | "video" = "image"): void {
+  if (target === "video") {
+    videoForm.refs = videoForm.refs.filter((r) => r !== path);
+  } else {
+    imgForm.refs = imgForm.refs.filter((r) => r !== path);
+  }
 }
 
 function baseName(p: string): string {
@@ -321,6 +406,50 @@ async function handleRun(): Promise<void> {
       if (file) await loadPreview(file);
       syncBoundFromRes();
       Message.success(file ? `生成完成（${res.seconds ?? 0}s）` : "文字续接回复完成");
+    } else if (mode.value === "video") {
+      if (!videoForm.prompt.trim()) {
+        Message.warning("请输入视频生成提示词或续接确认指令");
+        return;
+      }
+      const isContinue = videoForm.conversationId.trim().length > 0;
+      const payload: Record<string, unknown> = {
+        prompt: videoForm.prompt.trim(),
+        model: videoForm.model,
+        ratio: videoForm.ratio,
+        duration_seconds: videoForm.durationSec,
+        auto_confirm: videoForm.autoConfirm,
+        prefer_unwatermarked: videoForm.preferUnwatermarked,
+      };
+      if (videoForm.refs.length) payload.refs = [...videoForm.refs];
+      if (!isContinue && videoForm.accountId.trim()) {
+        payload.account_id = videoForm.accountId.trim();
+      }
+      if (isContinue) {
+        payload.conversation_id = videoForm.conversationId.trim();
+      }
+      const res = await store.generateVideo(payload);
+      resultMeta.value = res;
+      if (res.conversationId) {
+        const cid = String(res.conversationId);
+        videoForm.conversationId = cid;
+        videoForm.accountId = "";
+        const metaObj = res.meta as Record<string, unknown> | undefined;
+        const label = String(res.accountLabel || metaObj?.accountLabel || res.accountId || metaObj?.accountId || "");
+        if (label) {
+          prefillBound.value = { conversationId: cid, accountLabel: label };
+        }
+      }
+      if (res.ok === false) {
+        errorMsg.value = String(res.error || "豆包未返回视频");
+        return;
+      }
+      if (res.status === "awaiting_confirmation") {
+        Message.info("豆包已返回参数确认清单，可输入「确认开始生成」继续");
+        return;
+      }
+      const file = extractResultFile(res);
+      if (file) await loadPreview(file);
+      Message.success(`视频生成完成（${res.seconds ?? 0}s）`);
     } else if (mode.value === "audio") {
       if (!audioForm.prompt.trim()) {
         Message.warning("请输入音乐或音效描述");
@@ -403,7 +532,58 @@ async function handleRun(): Promise<void> {
 }
 
 function applyFollowUp(text: string): void {
-  imgForm.prompt = text;
+  if (mode.value === "video") videoForm.prompt = text;
+  else imgForm.prompt = text;
+}
+
+/** 豆包返回参数确认清单后，一键填入确认指令并立即启动视频渲染。 */
+async function handleQuickConfirmVideo(): Promise<void> {
+  if (running.value) return;
+  const cid = videoForm.conversationId.trim() || resultConversationId.value.trim();
+  if (cid) videoForm.conversationId = cid;
+  videoForm.prompt = "确认以上参数，请立即开始生成视频，无需再次确认。";
+  await handleRun();
+}
+
+/** 零扣费回捞或继续等待当前视频会话已渲染成品（不发送新消息、不扣每日额度）。 */
+async function handleFetchExistingVideo(): Promise<void> {
+  if (running.value) return;
+  const cid = videoForm.conversationId.trim() || resultConversationId.value.trim();
+  if (!cid) {
+    Message.warning("请先填写要回捞的豆包视频会话 ID");
+    return;
+  }
+  resetPreview();
+  running.value = true;
+  try {
+    const res = await store.generateVideo({
+      conversation_id: cid,
+      download_existing: true,
+      prefer_unwatermarked: videoForm.preferUnwatermarked,
+    });
+    resultMeta.value = res;
+    if (res.conversationId) {
+      const nextCid = String(res.conversationId);
+      videoForm.conversationId = nextCid;
+      videoForm.accountId = "";
+      const metaObj = res.meta as Record<string, unknown> | undefined;
+      const label = String(res.accountLabel || metaObj?.accountLabel || res.accountId || metaObj?.accountId || "");
+      if (label) {
+        prefillBound.value = { conversationId: nextCid, accountLabel: label };
+      }
+    }
+    if (res.ok === false) {
+      errorMsg.value = String(res.error || "暂未检测到可回捞的视频成品");
+      return;
+    }
+    const file = extractResultFile(res);
+    if (file) await loadPreview(file);
+    Message.success(`零扣费回捞成功（${res.seconds ?? 0}s）`);
+  } catch (cause) {
+    errorMsg.value = extractErrorMessage(cause);
+  } finally {
+    running.value = false;
+  }
 }
 </script>
 
@@ -424,6 +604,14 @@ function applyFollowUp(text: string): void {
           @click="mode = 'image'; resetPreview()"
         >
           Seedream 生图
+        </button>
+        <button
+          type="button"
+          class="dm-seg__btn"
+          :class="{ 'is-active': mode === 'video' }"
+          @click="mode = 'video'; resetPreview()"
+        >
+          Seedance 视频
         </button>
         <button
           type="button"
@@ -508,7 +696,7 @@ function applyFollowUp(text: string): void {
 
         <FormItem label="参考图（可选，支持图生图 / 风格迁移）">
           <div class="dm-panel__actions">
-            <Button size="small" variant="soft" tone="neutral" @click="pickRefImages">
+            <Button size="small" variant="soft" tone="neutral" @click="pickRefImages('image')">
               <template #icon-before><ImagePlus :size="13" /></template>
               选择参考图
             </Button>
@@ -530,6 +718,89 @@ function applyFollowUp(text: string): void {
           <div class="dm-toolbar__group">
             <Switch v-model:checked="imgForm.urhoxSrgb" />
             <span class="dm-hint">附带 UrhoX sRGB XML 配置文件</span>
+          </div>
+        </div>
+      </Form>
+
+      <!-- 1.5 Seedance 视频生成 -->
+      <Form v-else-if="mode === 'video'" layout="vertical" :model="videoForm">
+        <FormItem label="视频提示词 / 确认指令">
+          <Textarea
+            v-model:value="videoForm.prompt"
+            :rows="4"
+            placeholder="例如：一片金黄色秋叶在微风中缓慢飘落到平静水面上，激起一圈轻柔涟漪，柔和自然光，电影质感"
+          />
+        </FormItem>
+
+        <div class="dm-form-grid">
+          <FormItem label="Seedance 模型">
+            <Select v-model:value="videoForm.model" :options="videoModelOptions" />
+          </FormItem>
+
+          <FormItem label="画幅比例">
+            <Select v-model:value="videoForm.ratio" :options="videoRatioOptions" />
+          </FormItem>
+
+          <FormItem label="视频时长（4–15 秒）">
+            <InputNumber v-model:value="videoForm.durationSec" :min="4" :max="15" :step="1" />
+          </FormItem>
+
+          <FormItem label="续接会话 ID（留空开启新对话）">
+            <Input v-model:value="videoForm.conversationId" placeholder="可选，用于参数确认或同会话再生成" clearable />
+          </FormItem>
+
+          <FormItem
+            v-if="!videoForm.conversationId.trim() && poolAccounts.length > 1"
+            label="指定豆包账号（默认按账号池策略自动轮询）"
+            class="dm-form-grid--full"
+          >
+            <Select v-model:value="videoForm.accountId" :options="accountOptions" />
+          </FormItem>
+
+          <FormItem
+            v-else-if="videoForm.conversationId.trim() && (resolvedBoundAccount || poolAccounts.length > 1)"
+            label="会话绑定账号"
+            class="dm-form-grid--full"
+          >
+            <div class="dm-toolbar__group">
+              <Tag v-if="resolvedBoundAccount" size="small" color="blue">
+                已绑定：{{ resolvedBoundAccount }}
+              </Tag>
+              <span class="dm-hint">
+                {{
+                  resolvedBoundAccount
+                    ? "续接与零扣费回捞将强绑定路由回原账号，不跨号串话"
+                    : "续接与回捞时将按本地会话账本或在线侧栏自动路由回原绑定账号"
+                }}
+              </span>
+            </div>
+          </FormItem>
+        </div>
+
+        <FormItem label="参考图 / 首尾帧（可选，支持图生视频）">
+          <div class="dm-panel__actions">
+            <Button size="small" variant="soft" tone="neutral" @click="pickRefImages('video')">
+              <template #icon-before><ImagePlus :size="13" /></template>
+              选择参考图
+            </Button>
+            <span class="dm-hint">云端渲染通常耗时 1–4 分钟，优先提取无水印 MP4</span>
+          </div>
+          <div v-if="videoForm.refs.length" class="dm-ref-chips">
+            <Tag v-for="r in videoForm.refs" :key="r" size="small" color="blue">
+              {{ baseName(r) }}
+              <X :size="11" style="cursor: pointer; margin-left: 4px;" @click="removeRef(r, 'video')" />
+            </Tag>
+          </div>
+        </FormItem>
+
+        <div class="dm-toolbar">
+          <div class="dm-toolbar__group">
+            <Switch v-model:checked="videoForm.autoConfirm" />
+            <span class="dm-hint">自动确认豆包参数清单</span>
+          </div>
+          <div class="dm-toolbar__group">
+            <Switch v-model:checked="videoForm.preferUnwatermarked" />
+            <span class="dm-hint">优先下载无水印原片</span>
           </div>
         </div>
       </Form>
@@ -620,33 +891,81 @@ function applyFollowUp(text: string): void {
       </Form>
 
       <!-- 错误与降级警告 -->
-      <Alert v-if="errorMsg" type="error">{{ errorMsg }}</Alert>
+      <Alert v-if="errorMsg" type="error">
+        <div class="dm-alert-row">
+          <span>{{ errorMsg }}</span>
+          <Button
+            v-if="mode === 'video' && resultStillRendering && (videoForm.conversationId.trim() || resultConversationId)"
+            size="small"
+            variant="soft"
+            tone="brand"
+            :loading="running"
+            @click="handleFetchExistingVideo"
+          >
+            <template #icon-before><Download :size="12" /></template>
+            零扣费回捞 / 继续等待成品
+          </Button>
+        </div>
+      </Alert>
       <Alert v-if="resultWarning" type="info">{{ resultWarning }}</Alert>
 
       <!-- 实时结果预览 -->
       <div v-if="previewDataUrl || resultAssistantReply || previewFilePath" class="dm-preview-box">
         <div class="dm-toolbar">
           <div class="dm-toolbar__group">
-            <Tag size="small" color="green">生成结果</Tag>
+            <Tag size="small" :color="resultIsAwaitingConfirm ? 'orange' : 'green'">
+              {{ resultIsAwaitingConfirm ? "待确认参数" : resultFetchedExisting ? "回捞结果" : "生成结果" }}
+            </Tag>
+            <Tag v-if="resultFetchedExisting" size="small" color="cyan">零扣费回捞</Tag>
+            <Tag v-if="resultVideoMeta?.modelLabel" size="small" color="blue">{{ resultVideoMeta.modelLabel }}</Tag>
+            <Tag v-if="resultVideoMeta?.resolution" size="small">{{ resultVideoMeta.resolution }}</Tag>
+            <Tag v-if="resultVideoMeta?.durationText" size="small">{{ resultVideoMeta.durationText }}</Tag>
+            <Tag
+              v-if="resultVideoMeta?.hasUnwmFlag && !resultIsAwaitingConfirm"
+              size="small"
+              :color="resultVideoMeta.unwatermarked ? 'green' : 'orange'"
+            >
+              {{ resultVideoMeta.unwatermarked ? "无水印" : "含水印" }}
+            </Tag>
             <Tag v-if="resultAccountLabel" size="small" color="blue">账号：{{ resultAccountLabel }}</Tag>
             <span v-if="previewBytes" class="dm-hint dm-mono">{{ formatBytes(previewBytes) }}</span>
             <code v-if="resultConversationId" class="dm-hint dm-mono">会话 #{{ resultConversationId }}</code>
           </div>
-          <Button
-            v-if="previewFilePath"
-            size="small"
-            variant="soft"
-            tone="neutral"
-            @click="store.openTarget('reveal', previewFilePath)"
-          >
-            <template #icon-before><FolderOpen :size="12" /></template>
-            在 Finder 显示
-          </Button>
+          <div class="dm-toolbar__group dm-toolbar__group--tight">
+            <Button
+              v-if="mode === 'video' && resultIsAwaitingConfirm"
+              size="small"
+              type="primary"
+              :loading="running"
+              @click="handleQuickConfirmVideo"
+            >
+              <template #icon-before><Check :size="12" /></template>
+              一键确认并立即生成
+            </Button>
+            <Button
+              v-if="previewFilePath"
+              size="small"
+              variant="soft"
+              tone="neutral"
+              @click="store.openTarget('reveal', previewFilePath)"
+            >
+              <template #icon-before><FolderOpen :size="12" /></template>
+              在 Finder 显示
+            </Button>
+          </div>
         </div>
 
         <div v-if="previewDataUrl && previewMime.startsWith('image/')" class="dm-checkerboard">
           <img :src="previewDataUrl" alt="豆包生成图片预览" />
         </div>
+
+        <video
+          v-else-if="previewDataUrl && previewMime.startsWith('video/')"
+          :src="previewDataUrl"
+          controls
+          playsinline
+          style="width: 100%; max-height: 360px; border-radius: 10px; background: #000;"
+        />
 
         <audio
           v-else-if="previewDataUrl && previewMime.startsWith('audio/')"
@@ -693,12 +1012,26 @@ function applyFollowUp(text: string): void {
               ? imgForm.conversationId.trim()
                 ? "发送续接指令"
                 : "开始生图"
-              : mode === "sfx"
+              : mode === "video"
+                ? videoForm.conversationId.trim()
+                  ? "确认 / 续生成视频"
+                  : "开始生成视频"
+                : mode === "sfx"
                 ? "立即合成并试听"
                 : mode === "audio"
                   ? "生成音频"
                   : "合成配音"
         }}
+      </Button>
+      <Button
+        v-if="mode === 'video' && videoForm.conversationId.trim()"
+        variant="soft"
+        tone="neutral"
+        :disabled="running"
+        @click="handleFetchExistingVideo"
+      >
+        <template #icon-before><Download :size="13" /></template>
+        零扣费回捞成品
       </Button>
       <Button variant="soft" tone="neutral" :disabled="running" @click="emit('update:visible', false)">
         关闭

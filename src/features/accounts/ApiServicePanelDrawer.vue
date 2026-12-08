@@ -22,7 +22,7 @@ import {
   Users,
   Wrench,
 } from "@lucide/vue";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useCodexServiceStore } from "../../stores/codexService";
 import { confirmAction } from "../../components/app-dialog-state";
 import type { AccessScope, AccountSpeedTier, RoutingStrategy } from "../../types/codexService";
@@ -221,6 +221,13 @@ async function handleRotateKey(): Promise<void> {
   if (!confirmed) return;
   await runAction(() => serviceStore.rotateApiKey(primaryId), "API 服务主密钥已重置");
 }
+
+onBeforeUnmount(() => {
+  if (copiedTimer) {
+    clearTimeout(copiedTimer);
+    copiedTimer = null;
+  }
+});
 
 async function handleClearStats(): Promise<void> {
   const confirmed = await confirmAction({

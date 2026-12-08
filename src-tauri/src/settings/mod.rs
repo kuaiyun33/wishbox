@@ -836,6 +836,7 @@ pub fn show_main(app: &AppHandle, page: Option<&str>, source: &str) -> Result<()
         }
     }
     reveal_main(app, source)?;
+    crate::doubao_media::alerts::on_app_opened(app, source);
     if let Some(value) = page {
         app.emit_to(EventTarget::webview_window(MAIN_LABEL), EVENT_OPEN, value)
             .map_err(|error| format!("主窗口已显示，但发送打开设置事件失败：{error}"))?;
@@ -848,10 +849,13 @@ pub fn show_main(app: &AppHandle, page: Option<&str>, source: &str) -> Result<()
 
 /// 显示、聚焦、激活主窗口并读回可见
 ///
-/// 注：前后各写一行窗口状态，source 写明调用方（排查主窗口被谁拉出来）
-fn reveal_main(app: &AppHandle, source: &str) -> Result<(), String> {
-    log_line!("[main-window] {source}：unminimize + show + set_focus + activate 主窗口");
-    crate::winlog::log(app, &format!("{source} 显示主窗口前"));
+/// 注：开启 `WISHBOX_DEBUG_WINSTATE` 时前后各写一行窗口状态，source 写明调用方（排查主窗口被谁拉出来）
+pub(crate) fn reveal_main(app: &AppHandle, source: &str) -> Result<(), String> {
+    let debug = crate::winlog::enabled();
+    if debug {
+        log_line!("[main-window] {source}：unminimize + show + set_focus + activate 主窗口");
+        crate::winlog::log(app, &format!("{source} 显示主窗口前"));
+    }
     let window = app
         .get_webview_window(MAIN_LABEL)
         .ok_or_else(|| "找不到主窗口".to_string())?;
@@ -859,7 +863,9 @@ fn reveal_main(app: &AppHandle, source: &str) -> Result<(), String> {
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     main_thread::on_main(app, dock::activate)?;
-    crate::winlog::log(app, &format!("{source} 显示主窗口后"));
+    if debug {
+        crate::winlog::log(app, &format!("{source} 显示主窗口后"));
+    }
     match window.is_visible() {
         Ok(true) => Ok(()),
         Ok(false) => Err("主窗口没有显示出来".to_string()),
@@ -885,23 +891,33 @@ fn emit_changed(app: &AppHandle, snapshot: &SettingsSnapshot) {
 /// 注：窗口事件在主线程回调。主窗口和遮罩的 Focused 事件写日志（排查主窗口被谁拉出来）；
 /// 遮罩的 Destroyed 事件交给 snaptrans::overlay_destroyed 兜底注销遮罩期间的全局 Esc
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
+    if matches!(event, WindowEvent::Focused(true)) {
+        let label = window.label();
+        if label == MAIN_LABEL || label.starts_with(crate::embedded_browser::WINDOW_PREFIX) {
+            crate::doubao_media::alerts::on_app_opened(window.app_handle(), label);
+        }
+    }
     if crate::embedded_browser::handle_window_event(window, event) {
         return;
     }
     if let WindowEvent::Focused(focused) = event {
-        let label = window.label();
-        if label == MAIN_LABEL || label.starts_with(crate::snaptrans::OVERLAY_PREFIX) {
-            log_line!("[window] {label} Focused({focused})");
-            crate::winlog::log(
-                window.app_handle(),
-                &format!("{label} Focused({focused}) 时"),
-            );
+        if crate::winlog::enabled() {
+            let label = window.label();
+            if label == MAIN_LABEL || label.starts_with(crate::snaptrans::OVERLAY_PREFIX) {
+                log_line!("[window] {label} Focused({focused})");
+                crate::winlog::log(
+                    window.app_handle(),
+                    &format!("{label} Focused({focused}) 时"),
+                );
+            }
         }
     }
     if matches!(event, WindowEvent::Destroyed)
         && window.label().starts_with(crate::snaptrans::OVERLAY_PREFIX)
     {
-        log_line!("[window] {} Destroyed", window.label());
+        if crate::winlog::enabled() {
+            log_line!("[window] {} Destroyed", window.label());
+        }
         crate::snaptrans::overlay_destroyed(window.app_handle(), window.label());
     }
     if window.label() != MAIN_LABEL {
@@ -927,7 +943,9 @@ pub fn on_window_event(window: &Window, event: &WindowEvent) {
 
 /// Dock 图标被点击且没有可见窗口时，把主窗口找回来
 pub fn on_reopen(app: &AppHandle, has_visible_windows: bool) {
-    log_line!("[main-window] on_reopen：has_visible_windows={has_visible_windows}");
+    if crate::winlog::enabled() {
+        log_line!("[main-window] on_reopen：has_visible_windows={has_visible_windows}");
+    }
     if has_visible_windows {
         return;
     }

@@ -1,5 +1,6 @@
 //! 随心百宝 · 豆包媒体网关模块（macOS 原生适配：隔离无头豆包 Seedream 5.5 + 火山方舟 Seed-Audio-1.5 + 语音 TTS + 本地零依赖 SFX + MCP 一键接入）。
 
+pub(crate) mod alerts;
 pub(crate) mod commands;
 pub(crate) mod mcp_setup;
 pub(crate) mod models;
@@ -29,6 +30,7 @@ pub(crate) fn build_state(app: &AppHandle) -> Result<DoubaoMediaState, String> {
         &ark_pool,
         voice_credentials.configured,
     );
+    alerts::sync_from_live_state(app, &config, &account_pool, &gateway, &ark_pool);
 
     let mcp_script_path = PathBuf::from(&env.engine_dir)
         .join("mcp_server.mjs")
@@ -64,8 +66,9 @@ pub(crate) fn build_state(app: &AppHandle) -> Result<DoubaoMediaState, String> {
     })
 }
 
-/// 应用启动时后台恢复上次已启用的豆包媒体网关（绝不阻塞主窗口首屏）。
+/// 应用启动时后台恢复上次已启用的豆包媒体网关并启动异常告警监听（绝不阻塞主窗口首屏）。
 pub(crate) fn init(app: AppHandle) {
+    alerts::start_monitor(app.clone());
     std::thread::Builder::new()
         .name("doubao-media-init".to_string())
         .spawn(move || {
@@ -75,6 +78,8 @@ pub(crate) fn init(app: AppHandle) {
             if !cfg.enabled {
                 return;
             }
+            alerts::mark_boot_grace();
+            alerts::set_gateway_manually_stopped(false);
             if let Err(e) = runtime::start_worker(&app, false) {
                 runtime::set_last_error(Some(e.clone()));
                 runtime::push_activity("warn", "init", format!("自动拉起隔离工位失败：{e}"), None);
@@ -87,8 +92,9 @@ pub(crate) fn init(app: AppHandle) {
         .ok();
 }
 
-/// 应用退出时根据配置清理网关与隔离工位进程（开启开机自启、显式关闭 `stop_on_exit` 或开发热重载模式时保留后台常驻）。
+/// 应用退出时停止异常告警提示音，并按配置清理网关与隔离工位进程（开启开机自启、显式关闭 `stop_on_exit` 或开发热重载模式时保留后台常驻）。
 pub(crate) fn shutdown(app: &AppHandle) {
+    alerts::shutdown(app);
     // 开发环境（tauri dev）热重载 Rust 时保留后台隔离工位与网关，避免频繁开关浏览器中断体验
     if cfg!(debug_assertions) {
         return;

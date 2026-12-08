@@ -62,8 +62,12 @@ export function getArkStatus() {
   }
 }
 
-/** 经多密钥池智能调度发送火山方舟 JSON POST 请求（遇额度耗尽/限流/失效自动秒切下一把可用 Key） */
-async function postArkJsonWithPool(url, payload, { timeoutMs = 180000, apiLabel = '火山方舟 API' } = {}) {
+/** 经多密钥池按模型智能调度发送火山方舟 JSON POST 请求（遇额度耗尽/限流/失效自动秒切下一把可用 Key） */
+async function postArkJsonWithPool(
+  url,
+  payload,
+  { timeoutMs = 180000, apiLabel = '火山方舟 API', modelKey = '', modelId = '', extractUsage = null } = {}
+) {
   return await executeWithArkKeyPool(async (apiKey) => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -97,7 +101,7 @@ async function postArkJsonWithPool(url, payload, { timeoutMs = 180000, apiLabel 
     } finally {
       clearTimeout(timer)
     }
-  })
+  }, { modelKey, modelId: modelId || payload?.model || '', extractUsage })
 }
 
 /** 跨平台音频后处理（优先 ffmpeg；无 ffmpeg 时在 macOS 自动降级到 afconvert 或直出原文件）。 */
@@ -171,7 +175,16 @@ export async function generateArkAudio({
   const { result: data, keyMeta, failoverHistory } = await postArkJsonWithPool(
     `${cfg.baseUrl}/contents/generations`,
     payload,
-    { timeoutMs, apiLabel: '火山方舟音频 API' }
+    {
+      timeoutMs,
+      apiLabel: '火山方舟音频 API',
+      modelKey: 'audio',
+      modelId: resolvedModel,
+      extractUsage: (d) => {
+        const ms = Number(d?.usage?.duration_ms || 0)
+        return ms > 0 ? ms / 1000 : (Number(durationSec) > 0 ? Number(durationSec) : 0)
+      },
+    }
   )
 
   const audioUrl = data?.content?.audios?.[0]?.url
@@ -268,7 +281,16 @@ export async function generateArkSpeech({
   const { result: data, keyMeta, failoverHistory } = await postArkJsonWithPool(
     `${cfg.baseUrl}/contents/generations`,
     payload,
-    { timeoutMs, apiLabel: '火山方舟角色配音 API' }
+    {
+      timeoutMs,
+      apiLabel: '火山方舟角色配音 API',
+      modelKey: 'audio',
+      modelId: resolvedModel,
+      extractUsage: (d) => {
+        const ms = Number(d?.usage?.duration_ms || 0)
+        return ms > 0 ? ms / 1000 : 0
+      },
+    }
   )
 
   const audioUrl = data?.content?.audios?.[0]?.url
@@ -509,7 +531,13 @@ export async function generateArkImage({
   const { result: data, keyMeta, failoverHistory } = await postArkJsonWithPool(
     `${cfg.baseUrl}/images/generations`,
     payload,
-    { timeoutMs, apiLabel: '火山方舟生图 API' }
+    {
+      timeoutMs,
+      apiLabel: '火山方舟生图 API',
+      modelKey: 'image',
+      modelId: resolvedModel,
+      extractUsage: (d) => (Array.isArray(d?.data) ? Math.max(1, d.data.length) : 1),
+    }
   )
 
   const item = data?.data?.[0]

@@ -134,8 +134,14 @@ fn default_account_record(cdp_port: u16) -> DoubaoAccountRecord {
         session_id: DEFAULT_EMBEDDED_SESSION_ID.to_string(),
         profile_dir_name: DEFAULT_PROFILE_DIR_NAME.to_string(),
         enabled: true,
+        auto_paused: false,
+        auto_pause_reason: String::new(),
         status: "healthy".to_string(),
         cooldown_until: 0,
+        daily_quota_limit: None,
+        daily_used_today: 0,
+        daily_used_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+        last_quota_checked_at: String::new(),
         success_count: 0,
         fail_count: 0,
         consecutive_fails: 0,
@@ -144,6 +150,14 @@ fn default_account_record(cdp_port: u16) -> DoubaoAccountRecord {
         last_error_code: String::new(),
         account_hint: String::new(),
         created_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
+pub(crate) fn clamp_refresh_interval_sec(raw: u64) -> u64 {
+    if raw == 0 {
+        0
+    } else {
+        raw.clamp(60, 86400)
     }
 }
 
@@ -236,6 +250,8 @@ pub(crate) fn load_accounts_pool_file_in(dir: &Path, cfg: &DoubaoMediaConfig) ->
             rr_cursor: 0,
             last_rr_account_id: String::new(),
             last_account_id: DEFAULT_ACCOUNT_ID.to_string(),
+            auto_refresh_interval_sec: 600,
+            last_quota_refresh_at: String::new(),
             accounts: vec![default_account_record(cfg.cdp_port)],
         });
     normalize_accounts_pool(parsed, cfg)
@@ -317,8 +333,14 @@ pub(crate) fn add_doubao_account_in(
         session_id: format!("doubao-media-{id}"),
         profile_dir_name: format!("chrome-profiles/{id}"),
         enabled,
+        auto_paused: false,
+        auto_pause_reason: String::new(),
         status: "healthy".to_string(),
         cooldown_until: 0,
+        daily_quota_limit: None,
+        daily_used_today: 0,
+        daily_used_date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+        last_quota_checked_at: String::new(),
         success_count: 0,
         fail_count: 0,
         consecutive_fails: 0,
@@ -410,6 +432,70 @@ pub(crate) fn delete_doubao_account_in(dir: &Path, id: &str) -> Result<DoubaoAcc
     Ok(removed)
 }
 
+pub(crate) fn update_doubao_account_quota_in(
+    dir: &Path,
+    id: &str,
+    daily_quota_limit: Option<i64>,
+    reset_daily_used: bool,
+) -> Result<DoubaoAccountRecord, String> {
+    let _g = lock_store();
+    let cfg = load_config_from_dir(dir);
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    let target = sanitize_account_id(id);
+    let Some(acc) = pool.accounts.iter_mut().find(|a| a.id == target) else {
+        return Err(format!("未找到豆包账号 ID：{id}"));
+    };
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    if acc.daily_used_date != today {
+        acc.daily_used_date = today.clone();
+        acc.daily_used_today = 0;
+    }
+    if reset_daily_used {
+        acc.daily_used_today = 0;
+        acc.daily_used_date = today;
+    }
+    if let Some(lim) = daily_quota_limit {
+        acc.daily_quota_limit = if lim <= 0 {
+            None
+        } else {
+            Some((lim as u64).min(100_000))
+        };
+    }
+    if let Some(lim) = acc.daily_quota_limit {
+        if acc.daily_used_today >= lim {
+            acc.status = "exhausted".to_string();
+            acc.auto_paused = true;
+            acc.auto_pause_reason = format!("已达今日参考上限（{}/{lim}），次日自动恢复", acc.daily_used_today);
+        } else if acc.status == "exhausted" && acc.auto_pause_reason.contains("今日参考上限") {
+            acc.status = "healthy".to_string();
+            acc.auto_paused = false;
+            acc.auto_pause_reason.clear();
+            acc.cooldown_until = 0;
+        }
+    } else if acc.status == "exhausted" && acc.auto_pause_reason.contains("今日参考上限") {
+        acc.status = "healthy".to_string();
+        acc.auto_paused = false;
+        acc.auto_pause_reason.clear();
+        acc.cooldown_until = 0;
+    }
+    let next = acc.clone();
+    save_accounts_pool_file_in(dir, &pool)?;
+    Ok(next)
+}
+
+pub(crate) fn set_doubao_account_refresh_interval_in(
+    dir: &Path,
+    interval_sec: u64,
+) -> Result<u64, String> {
+    let clamped = clamp_refresh_interval_sec(interval_sec);
+    let _g = lock_store();
+    let cfg = load_config_from_dir(dir);
+    let mut pool = load_accounts_pool_file_in(dir, &cfg);
+    pool.auto_refresh_interval_sec = clamped;
+    save_accounts_pool_file_in(dir, &pool)?;
+    Ok(clamped)
+}
+
 pub(crate) fn set_doubao_account_strategy_in(dir: &Path, strategy: &str) -> Result<String, String> {
     let s = strategy.trim().to_ascii_lowercase();
     if !is_valid_account_strategy(&s) {
@@ -431,7 +517,10 @@ pub(crate) fn reset_doubao_account_in(dir: &Path, id: Option<&str>) -> Result<us
     let mut count = 0usize;
     for acc in &mut pool.accounts {
         if target.is_empty() || acc.id == target {
+            // 注意：绝不修改用户手动关闭的 enabled=false
             acc.status = "healthy".to_string();
+            acc.auto_paused = false;
+            acc.auto_pause_reason.clear();
             acc.cooldown_until = 0;
             acc.consecutive_fails = 0;
             acc.last_error.clear();
@@ -461,6 +550,8 @@ pub(crate) fn mark_doubao_account_healthy_in(
         let mut changed = false;
         if matches!(acc.status.as_str(), "login_required" | "needs_verify" | "offline") {
             acc.status = "healthy".to_string();
+            acc.auto_paused = false;
+            acc.auto_pause_reason.clear();
             acc.cooldown_until = 0;
             acc.consecutive_fails = 0;
             acc.last_error.clear();
@@ -694,6 +785,9 @@ pub(crate) fn update_config(app: &AppHandle, input: UpdateConfigInput) -> Result
     }
     if let Some(v) = input.ark_image_enabled {
         cfg.ark_image_enabled = v;
+    }
+    if let Some(v) = input.alert_sound_enabled {
+        cfg.alert_sound_enabled = v;
     }
     save_config_to_dir(&dir, &cfg)
 }
@@ -1028,15 +1122,54 @@ pub(crate) fn import_legacy_from_dir(
     })
 }
 
+const BOOT_LOG_MAX_BYTES: u64 = 512 * 1024;
+const BOOT_LOG_MAX_LINES: usize = 2000;
+const BOOT_LOG_KEEP_LINES: usize = 1000;
+
+static BOOT_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// 追加一条本地时间格式的启动引导日志；当文件超过 512KB 或 2000 行时自动截断保留末尾 1000 行。
 pub(crate) fn append_boot_log_in(dir: &Path, message: &str) {
+    let _g = BOOT_LOG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let _ = ensure_private_dir(dir);
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     let line = format!("[{ts}] {message}\n");
     let path = boot_log_path_in(dir);
     use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(line.as_bytes());
     }
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let lines: Vec<&str> = raw.lines().collect();
+        if raw.len() as u64 > BOOT_LOG_MAX_BYTES || lines.len() > BOOT_LOG_MAX_LINES {
+            let start = lines.len().saturating_sub(BOOT_LOG_KEEP_LINES);
+            let mut kept = lines[start..].join("\n");
+            kept.push('\n');
+            let _ = write_atomic_private(&path, &kept);
+        }
+    }
+}
+
+/// 从请求日志 JSON 的 `file` 字段提取简洁输出路径（优先「上级目录/文件名」，否则仅文件名）。
+fn short_log_file_tag(val: &Value) -> String {
+    let raw = val
+        .get("file")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = raw.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let short = match parts.as_slice() {
+        [] => return String::new(),
+        [only] => (*only).to_string(),
+        [.., parent, name] => format!("{parent}/{name}"),
+    };
+    format!(" · {short}")
 }
 
 pub(crate) fn write_worker_mode_in(dir: &Path, mode: &str) {
@@ -1048,11 +1181,13 @@ pub(crate) fn read_request_logs(dir: &Path, limit: usize) -> Vec<LogEntry> {
         return Vec::new();
     };
     let mut rows = Vec::new();
-    for line in raw.lines().rev().take(limit) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    for trimmed in raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(limit)
+    {
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             let ts = val
                 .get("ts")
@@ -1064,9 +1199,10 @@ pub(crate) fn read_request_logs(dir: &Path, limit: usize) -> Vec<LogEntry> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("info");
             let level = match event {
-                "error" | "unhandledRejection" | "uncaughtException" => "error",
-                "warn" => "warn",
-                "image_ok" | "continue_ok" | "audio_ok" | "speech_ok" | "media_api_ready" => "success",
+                "error" | "unhandledRejection" | "uncaughtException" | "server_error" => "error",
+                "warn" | "client_error" | "video_upgrade_required" => "warn",
+                "image_ok" | "video_ok" | "continue_ok" | "audio_ok" | "speech_ok" | "media_api_ready" => "success",
+                "video_awaiting_confirm" | "reply_no_video" | "reply_no_image" => "info",
                 _ => "info",
             };
             let message = match event {
@@ -1082,8 +1218,9 @@ pub(crate) fn read_request_logs(dir: &Path, limit: usize) -> Vec<LogEntry> {
                         .filter(|s| !s.is_empty())
                         .map(|s| format!(" · [{s}]"))
                         .unwrap_or_default();
+                    let file_tag = short_log_file_tag(&val);
                     format!(
-                        "生图成功{acc_tag} · {} · {:.1}s{}",
+                        "生图成功{acc_tag} · {} · {:.1}s{}{file_tag}",
                         val.get("model").and_then(|v| v.as_str()).unwrap_or("seedream-5-5"),
                         val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0),
                         if val.get("hasAlpha").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1093,7 +1230,46 @@ pub(crate) fn read_request_logs(dir: &Path, limit: usize) -> Vec<LogEntry> {
                         }
                     )
                 }
-                "continue_ok" => {
+                "video_ok" => {
+                    let acc_tag = val
+                        .get("accountLabel")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" · [{s}]"))
+                        .unwrap_or_default();
+                    let w = val.get("width").and_then(Value::as_u64).unwrap_or(0);
+                    let h = val.get("height").and_then(Value::as_u64).unwrap_or(0);
+                    let res_tag = if w > 0 && h > 0 { format!(" · {w}×{h}") } else { String::new() };
+                    let dur_tag = val
+                        .get("durationSec")
+                        .and_then(Value::as_f64)
+                        .filter(|d| *d > 0.0)
+                        .map(|d| format!(" · {d:.1}s视频"))
+                        .unwrap_or_default();
+                    let fetched_tag = if val.get("fetchedExisting").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        " · 零扣费回捞"
+                    } else {
+                        ""
+                    };
+                    let file_tag = short_log_file_tag(&val);
+                    format!(
+                        "{}{acc_tag} · {}{res_tag}{dur_tag} · 耗时 {:.1}s{}{fetched_tag}{file_tag}",
+                        if fetched_tag.is_empty() { "视频生成成功" } else { "视频回捞成功" },
+                        val.get("modelLabel")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| val.get("model").and_then(|v| v.as_str()))
+                            .unwrap_or("seedance-2.0-mini"),
+                        val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        if val.get("unwatermarked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            " · 无水印"
+                        } else {
+                            ""
+                        }
+                    )
+                }
+                "video_awaiting_confirm" => {
                     let acc_tag = val
                         .get("accountLabel")
                         .and_then(|v| v.as_str())
@@ -1102,21 +1278,64 @@ pub(crate) fn read_request_logs(dir: &Path, limit: usize) -> Vec<LogEntry> {
                         .map(|s| format!(" · [{s}]"))
                         .unwrap_or_default();
                     format!(
-                        "会话续接完成{acc_tag} · #{} · {:.1}s",
+                        "视频参数待确认{acc_tag} · {} · #{} · {:.1}s",
+                        val.get("modelLabel")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| val.get("model").and_then(|v| v.as_str()))
+                            .unwrap_or("seedance-2.0-mini"),
+                        val.get("conversationId").and_then(|v| v.as_str()).unwrap_or("-"),
+                        val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                    )
+                }
+                "video_upgrade_required" => {
+                    let failover = val.get("failoverCount").and_then(Value::as_u64).unwrap_or(0);
+                    let fo_tag = if failover > 0 { format!("（已检查 {failover} 个账号，未触发冷却）") } else { String::new() };
+                    let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("目标模型需要开通豆包会员升级");
+                    format!("付费视频模型拦截{fo_tag} · {err}")
+                }
+                "reply_no_video" => {
+                    let code = val.get("errorCode").and_then(|v| v.as_str()).unwrap_or("NO_VIDEO");
+                    let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("豆包未返回视频");
+                    format!("视频未产出 [{code}] · {err}")
+                }
+                "reply_no_image" => {
+                    let code = val.get("errorCode").and_then(|v| v.as_str()).unwrap_or("TEXT_ONLY");
+                    let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("豆包仅返回文本回复");
+                    format!("未产出图片 [{code}] · {err}")
+                }
+                "client_error" => {
+                    let code = val.get("errorCode").and_then(|v| v.as_str()).unwrap_or("INVALID_ARGUMENT");
+                    let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("请求参数无效");
+                    format!("参数校验拦截 [{code}] · {err}")
+                }
+                "continue_ok" => {
+                    let acc_tag = val
+                        .get("accountLabel")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" · [{s}]"))
+                        .unwrap_or_default();
+                    let file_tag = short_log_file_tag(&val);
+                    format!(
+                        "会话续接完成{acc_tag} · #{} · {:.1}s{file_tag}",
                         val.get("conversationId").and_then(|v| v.as_str()).unwrap_or("-"),
                         val.get("seconds").and_then(|v| v.as_f64()).unwrap_or(0.0)
                     )
                 }
                 "audio_ok" => format!(
-                    "音频生成成功 · {} · {:.1}s",
+                    "音频生成成功 · {} · {:.1}s{}",
                     val.get("provider").and_then(|v| v.as_str()).unwrap_or(""),
-                    val.get("durationSec").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                    val.get("durationSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    short_log_file_tag(&val)
                 ),
                 "speech_ok" => format!(
-                    "语音合成成功 · {} ({}) · {:.1}s",
+                    "语音合成成功 · {} ({}) · {:.1}s{}",
                     val.get("voice").and_then(|v| v.as_str()).unwrap_or(""),
                     val.get("provider").and_then(|v| v.as_str()).unwrap_or(""),
-                    val.get("durationSec").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                    val.get("durationSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    short_log_file_tag(&val)
                 ),
                 _ => val
                     .get("error")

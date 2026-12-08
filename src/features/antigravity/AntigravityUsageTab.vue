@@ -9,7 +9,7 @@ import {
   Search,
   X,
 } from "@lucide/vue";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import ChartPanel from "../../charts/ChartPanel.vue";
 import { useAntigravityStore } from "../../stores/antigravity";
 import { useThemeStore } from "../../stores/theme";
@@ -202,11 +202,19 @@ watch(
   () => {
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
+      searchTimer = null;
       store.page = 1;
       void store.queryUsage();
     }, 240);
   },
 );
+
+onBeforeUnmount(() => {
+  if (searchTimer) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+});
 </script>
 
 <template>

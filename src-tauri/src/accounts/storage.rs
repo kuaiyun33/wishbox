@@ -1,5 +1,101 @@
 use super::*;
 
+const STORE_LOCK_FILE: &str = "store.json.lock";
+
+struct StoreFileLock(fs::File);
+
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// 单次写盘提交结果，用于决定是否唤醒后台循环及测试校验日志行为
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoreWriteOutcome {
+    pub(crate) should_notify_runtime: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) logged_events: Vec<(String, String)>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) trigger: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) has_profile_delta: bool,
+}
+
+fn debug_store_log_enabled() -> bool {
+    std::env::var("WISHBOX_DEBUG_STORE_LOG")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
+/// 在获取进程内 `STORE_IO_MUTEX` 之后加跨进程排他文件锁，防止双开并发写盘互相覆盖
+fn lock_store_file(data_dir: &Path) -> Result<StoreFileLock, String> {
+    let lock_path = data_dir.join(STORE_LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(display_err)?;
+    fs2::FileExt::lock_exclusive(&file).map_err(display_err)?;
+    Ok(StoreFileLock(file))
+}
+
+fn unique_store_temp_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(format!(
+        "store.json.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4()
+    ))
+}
+
+/// 提取本次写盘相较磁盘旧快照新增的前缀事件（按 `store.events` 从新到旧顺序返回）
+pub(crate) fn detect_new_events<'a>(
+    current: Option<&AppStore>,
+    candidate: &'a AppStore,
+) -> Vec<&'a AppEvent> {
+    let Some(prev) = current else {
+        return candidate.events.iter().collect();
+    };
+    let Some(prev_head) = prev.events.first() else {
+        return candidate.events.iter().collect();
+    };
+    if candidate.events.first() == Some(prev_head) {
+        return Vec::new();
+    }
+    candidate
+        .events
+        .iter()
+        .take_while(|event| *event != prev_head)
+        .filter(|event| !prev.events.contains(*event))
+        .collect()
+}
+
+/// 仅当 settings 实质变化或 profiles 集合/启用状态变化时唤醒后台维护循环
+pub(crate) fn should_notify_runtime_on_write(
+    current: Option<&AppStore>,
+    candidate: &AppStore,
+) -> bool {
+    let Some(prev) = current else {
+        return true;
+    };
+    if prev.settings != candidate.settings {
+        return true;
+    }
+    if prev.profiles.len() != candidate.profiles.len() {
+        return true;
+    }
+    let prev_states: std::collections::HashMap<&str, bool> = prev
+        .profiles
+        .iter()
+        .map(|profile| (profile.id.as_str(), profile.enabled))
+        .collect();
+    candidate
+        .profiles
+        .iter()
+        .any(|profile| prev_states.get(profile.id.as_str()) != Some(&profile.enabled))
+}
+
 pub(crate) fn store_view(store: AppStore) -> StoreView {
     StoreView {
         settings: store.settings,
@@ -50,25 +146,78 @@ pub(crate) fn load_store(app: &AppHandle) -> Result<AppStore, String> {
 }
 
 pub(crate) fn save_store(app: &AppHandle, store: &AppStore) -> Result<(), String> {
+    save_store_internal(app, store, None, None)
+}
+
+/// 带显式触发语义写盘；仅当传入 `new_event` 或 `store.events` 相对磁盘快照确有新增事件时才记录事件日志
+pub(crate) fn save_store_with_trigger(
+    app: &AppHandle,
+    store: &AppStore,
+    trigger: &str,
+    new_event: Option<(&str, &str)>,
+) -> Result<(), String> {
+    save_store_internal(app, store, Some(trigger), new_event)
+}
+
+fn save_store_internal(
+    app: &AppHandle,
+    store: &AppStore,
+    explicit_trigger: Option<&str>,
+    new_event: Option<(&str, &str)>,
+) -> Result<(), String> {
     let _guard = STORE_IO_MUTEX.lock().map_err(display_err)?;
-    let result = write_store_unlocked(app, store);
-    if result.is_ok() {
+    let data_dir = app_data_dir(app)?;
+    let _file_lock = lock_store_file(&data_dir)?;
+    let outcome = write_store_in_dir(&data_dir, store, explicit_trigger, new_event)?;
+    if outcome.should_notify_runtime {
         runtime::SETTINGS_CHANGED.notify_one();
-        if let Some(event) = store.events.first() {
-            append_app_log(app, &event.level, &event.message);
-        }
     }
-    result
+    Ok(())
 }
 
 pub(crate) fn mutate_store<T>(
     app: &AppHandle,
     update: impl FnOnce(&mut AppStore) -> Result<T, String>,
 ) -> Result<T, String> {
+    mutate_store_internal(app, None, |store| update(store).map(|value| (value, true)))
+}
+
+/// 带显式触发语义的原子读-改-写
+pub(crate) fn mutate_store_with_trigger<T>(
+    app: &AppHandle,
+    trigger: &str,
+    update: impl FnOnce(&mut AppStore) -> Result<T, String>,
+) -> Result<T, String> {
+    mutate_store_internal(app, Some(trigger), |store| {
+        update(store).map(|value| (value, true))
+    })
+}
+
+/// 带脏检查的原子读-改-写：回调返回 `(value, false)` 时跳过落盘
+pub(crate) fn mutate_store_if_changed_with_trigger<T>(
+    app: &AppHandle,
+    trigger: &str,
+    update: impl FnOnce(&mut AppStore) -> Result<(T, bool), String>,
+) -> Result<T, String> {
+    mutate_store_internal(app, Some(trigger), update)
+}
+
+fn mutate_store_internal<T>(
+    app: &AppHandle,
+    explicit_trigger: Option<&str>,
+    update: impl FnOnce(&mut AppStore) -> Result<(T, bool), String>,
+) -> Result<T, String> {
     let _guard = STORE_IO_MUTEX.lock().map_err(display_err)?;
+    let data_dir = app_data_dir(app)?;
+    let _file_lock = lock_store_file(&data_dir)?;
     let mut store = read_store_unlocked(app)?;
-    let result = update(&mut store)?;
-    write_store_unlocked(app, &store)?;
+    let (result, should_write) = update(&mut store)?;
+    if should_write {
+        let outcome = write_store_in_dir(&data_dir, &store, explicit_trigger, None)?;
+        if outcome.should_notify_runtime {
+            runtime::SETTINGS_CHANGED.notify_one();
+        }
+    }
     Ok(result)
 }
 
@@ -166,50 +315,98 @@ pub(crate) fn initialize_default_store_files(path: &Path, store: &AppStore) -> R
             "refusing to initialize store when primary or recovery file already exists".to_string(),
         );
     }
-    let tmp = path.with_extension("json.tmp");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = unique_store_temp_path(parent);
     let text = serde_json::to_string_pretty(store).map_err(display_err)?;
-    write_private_file(&tmp, text.as_bytes()).map_err(display_err)?;
-    fs::rename(&tmp, path).map_err(display_err)?;
+    if let Err(error) = write_private_file(&tmp, text.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(display_err(error));
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(display_err(error));
+    }
     fs::copy(path, &recovery_path).map_err(display_err)?;
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn write_store_unlocked(app: &AppHandle, store: &AppStore) -> Result<(), String> {
-    let path = app_data_dir(app)?.join(STORE_FILE);
-    let candidate_summary = store_snapshot_summary(store);
-    let mut committed_delta = "initial_store".to_string();
-    append_app_log(
-        app,
-        "debug",
-        &format!("store_write_prepare candidate={candidate_summary}"),
-    );
-    if path.exists() {
+    let data_dir = app_data_dir(app)?;
+    let _file_lock = lock_store_file(&data_dir)?;
+    write_store_in_dir(&data_dir, store, None, None).map(|_| ())
+}
+
+/// 在调用方已持有进程内锁与跨进程文件锁的前提下执行原子写盘与精简审计日志
+pub(crate) fn write_store_in_dir(
+    data_dir: &Path,
+    store: &AppStore,
+    explicit_trigger: Option<&str>,
+    new_event: Option<(&str, &str)>,
+) -> Result<StoreWriteOutcome, String> {
+    let path = data_dir.join(STORE_FILE);
+    let current = if path.exists() {
         let current_text = fs::read_to_string(&path).map_err(display_err)?;
-        let current: AppStore = serde_json::from_str(&current_text).map_err(display_err)?;
-        committed_delta = store_profile_delta(&current, store);
-        append_app_log(
-            app,
+        Some(serde_json::from_str::<AppStore>(&current_text).map_err(display_err)?)
+    } else {
+        None
+    };
+    let (committed_delta, has_profile_delta) = match current.as_ref() {
+        Some(prev) => store_profile_delta(prev, store),
+        None => ("initial_store".to_string(), !store.profiles.is_empty()),
+    };
+    let detected_events: Vec<(String, String)> = match new_event {
+        Some((level, message)) => vec![(level.to_string(), message.to_string())],
+        None => detect_new_events(current.as_ref(), store)
+            .into_iter()
+            .map(|event| (event.level.clone(), event.message.clone()))
+            .collect(),
+    };
+    let trigger_event = detected_events
+        .first()
+        .map(|(level, message)| (level.as_str(), message.as_str()));
+    let trigger = store_trigger_summary(explicit_trigger, trigger_event);
+    let has_new_event = !detected_events.is_empty();
+    let debug_log = debug_store_log_enabled();
+    let should_notify_runtime = should_notify_runtime_on_write(current.as_ref(), store);
+    let is_regression = current
+        .as_ref()
+        .is_some_and(|prev| is_dangerous_store_regression(prev, store));
+    let candidate_summary = (debug_log || has_profile_delta || has_new_event || is_regression)
+        .then(|| store_snapshot_summary(store));
+
+    if debug_log || has_profile_delta {
+        let summary = candidate_summary.as_deref().unwrap_or_default();
+        append_app_log_in_dir(
+            data_dir,
             "debug",
-            &format!(
-                "store_write_compare trigger={} profile_delta={} current={} candidate={}",
-                store_trigger_summary(store),
-                store_profile_delta(&current, store),
-                store_snapshot_summary(&current),
-                candidate_summary
-            ),
+            &format!("store_write_prepare candidate={summary}"),
         );
-        if is_dangerous_store_regression(&current, store) {
-            append_app_log(
-                app,
-                "error",
+    }
+    if let Some(prev) = current.as_ref() {
+        if debug_log || has_profile_delta {
+            let summary = candidate_summary.as_deref().unwrap_or_default();
+            append_app_log_in_dir(
+                data_dir,
+                "debug",
                 &format!(
-                    "store_write_blocked reason=dangerous_regression current={} candidate={}",
-                    store_snapshot_summary(&current),
-                    candidate_summary
+                    "store_write_compare trigger={trigger} profile_delta={committed_delta} current={} candidate={summary}",
+                    store_snapshot_summary(prev),
                 ),
             );
-            append_app_log(
-                app,
+        }
+        if is_regression {
+            let summary = candidate_summary.as_deref().unwrap_or_default();
+            append_app_log_in_dir(
+                data_dir,
+                "error",
+                &format!(
+                    "store_write_blocked reason=dangerous_regression current={} candidate={summary}",
+                    store_snapshot_summary(prev),
+                ),
+            );
+            append_app_log_in_dir(
+                data_dir,
                 "error",
                 "已阻止疑似空状态覆盖：保留现有账号、代理和多设备共享设置",
             );
@@ -218,25 +415,27 @@ pub(crate) fn write_store_unlocked(app: &AppHandle, store: &AppStore) -> Result<
             );
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    let store = store.clone();
-    let text = serde_json::to_string_pretty(&store).map_err(display_err)?;
-    write_private_file(&tmp, text.as_bytes()).map_err(|error| {
-        append_app_log(
-            app,
+
+    let tmp = unique_store_temp_path(data_dir);
+    let text = serde_json::to_string_pretty(store).map_err(display_err)?;
+    if let Err(error) = write_private_file(&tmp, text.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        append_app_log_in_dir(
+            data_dir,
             "error",
             &format!(
                 "store_write_temp_failed path={} error={error}",
                 tmp.display()
             ),
         );
-        display_err(error)
-    })?;
+        return Err(display_err(error));
+    }
     #[cfg(windows)]
     if path.exists() {
         if let Err(error) = fs::remove_file(&path) {
-            append_app_log(
-                app,
+            let _ = fs::remove_file(&tmp);
+            append_app_log_in_dir(
+                data_dir,
                 "error",
                 &format!(
                     "store_write_primary_remove_failed path={} temp={} error={error}",
@@ -247,9 +446,10 @@ pub(crate) fn write_store_unlocked(app: &AppHandle, store: &AppStore) -> Result<
             return Err(display_err(error));
         }
     }
-    fs::rename(&tmp, &path).map_err(|error| {
-        append_app_log(
-            app,
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        append_app_log_in_dir(
+            data_dir,
             "error",
             &format!(
                 "store_write_primary_rename_failed temp={} target={} error={error}",
@@ -257,12 +457,12 @@ pub(crate) fn write_store_unlocked(app: &AppHandle, store: &AppStore) -> Result<
                 path.display()
             ),
         );
-        display_err(error)
-    })?;
+        return Err(display_err(error));
+    }
     let recovery_path = path.with_file_name(STORE_RECOVERY_FILE);
     fs::copy(&path, &recovery_path).map_err(|error| {
-        append_app_log(
-            app,
+        append_app_log_in_dir(
+            data_dir,
             "error",
             &format!(
                 "store_write_recovery_snapshot_failed primary={} recovery={} error={error}",
@@ -272,27 +472,43 @@ pub(crate) fn write_store_unlocked(app: &AppHandle, store: &AppStore) -> Result<
         );
         display_err(error)
     })?;
-    append_app_log(
-        app,
-        "info",
-        &format!(
-            "store_write_committed trigger={} profile_delta={} summary={candidate_summary}",
-            store_trigger_summary(&store),
-            committed_delta
-        ),
-    );
-    Ok(())
+    if debug_log || has_profile_delta || has_new_event {
+        let summary = candidate_summary.as_deref().unwrap_or_default();
+        append_app_log_in_dir(
+            data_dir,
+            "info",
+            &format!(
+                "store_write_committed trigger={trigger} profile_delta={committed_delta} summary={summary}"
+            ),
+        );
+    }
+    let mut logged_events = detected_events;
+    // store.events 按从新到旧排列，写入 jsonl 时反转以保持时间先后顺序
+    logged_events.reverse();
+    for (level, message) in &logged_events {
+        append_app_log_in_dir(data_dir, level, message);
+    }
+    Ok(StoreWriteOutcome {
+        should_notify_runtime,
+        logged_events,
+        trigger,
+        has_profile_delta,
+    })
 }
 
-pub(crate) fn store_trigger_summary(store: &AppStore) -> String {
-    store
-        .events
-        .first()
-        .map(|event| format!("{}:{}", event.level, event.message))
-        .unwrap_or_else(|| "no_store_event".to_string())
+pub(crate) fn store_trigger_summary(
+    explicit_trigger: Option<&str>,
+    new_event: Option<(&str, &str)>,
+) -> String {
+    if let Some(trigger) = explicit_trigger.filter(|value| !value.trim().is_empty()) {
+        return trigger.to_string();
+    }
+    new_event
+        .map(|(level, message)| format!("{level}:{message}"))
+        .unwrap_or_else(|| "state_update".to_string())
 }
 
-pub(crate) fn store_profile_delta(current: &AppStore, candidate: &AppStore) -> String {
+pub(crate) fn store_profile_delta(current: &AppStore, candidate: &AppStore) -> (String, bool) {
     let old = current
         .profiles
         .iter()
@@ -317,7 +533,8 @@ pub(crate) fn store_profile_delta(current: &AppStore, candidate: &AppStore) -> S
         .map(|profile| profile.alias.as_str())
         .take(20)
         .collect::<Vec<_>>();
-    format!("added={added:?} removed={removed:?}")
+    let has_delta = !added.is_empty() || !removed.is_empty();
+    (format!("added={added:?} removed={removed:?}"), has_delta)
 }
 
 pub(crate) fn file_metadata_summary(path: &Path) -> String {

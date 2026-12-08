@@ -521,6 +521,13 @@
   min-width: 0;
 }
 
+.dm-grid-three {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--app-space-3);
+  min-width: 0;
+}
+
 .dm-grid-four {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1266,6 +1273,12 @@
   border: 1px solid var(--app-border);
   color: var(--app-text-3);
 
+  &.is-video {
+    color: #0d9488;
+    border-color: rgba(13, 148, 136, 0.26);
+    background: color-mix(in srgb, var(--app-surface) 88%, #0d9488);
+  }
+
   &.is-transparent {
     color: #0d9488;
     border-color: rgba(13, 148, 136, 0.24);
@@ -1892,8 +1905,45 @@
 
 .dm-table-wrap {
   width: 100%;
-  overflow-x: auto;
   min-width: 0;
+  /* 交由 VuiTable 内部 .vui-table__scroll 负责横向滚动，才能让 fixed="right" 列与动态阴影正确吸顶/吸右 */
+  overflow: hidden;
+
+  .vui-table-wrapper,
+  .vui-table__scroll {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .vui-table__cell--fixed {
+    background-color: var(--app-surface);
+  }
+
+  .vui-table__header-cell--fixed {
+    background-color: var(--app-fill);
+  }
+
+  .vui-table__row:hover .vui-table__cell--fixed {
+    background-color: var(--app-hover);
+  }
+}
+
+.dm-quota-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--app-accent, #3b82f6);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+
+  &:hover {
+    text-decoration: underline;
+  }
 }
 
 /* ---------- 4. 豆包 MCP 详情与教程标签页 ---------- */
@@ -2878,6 +2928,7 @@
   }
 
   .dm-grid-two,
+  .dm-grid-three,
   .dm-grid-four,
   .dm-guide-steps {
     grid-template-columns: 1fr;
@@ -2911,4 +2962,139 @@
   .dm-prompt-toggle {
     white-space: normal;
   }
+}
+
+/* ---------- 表格内紧凑模型额度列（方舟音频/生图 & 豆包每日额度） ---------- */
+
+.dm-quota-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.dm-quota-bal {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--app-text-2);
+  font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    font-weight: 600;
+    color: var(--app-text);
+  }
+
+  &.is-err strong {
+    color: #ef4444;
+  }
+}
+
+.dm-quota-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dm-quota-line__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.dm-quota-line__name {
+  color: var(--app-text-3);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.dm-quota-line__val {
+  font-family: var(--dm-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--app-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  &.is-ok {
+    color: #10b981;
+  }
+
+  &.is-warn {
+    color: #f59e0b;
+  }
+
+  &.is-err {
+    color: #ef4444;
+  }
+
+  &.is-muted {
+    color: var(--app-text-3);
+  }
+}
+
+.dm-quota-bar {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--app-divider);
+  overflow: hidden;
+}
+
+.dm-quota-bar__fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+
+  &.is-ok {
+    background: #10b981;
+  }
+
+  &.is-warn {
+    background: #f59e0b;
+  }
+
+  &.is-err {
+    background: #ef4444;
+  }
+}
+
+.dm-pkg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--app-divider);
+  border-radius: var(--app-radius-sm);
+  background: var(--app-fill);
+}
+
+.dm-pkg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--app-text-2);
+}
+
+.dm-quota-sub {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--app-text-3);
+  font-family: var(--dm-font-mono);
+  white-space: nowrap;
 }

@@ -13,7 +13,8 @@
  *       * `LOGIN_REQUIRED`（未登录）：标记 `login_required`，新对话自动切下一已登录账号
  *       * `RATE_LIMITED`（频率限流）：递增冷却 60s~180s，新对话自动切下一可用账号
  *       * `OFFLINE` / `CDP_UNREACHABLE`（工位离线）：冷却 15s，新对话自动切下一在线账号
- *       * `TIMEOUT` / `GENERATION_FAILED` / `TOOLBAR_SWITCH_FAILED`：短暂冷却 45s
+ *       * `TIMEOUT` / `TOOLBAR_SWITCH_FAILED`：短暂冷却 45s；`GENERATION_FAILED` / `TOAST_ERROR` 偶发 1 次不冷却（新对话仍可换号重试），连续 2 次才冷却 45s
+ *       * `TEXT_ONLY_REPLY` / `POLICY_REFUSED` / `NEEDS_CLARIFICATION` / `REF_IMAGE_NOT_RECEIVED` 等非账号故障：不计失败、不冷却
  *       * 提示词拒答/反问/参考图问题：不误伤账号健康度
  */
 import crypto from 'node:crypto'
@@ -25,7 +26,37 @@ import { getDataDir, getEnv, getProfileDir } from './env_loader.mjs'
 export const DEFAULT_ACCOUNT_ID = 'default'
 export const DEFAULT_EMBEDDED_SESSION_ID = 'doubao-media'
 export const DEFAULT_PROFILE_DIR_NAME = 'chrome-profile'
+export const DEFAULT_ACCOUNT_REFRESH_INTERVAL_SEC = 600
 export const VALID_ACCOUNT_STRATEGIES = ['round-robin', 'least-used', 'random']
+
+export function normalizeAccountRefreshInterval(raw, fallback = DEFAULT_ACCOUNT_REFRESH_INTERVAL_SEC) {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = Math.floor(Number(raw))
+  if (!Number.isFinite(n)) return fallback
+  if (n <= 0) return 0
+  return Math.max(60, Math.min(86400, n))
+}
+
+export function localDateKey(now = Date.now()) {
+  const d = new Date(now)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function nextLocalMidnightMs(now = Date.now()) {
+  const d = new Date(now)
+  d.setHours(24, 0, 5, 0)
+  return d.getTime()
+}
+
+function normalizeDailyLimit(raw) {
+  if (raw === undefined || raw === null || raw === '') return null
+  const n = Math.floor(Number(raw))
+  if (!Number.isFinite(n) || n <= 0) return null
+  return Math.min(100000, n)
+}
 
 export const ACCOUNT_COOLDOWN_MS = {
   exhausted: 6 * 60 * 60 * 1000,     // 6h
@@ -131,6 +162,14 @@ function normalizeAccount(raw, idx = 0, usedPorts = new Set()) {
   const profileDirName = String(raw?.profileDirName || (isDefault ? DEFAULT_PROFILE_DIR_NAME : `chrome-profiles/${id}`)).trim()
   const defaultLabel = isDefault ? '主账号 #1' : `豆包账号 #${idx + 1}`
 
+  const today = localDateKey()
+  const storedDate = String(raw?.dailyUsedDate || today).trim() || today
+  const dailyUsedToday = storedDate === today ? Math.max(0, Math.floor(Number(raw?.dailyUsedToday || 0) || 0)) : 0
+  const dailyQuotaLimit = normalizeDailyLimit(raw?.dailyQuotaLimit)
+  const status = String(raw?.status || 'healthy').trim() || 'healthy'
+  const cooldownUntil = Number(raw?.cooldownUntil || 0) || 0
+  const rawAutoPaused = Boolean(raw?.autoPaused || status === 'needs_verify' || (status === 'exhausted' && cooldownUntil > Date.now()))
+
   return {
     id,
     label: String(raw?.label || defaultLabel).trim() || defaultLabel,
@@ -138,11 +177,17 @@ function normalizeAccount(raw, idx = 0, usedPorts = new Set()) {
     sessionId: sessionId || (isDefault ? DEFAULT_EMBEDDED_SESSION_ID : `doubao-media-${id}`),
     profileDirName: profileDirName || (isDefault ? DEFAULT_PROFILE_DIR_NAME : `chrome-profiles/${id}`),
     enabled: raw?.enabled !== false,
-    status: String(raw?.status || 'healthy').trim() || 'healthy',
-    cooldownUntil: Number(raw?.cooldownUntil || 0) || 0,
+    autoPaused: rawAutoPaused,
+    autoPauseReason: String(raw?.autoPauseReason || ''),
+    status,
+    cooldownUntil,
     successCount: Number(raw?.successCount || 0) || 0,
     failCount: Number(raw?.failCount || 0) || 0,
     consecutiveFails: Number(raw?.consecutiveFails || 0) || 0,
+    dailyQuotaLimit,
+    dailyUsedToday,
+    dailyUsedDate: today,
+    lastQuotaCheckedAt: String(raw?.lastQuotaCheckedAt || ''),
     lastUsedAt: String(raw?.lastUsedAt || ''),
     lastError: String(raw?.lastError || ''),
     lastErrorCode: String(raw?.lastErrorCode || ''),
@@ -185,6 +230,8 @@ function bootstrapDefaultPool() {
     rrCursor: 0,
     lastRrAccountId: '',
     lastAccountId: def.id,
+    autoRefreshIntervalSec: DEFAULT_ACCOUNT_REFRESH_INTERVAL_SEC,
+    lastQuotaRefreshAt: '',
     accounts: [def],
   }
 }
@@ -221,6 +268,8 @@ export function loadAccountPool({ persistIfMissing = false } = {}) {
       rrCursor: Number(raw?.rrCursor || 0) || 0,
       lastRrAccountId: String(raw?.lastRrAccountId || ''),
       lastAccountId: String(raw?.lastAccountId || accounts[0].id),
+      autoRefreshIntervalSec: normalizeAccountRefreshInterval(raw?.autoRefreshIntervalSec, DEFAULT_ACCOUNT_REFRESH_INTERVAL_SEC),
+      lastQuotaRefreshAt: String(raw?.lastQuotaRefreshAt || ''),
       accounts,
     }
   } catch {
@@ -228,14 +277,36 @@ export function loadAccountPool({ persistIfMissing = false } = {}) {
   }
 }
 
-/** 仅刷新已到期的临时冷却；`needs_verify` 与 `login_required` 不会自动解封，必须由用户手动完成。 */
+/** 仅刷新已到期的临时冷却与跨天每日额度；`needs_verify`、`login_required` 与手动关闭 `enabled=false` 绝不自动解封/启用。 */
 export function refreshExpiredAccountCooldowns(pool, now = Date.now()) {
+  const today = localDateKey(now)
   let mutated = false
   for (const acc of pool.accounts) {
+    if (acc.dailyUsedDate && acc.dailyUsedDate !== today) {
+      acc.dailyUsedDate = today
+      acc.dailyUsedToday = 0
+      if (acc.status === 'exhausted') {
+        acc.status = 'healthy'
+        acc.cooldownUntil = 0
+        acc.autoPaused = false
+        acc.autoPauseReason = ''
+        acc.consecutiveFails = 0
+        if (/额度|上限|配额/.test(acc.lastError || '')) acc.lastError = ''
+      }
+      mutated = true
+    }
     if (acc.cooldownUntil > 0 && acc.cooldownUntil <= now) {
       acc.cooldownUntil = 0
       if (acc.status !== 'needs_verify' && acc.status !== 'login_required' && acc.status !== 'healthy') {
+        const wasTransient = acc.status === 'error' || acc.status === 'rate_limited' || acc.status === 'offline'
         acc.status = 'healthy'
+        acc.autoPaused = false
+        acc.autoPauseReason = ''
+        if (wasTransient) {
+          acc.consecutiveFails = 0
+          acc.lastError = ''
+          acc.lastErrorCode = ''
+        }
       }
       mutated = true
     }
@@ -284,8 +355,30 @@ export function sanitizeAccountEntry(acc, live = null, now = Date.now()) {
     effectiveStatus = 'healthy'
   }
 
+  const today = localDateKey(now)
+  const usedToday = acc.dailyUsedDate === today ? (Number(acc.dailyUsedToday || 0) || 0) : 0
+  const limit = normalizeDailyLimit(acc.dailyQuotaLimit)
+  const dailyExhausted = Boolean(limit !== null && usedToday >= limit)
+  if (acc.enabled && dailyExhausted && effectiveStatus === 'healthy') {
+    effectiveStatus = 'exhausted'
+  }
+  const autoPaused = Boolean(
+    acc.enabled &&
+    (acc.autoPaused || effectiveStatus === 'exhausted' || effectiveStatus === 'needs_verify' || dailyExhausted)
+  )
+  const autoPauseReason = !autoPaused
+    ? ''
+    : (acc.autoPauseReason || (
+        effectiveStatus === 'needs_verify'
+          ? '触发人机验证，待手动前台完成'
+          : dailyExhausted
+            ? `已达今日参考上限（${usedToday}/${limit}），次日自动恢复`
+            : '生图额度已达上限，自动临时暂停'
+      ))
+
   const healthyNow = Boolean(
     acc.enabled &&
+    !autoPaused &&
     !cooling &&
     effectiveStatus === 'healthy' &&
     !hasVerification &&
@@ -303,10 +396,22 @@ export function sanitizeAccountEntry(acc, live = null, now = Date.now()) {
     profileDir: getAccountProfileDir(acc),
     isDefault: acc.id === DEFAULT_ACCOUNT_ID,
     enabled: Boolean(acc.enabled),
+    autoPaused,
+    autoPauseReason,
     status: effectiveStatus,
     healthyNow,
     cooldownUntil: cooling ? acc.cooldownUntil : 0,
     cooldownRemainingSec: remainingSec,
+    dailyQuotaLimit: limit,
+    dailyUsedToday: usedToday,
+    dailyUsedDate: today,
+    dailyQuota: {
+      limit,
+      usedToday,
+      remaining: limit !== null ? Math.max(0, limit - usedToday) : null,
+      date: today,
+    },
+    lastQuotaCheckedAt: acc.lastQuotaCheckedAt || '',
     successCount: acc.successCount,
     failCount: acc.failCount,
     consecutiveFails: acc.consecutiveFails,
@@ -343,9 +448,13 @@ export function getAccountPoolPublicState(liveById = null) {
     ok: true,
     strategy: pool.strategy,
     lastAccountId: pool.lastAccountId || '',
+    autoRefreshIntervalSec: normalizeAccountRefreshInterval(pool.autoRefreshIntervalSec, DEFAULT_ACCOUNT_REFRESH_INTERVAL_SEC),
+    lastQuotaRefreshAt: pool.lastQuotaRefreshAt || '',
     summary: {
       total: items.length,
       enabled: enabledItems.length,
+      manualDisabled: items.filter((x) => !x.enabled).length,
+      autoPaused: enabledItems.filter((x) => x.autoPaused).length,
       online: enabledItems.filter((x) => x.cdpAlive === true).length,
       loggedIn: enabledItems.filter((x) => x.cdpAlive === true && x.loggedIn === true).length,
       healthy: enabledItems.filter((x) => x.healthyNow).length,
@@ -394,8 +503,14 @@ export function addDoubaoAccount({ label = '', cdpPort = undefined, enabled = tr
     sessionId: `doubao-media-${id}`,
     profileDirName: `chrome-profiles/${id}`,
     enabled: Boolean(enabled),
+    autoPaused: false,
+    autoPauseReason: '',
     status: 'healthy',
     cooldownUntil: 0,
+    dailyQuotaLimit: null,
+    dailyUsedToday: 0,
+    dailyUsedDate: localDateKey(),
+    lastQuotaCheckedAt: '',
     successCount: 0,
     failCount: 0,
     consecutiveFails: 0,
@@ -410,7 +525,7 @@ export function addDoubaoAccount({ label = '', cdpPort = undefined, enabled = tr
   return { ok: true, account: sanitizeAccountEntry(entry), state: getAccountPoolPublicState() }
 }
 
-export function updateDoubaoAccount({ id, label, enabled, cdpPort, accountHint } = {}) {
+export function updateDoubaoAccount({ id, label, enabled, cdpPort, accountHint, dailyQuotaLimit, resetDailyUsed = false } = {}) {
   const pool = loadAccountPool()
   const targetId = sanitizeAccountId(id)
   const entry = pool.accounts.find((a) => a.id === targetId)
@@ -419,11 +534,34 @@ export function updateDoubaoAccount({ id, label, enabled, cdpPort, accountHint }
   if (label !== undefined && String(label).trim()) {
     entry.label = String(label).trim()
   }
-  if (enabled !== undefined) {
-    entry.enabled = Boolean(enabled)
+  if (typeof enabled === 'boolean') {
+    entry.enabled = enabled
   }
   if (accountHint !== undefined) {
     entry.accountHint = String(accountHint || '').trim().slice(0, 64)
+  }
+  if (resetDailyUsed) {
+    entry.dailyUsedToday = 0
+    entry.dailyUsedDate = localDateKey()
+  }
+  if (dailyQuotaLimit !== undefined) {
+    entry.dailyQuotaLimit = normalizeDailyLimit(dailyQuotaLimit)
+    const today = localDateKey()
+    if (entry.dailyUsedDate !== today) {
+      entry.dailyUsedDate = today
+      entry.dailyUsedToday = 0
+    }
+    if (entry.dailyQuotaLimit !== null && entry.dailyUsedToday >= entry.dailyQuotaLimit) {
+      entry.status = 'exhausted'
+      entry.autoPaused = true
+      entry.autoPauseReason = `已达今日参考上限（${entry.dailyUsedToday}/${entry.dailyQuotaLimit}），次日自动恢复`
+      entry.cooldownUntil = nextLocalMidnightMs()
+    } else if (entry.status === 'exhausted' && /今日参考上限/.test(entry.autoPauseReason || '')) {
+      entry.status = 'healthy'
+      entry.autoPaused = false
+      entry.autoPauseReason = ''
+      entry.cooldownUntil = 0
+    }
   }
   if (cdpPort !== undefined && cdpPort !== null && String(cdpPort).trim() !== '') {
     const n = Number(cdpPort)
@@ -477,13 +615,41 @@ export function setAccountPoolStrategy(strategy) {
   return { ok: true, strategy: s, state: getAccountPoolPublicState() }
 }
 
+export function setAccountAutoRefreshInterval(intervalSec) {
+  const next = normalizeAccountRefreshInterval(intervalSec, DEFAULT_ACCOUNT_REFRESH_INTERVAL_SEC)
+  const pool = loadAccountPool()
+  pool.autoRefreshIntervalSec = next
+  saveAccountPool(pool)
+  return { ok: true, autoRefreshIntervalSec: next, state: getAccountPoolPublicState() }
+}
+
+export function touchAccountPoolRefreshed(checkedAccountIds = []) {
+  const pool = loadAccountPool()
+  const nowStr = nowIso()
+  refreshExpiredAccountCooldowns(pool)
+  pool.lastQuotaRefreshAt = nowStr
+  const idSet = new Set((Array.isArray(checkedAccountIds) ? checkedAccountIds : []).map(sanitizeAccountId))
+  for (const acc of pool.accounts) {
+    if (idSet.size === 0 || idSet.has(acc.id)) {
+      if (acc.enabled) {
+        acc.lastQuotaCheckedAt = nowStr
+      }
+    }
+  }
+  try { saveAccountPool(pool) } catch {}
+  return nowStr
+}
+
 export function resetAccountCooldown({ id = '', all = false } = {}) {
   const pool = loadAccountPool()
   const targetId = sanitizeAccountId(id)
   let count = 0
   for (const acc of pool.accounts) {
     if (all || (targetId && acc.id === targetId)) {
+      // 重置绝不修改用户手动关闭的 enabled=false！
       acc.status = 'healthy'
+      acc.autoPaused = false
+      acc.autoPauseReason = ''
       acc.cooldownUntil = 0
       acc.consecutiveFails = 0
       acc.lastError = ''
@@ -496,46 +662,112 @@ export function resetAccountCooldown({ id = '', all = false } = {}) {
 }
 
 /**
- * 分类豆包账号调用故障，决定是否更新账号健康状态及新对话是否可切下一账号。
- * 注意：`VERIFICATION_REQUIRED`（人机验证）绝不自动绕过或切换，立即标记 `needs_verify` 并回报用户手动处理。
+ * 明确属于提示词/版权安全拒答/模型文字回复/网页工具栏 UI 波动/业务归属的错误码：
+ * 这些**都不是账号本身故障**，绝不计入 `failCount`、绝不冷却、绝不把账号标红！
+ */
+const NON_ACCOUNT_ERROR_CODES = new Set([
+  'TEXT_ONLY_REPLY',
+  'CAPABILITY_LIMIT',
+  'POLICY_REFUSED',
+  'NEEDS_CLARIFICATION',
+  'REF_IMAGE_NOT_RECEIVED',
+  'NO_IMAGE_RETURNED',
+  'NO_VIDEO_RETURNED',
+  'MODEL_UPGRADE_REQUIRED',
+  'NEEDS_CONFIRMATION',
+  'VIDEO_DOWNLOAD_FAILED',
+  'GENERATION_FAILED',
+  'TOAST_ERROR',
+  'TOOLBAR_SWITCH_FAILED',
+  'SEND_FAILED',
+  'UPLOAD_TIMEOUT',
+  'UPLOAD_REJECTED',
+  'CONVERSATION_NOT_FOUND',
+  'ACCOUNT_MISMATCH',
+  'BOUND_ACCOUNT_DISABLED',
+  'BOUND_ACCOUNT_NOT_FOUND',
+  'CONVERSATION_OWNER_UNKNOWN',
+  'INVALID_ARGUMENT',
+  'CLIENT_ERROR',
+])
+
+/** 虽不惩罚/冷却账号，但在「全新对话」场景下仍允许自动换另一个健康账号兜底重试的错误码。 */
+const SOFT_FAILOVER_CODES = new Set([
+  'MODEL_UPGRADE_REQUIRED',
+  'GENERATION_FAILED',
+  'TOAST_ERROR',
+  'TOOLBAR_SWITCH_FAILED',
+  'SEND_FAILED',
+  'UPLOAD_TIMEOUT',
+])
+
+/**
+ * 严格白名单分类豆包账号调用故障：
+ *   - 版权拒答 (`POLICY_REFUSED`)、纯文字回复 (`TEXT_ONLY_REPLY`)、反问 (`NEEDS_CLARIFICATION`)、
+ *     参考图未收到 (`REF_IMAGE_NOT_RECEIVED`)、单次生成失败 (`GENERATION_FAILED`)、普通 Toast (`TOAST_ERROR`)、
+ *     工具栏开关未命中 (`TOOLBAR_SWITCH_FAILED`) 均返回 `affectsAccount: false`，**绝不冷却账号**！
+ *   - 仅真正的账号/工位级故障才影响账号状态：
+ *       1) `VERIFICATION_REQUIRED`：人机/安全验证弹窗 → 暂停派发新任务 (`needs_verify`，绝不自动绕过)
+ *       2) `QUOTA_EXHAUSTED`：账号额度耗尽 → 自动临时暂停 (`exhausted`)
+ *       3) `LOGIN_REQUIRED`：未登录/掉登录 → 待登录 (`login_required`，探活登录后秒恢复)
+ *       4) `RATE_LIMITED`：明确频率限流 → 短暂冷却 (`60s~180s`)
+ *       5) `OFFLINE` / `CDP_UNREACHABLE` / `BOUND_ACCOUNT_OFFLINE` / `NETWORK_ERROR` → 离线冷却 `30s`（探活秒恢复）
+ *       6) `TIMEOUT`：整页卡死超时 → 单次不冷却（新对话先换号兜底 1 次），连续 2 次才冷却 `30s`
  */
 export function classifyDoubaoAccountFailure(errorCode = '', errorMessage = '') {
   const code = String(errorCode || '').trim().toUpperCase()
-  const msg = String(errorMessage || '')
+  if (code && NON_ACCOUNT_ERROR_CODES.has(code)) {
+    return {
+      affectsAccount: false,
+      status: 'healthy',
+      failoverNewChat: SOFT_FAILOVER_CODES.has(code),
+      cooldownMs: 0,
+      cooldownAfterConsecutive: 0,
+      summary: '非账号级故障（不冷却）',
+    }
+  }
+  // 剥离「（豆包回复：...）」之后的模型引用正文，仅对框架/系统错误前缀做兜底匹配
+  const rawMsg = String(errorMessage || '')
+  const systemMsg = rawMsg.split(/[（(]豆包回复[：:]/)[0] || ''
+  const allowMsgFallback = !code
 
-  if (code === 'VERIFICATION_REQUIRED' || /人机验证|安全验证|滑块验证|验证码/.test(msg)) {
+  if (code === 'VERIFICATION_REQUIRED' || (allowMsgFallback && /人机验证|安全验证|滑块验证|验证码/.test(systemMsg))) {
     return {
       affectsAccount: true,
       status: 'needs_verify',
       failoverNewChat: false,
       cooldownMs: 0,
+      cooldownAfterConsecutive: 1,
       summary: '触发人机/安全验证，需手动切到前台完成验证',
     }
   }
-  if (code === 'QUOTA_EXHAUSTED' || /额度不足|次数已用完|今日.*上限|配额.*用完/.test(msg)) {
+  if (code === 'QUOTA_EXHAUSTED' || (allowMsgFallback && /额度不足|次数已用完|今日.*上限|配额.*用完/.test(systemMsg))) {
     return {
       affectsAccount: true,
       status: 'exhausted',
       failoverNewChat: true,
       cooldownMs: ACCOUNT_COOLDOWN_MS.exhausted,
+      cooldownAfterConsecutive: 1,
       summary: '账号生图额度已达上限',
     }
   }
-  if (code === 'LOGIN_REQUIRED' || /尚未登录|待登录/.test(msg)) {
+  if (code === 'LOGIN_REQUIRED' || (allowMsgFallback && /尚未登录|待登录/.test(systemMsg))) {
     return {
       affectsAccount: true,
       status: 'login_required',
       failoverNewChat: true,
       cooldownMs: 0,
+      cooldownAfterConsecutive: 1,
       summary: '账号尚未登录',
     }
   }
-  if (code === 'RATE_LIMITED' || /过于频繁|操作太频繁|发送太快|限流/.test(msg)) {
+  if (code === 'RATE_LIMITED' || (allowMsgFallback && /过于频繁|操作太频繁|发送太快|限流/.test(systemMsg))) {
     return {
       affectsAccount: true,
       status: 'rate_limited',
       failoverNewChat: true,
       cooldownMs: ACCOUNT_COOLDOWN_MS.rate_limited_base,
+      cooldownAfterConsecutive: 1,
       summary: '账号触发频率限流',
     }
   }
@@ -544,28 +776,25 @@ export function classifyDoubaoAccountFailure(errorCode = '', errorMessage = '') 
     code === 'CDP_UNREACHABLE' ||
     code === 'BOUND_ACCOUNT_OFFLINE' ||
     code === 'NETWORK_ERROR' ||
-    /未启动|无响应|连接 CDP 失败|CDP socket closed|ECONNRESET|ECONNREFUSED|socket hang up|WebSocket/i.test(msg)
+    /未启动|无响应|连接 CDP 失败|CDP socket closed|ECONNRESET|ECONNREFUSED|socket hang up|WebSocket/i.test(systemMsg)
   ) {
     return {
       affectsAccount: true,
       status: 'offline',
       failoverNewChat: true,
       cooldownMs: ACCOUNT_COOLDOWN_MS.offline,
+      cooldownAfterConsecutive: 1,
       summary: '隔离工位未启动或 CDP 连接中断',
     }
   }
-  if (
-    code === 'TIMEOUT' ||
-    code === 'GENERATION_FAILED' ||
-    code === 'TOAST_ERROR' ||
-    code === 'TOOLBAR_SWITCH_FAILED'
-  ) {
+  if (code === 'TIMEOUT') {
     return {
       affectsAccount: true,
       status: 'error',
       failoverNewChat: true,
       cooldownMs: ACCOUNT_COOLDOWN_MS.transient,
-      summary: code === 'TIMEOUT' ? '响应超时（可能页面卡顿）' : '页面或服务端临时异常',
+      cooldownAfterConsecutive: 2,
+      summary: '连续响应超时（可能页面卡顿）',
     }
   }
   return {
@@ -573,17 +802,28 @@ export function classifyDoubaoAccountFailure(errorCode = '', errorMessage = '') 
     status: 'healthy',
     failoverNewChat: false,
     cooldownMs: 0,
-    summary: '非账号级故障',
+    cooldownAfterConsecutive: 0,
+    summary: '非账号级故障（不冷却）',
   }
 }
 
-export function recordAccountSuccess(accountId, { accountHint = '' } = {}) {
+export function recordAccountSuccess(accountId, { accountHint = '', countAsImage = true } = {}) {
   const targetId = sanitizeAccountId(accountId)
   if (!targetId) return null
   const pool = loadAccountPool()
   const acc = pool.accounts.find((a) => a.id === targetId)
   if (!acc) return null
+  const today = localDateKey()
+  if (acc.dailyUsedDate !== today) {
+    acc.dailyUsedDate = today
+    acc.dailyUsedToday = 0
+  }
+  if (countAsImage) {
+    acc.dailyUsedToday = (Number(acc.dailyUsedToday || 0) || 0) + 1
+  }
   acc.status = 'healthy'
+  acc.autoPaused = false
+  acc.autoPauseReason = ''
   acc.cooldownUntil = 0
   acc.consecutiveFails = 0
   acc.successCount = (acc.successCount || 0) + 1
@@ -592,6 +832,12 @@ export function recordAccountSuccess(accountId, { accountHint = '' } = {}) {
   acc.lastErrorCode = ''
   if (accountHint && String(accountHint).trim()) {
     acc.accountHint = String(accountHint).trim().slice(0, 64)
+  }
+  if (acc.dailyQuotaLimit !== null && acc.dailyQuotaLimit > 0 && acc.dailyUsedToday >= acc.dailyQuotaLimit) {
+    acc.status = 'exhausted'
+    acc.autoPaused = true
+    acc.autoPauseReason = `已达今日参考上限（${acc.dailyUsedToday}/${acc.dailyQuotaLimit}），次日自动恢复`
+    acc.cooldownUntil = nextLocalMidnightMs()
   }
   pool.lastAccountId = acc.id
   try { saveAccountPool(pool) } catch {}
@@ -609,9 +855,26 @@ export function recordAccountFailure(accountId, { errorCode = '', errorMessage =
   acc.failCount = (acc.failCount || 0) + 1
   acc.consecutiveFails = (acc.consecutiveFails || 0) + 1
   acc.lastUsedAt = nowIso()
+
+  // 偶发单次 GENERATION_FAILED / TOAST_ERROR 不立即拉黑冷却，保持 healthy（连续达到阈值才冷却）
+  const minConsecutive = Math.max(1, Number(cls.cooldownAfterConsecutive || 1))
+  if (cls.status === 'error' && acc.consecutiveFails < minConsecutive) {
+    acc.cooldownUntil = 0
+    try { saveAccountPool(pool) } catch {}
+    return { ...cls, cooledDown: false }
+  }
+
   acc.status = cls.status
   acc.lastErrorCode = String(errorCode || '').toUpperCase() || cls.status.toUpperCase()
   acc.lastError = `[${cls.summary}] ${String(errorMessage || '')}`.slice(0, 260)
+
+  if (cls.status === 'exhausted') {
+    acc.autoPaused = true
+    acc.autoPauseReason = '生图额度已达上限，自动临时暂停（冷却到期或次日自动恢复）'
+  } else if (cls.status === 'needs_verify') {
+    acc.autoPaused = true
+    acc.autoPauseReason = '触发人机/安全验证，已暂停派发新任务（待手动前台验证）'
+  }
 
   if (cls.status === 'rate_limited') {
     const mult = Math.min(3, Math.max(1, acc.consecutiveFails))
@@ -645,6 +908,8 @@ export function syncAccountLiveProbe(
   if (cdpAlive && hasVerification) {
     if (acc.status !== 'needs_verify') {
       acc.status = 'needs_verify'
+      acc.autoPaused = true
+      acc.autoPauseReason = '探活检测到人机/安全验证，待手动前台完成'
       acc.cooldownUntil = 0
       acc.lastErrorCode = 'VERIFICATION_REQUIRED'
       acc.lastError = '[探活检测到人机/安全验证] 已暂停分配新轮询任务，请切到前台窗口手动完成验证'
@@ -653,6 +918,8 @@ export function syncAccountLiveProbe(
   } else if (cdpAlive && loggedIn === true && !hasVerification) {
     if (acc.status === 'login_required' || acc.status === 'offline') {
       acc.status = 'healthy'
+      acc.autoPaused = false
+      acc.autoPauseReason = ''
       acc.cooldownUntil = 0
       acc.consecutiveFails = 0
       acc.lastError = ''
@@ -751,9 +1018,15 @@ export function selectCandidateAccounts({ advanceCursor = true, pendingById = nu
       blocked.push({ id: acc.id, label: acc.label, cdpPort: acc.cdpPort, status: 'login_required', reason: '尚未登录豆包账号' })
       continue
     }
-    if (acc.status === 'exhausted' && cooling) {
-      const rem = Math.ceil((acc.cooldownUntil - now) / 1000)
-      blocked.push({ id: acc.id, label: acc.label, cdpPort: acc.cdpPort, status: 'exhausted', reason: `今日额度已达上限（冷却 ${rem}s）` })
+    if (acc.status === 'exhausted' && (cooling || acc.autoPaused)) {
+      const rem = cooling ? Math.ceil((acc.cooldownUntil - now) / 1000) : 0
+      blocked.push({
+        id: acc.id,
+        label: acc.label,
+        cdpPort: acc.cdpPort,
+        status: 'exhausted',
+        reason: acc.autoPauseReason || (rem > 0 ? `今日额度已达上限（冷却 ${rem}s）` : '今日额度已达上限（自动临时暂停）'),
+      })
       continue
     }
     if (cooling) {

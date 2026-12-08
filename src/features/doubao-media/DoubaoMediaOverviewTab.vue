@@ -15,6 +15,7 @@ import {
   Server,
   ShieldCheck,
   SlidersHorizontal,
+  Video,
   Volume2,
 } from "@lucide/vue";
 import { computed } from "vue";
@@ -45,7 +46,7 @@ const installedMcpClients = computed(() => (state.value?.mcpClients ?? []).filte
 const totalRequests = computed(() => {
   const s = state.value?.gateway.stats;
   if (!s) return 0;
-  return (s.imagesOk ?? 0) + (s.audioOk ?? 0) + (s.speechOk ?? 0);
+  return (s.imagesOk ?? 0) + (s.videosOk ?? 0) + (s.audioOk ?? 0) + (s.speechOk ?? 0);
 });
 
 const totalPresets = computed(() => {
@@ -117,7 +118,7 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
         </div>
         <div class="dm-kpi-card__metric">
           <strong class="dm-kpi-card__value">
-            {{ state.gateway.stats.imagesOk }}<em>张生图</em>
+            {{ state.gateway.stats.imagesOk }}<em>张生图<template v-if="(state.gateway.stats.videosOk ?? 0) > 0"> · {{ state.gateway.stats.videosOk }}条视频</template></em>
           </strong>
           <span class="dm-kpi-card__port">:{{ state.worker.port }}</span>
         </div>
@@ -152,7 +153,7 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
           <span class="dm-kpi-card__port">:{{ state.gateway.port }}</span>
         </div>
         <span class="dm-kpi-card__sub">
-          排队 {{ state.gateway.doubaoPending }} · 音频 {{ state.gateway.stats.audioOk }} · 语音 {{ state.gateway.stats.speechOk }}
+          排队 {{ state.gateway.doubaoPending }} · 视频 {{ state.gateway.stats.videosOk ?? 0 }} · 音频 {{ state.gateway.stats.audioOk }} · 语音 {{ state.gateway.stats.speechOk }}
         </span>
       </div>
 
@@ -366,14 +367,14 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
       </section>
     </div>
 
-    <!-- 底部能力矩阵：4 大多模态生产通道 -->
+    <!-- 底部能力矩阵：5 大多模态生产通道（上排 2 列视觉 + 下排 3 列音频对称排布） -->
     <section class="dm-panel">
       <div class="dm-panel__head">
         <h2>多模态生产通道</h2>
-        <span class="dm-hint">兼容 OpenAI 风格本地接口与 11 个标准 MCP Tools，离线自动降级直连</span>
+        <span class="dm-hint">兼容 OpenAI 风格本地接口与 12 个标准 MCP Tools，离线自动降级直连</span>
       </div>
 
-      <div class="dm-grid-four">
+      <div class="dm-grid-two">
         <article class="dm-cap-card">
           <div class="dm-cap-card__head">
             <span><ImageIcon :size="14" /> Seedream 5.5 生图</span>
@@ -394,6 +395,30 @@ async function openDir(kind: "data" | "profile" | "outputs" | "dashboard"): Prom
             </Button>
           </div>
         </article>
+
+        <article class="dm-cap-card">
+          <div class="dm-cap-card__head">
+            <span><Video :size="14" /> Seedance 视频生成</span>
+            <Status
+              size="small"
+              icon
+              :type="state.gateway.imageReady ? 'success' : 'warning'"
+              :text="state.gateway.imageReady ? '就绪' : '待登录'"
+            />
+          </div>
+          <p class="dm-cap-card__desc">
+            自动切换豆包原生视频生成技能（免费支持 Seedance 2.0 Mini / Fast），支持 4–15s 时长、参考图垫图、自动确认、无水印 MP4 直下与零扣费回捞。
+          </p>
+          <div class="dm-cap-card__foot">
+            <code class="dm-mono dm-hint">/v1/videos</code>
+            <Button size="small" variant="soft" tone="neutral" @click="emit('openStudio', { mode: 'video' })">
+              去生视频
+            </Button>
+          </div>
+        </article>
+      </div>
+
+      <div class="dm-grid-three">
 
         <article class="dm-cap-card">
           <div class="dm-cap-card__head">

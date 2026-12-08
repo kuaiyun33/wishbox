@@ -7,6 +7,7 @@
  *   node service_manager.mjs status|start-all|stop-all|start-doubao|stop-doubao|restart-doubao|login-worker|show-worker|start-gateway|stop-gateway|restart-gateway|isolation-check
  */
 import fs from 'node:fs'
+import net from 'node:net'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -32,15 +33,37 @@ function getPorts() {
   }
 }
 
+/** 格式化本地时间为 `YYYY-MM-DD HH:MM:SS`（与 Rust `chrono::Local` 写入的 `media_boot.log` 保持同一时区格式）。 */
+export function formatLocalTimestamp(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
 function appendBootLog(message) {
   try {
     const dir = getDataDir()
     fs.mkdirSync(dir, { recursive: true })
-    const ts = new Date().toISOString().replace('T', ' ').slice(0, 19)
-    fs.appendFileSync(path.join(dir, 'media_boot.log'), `[${ts}] ${message}\n`, 'utf8')
+    const ts = formatLocalTimestamp()
+    const cleaned = String(message || '').replace(/。+$/, '')
+    fs.appendFileSync(path.join(dir, 'media_boot.log'), `[${ts}] ${cleaned}\n`, 'utf8')
   } catch {
     // 忽略日志写失败
   }
+}
+
+function isPortInUse(port, host = '127.0.0.1') {
+  return new Promise((resolve) => {
+    const srv = net.createServer()
+    srv.unref()
+    srv.once('error', (err) => {
+      resolve(err?.code === 'EADDRINUSE' || err?.code === 'EACCES')
+    })
+    srv.once('listening', () => {
+      srv.close(() => resolve(false))
+    })
+    srv.listen(port, host)
+  })
 }
 
 function writeWorkerMode(mode, accountId = DEFAULT_ACCOUNT_ID) {
@@ -243,7 +266,7 @@ export async function stopWorker(cdpPort = getPorts().cdpPort, { accountId = DEF
   }
   writeWorkerMode('stopped', accountId)
   const who = label ? `「${label}」(CDP ${cdpPort})` : `(CDP ${cdpPort})`
-  appendBootLog(`已优雅停止隔离豆包工位 ${who}（清理 ${stoppedCount} 个隔离实例，Cookie 已落盘）。`)
+  appendBootLog(`已优雅停止隔离豆包工位 ${who}（清理 ${stoppedCount} 个隔离实例，Cookie 已落盘）`)
   return { ok: true, accountId, cdpPort, stoppedCount }
 }
 
@@ -292,8 +315,8 @@ export async function startWorker({ visible = false, cdpPort = getPorts().cdpPor
             await controlEmbeddedBridge(cdpPort, 'show')
           }
           writeWorkerMode(desiredMode, accountId)
-          appendBootLog(`已通过随心百宝内置 WKWebView 就绪隔离豆包工位（账号：${label || accountId}，模式：${desiredMode}，端口：${cdpPort}）。`)
-          return { ok: true, embedded: true, mode: desiredMode, accountId, cdpPort, browserExe: 'embedded' }
+          appendBootLog(`已通过随心百宝内置 WKWebView 就绪隔离豆包工位（账号：${label || accountId}，模式：${desiredMode}，端口：${cdpPort}）`)
+          return { ok: true, embedded: true, launchedWishboxApp: true, mode: desiredMode, accountId, cdpPort, browserExe: 'embedded' }
         }
       }
       throw new Error(
@@ -313,7 +336,7 @@ export async function startWorker({ visible = false, cdpPort = getPorts().cdpPor
   if (!ready) {
     throw new Error(`启动隔离豆包工位失败（${label || accountId}）：30 秒内端口 ${cdpPort} 无 CDP 响应。`)
   }
-  appendBootLog(`已启动隔离豆包工位（账号：${label || accountId}，模式：${desiredMode}，端口：${cdpPort}）。`)
+  appendBootLog(`已启动隔离豆包工位（账号：${label || accountId}，模式：${desiredMode}，端口：${cdpPort}）`)
   return { ok: true, mode: desiredMode, accountId, cdpPort, browserExe }
 }
 
@@ -359,11 +382,11 @@ export async function loginWorker({ cdpPort = getPorts().cdpPort, accountId = DE
   return { ok: true, loggedIn, mode: 'headless', accountId, cdpPort }
 }
 
-export async function isGatewayAlive(port = getPorts().gatewayPort) {
+export async function isGatewayAlive(port = getPorts().gatewayPort, timeoutMs = 3000) {
   try {
     const ac = new AbortController()
-    const t = setTimeout(() => ac.abort(), 1800)
-    const resp = await fetch(`http://127.0.0.1:${port}/v1/health`, { signal: ac.signal })
+    const t = setTimeout(() => ac.abort(), timeoutMs)
+    const resp = await fetch(`http://127.0.0.1:${port}/v1/health?fast=1`, { signal: ac.signal })
     clearTimeout(t)
     if (!resp.ok) return null
     return await resp.json()
@@ -376,12 +399,14 @@ function findGatewayPids() {
   const pids = []
   if (process.platform === 'darwin' || process.platform === 'linux') {
     try {
-      const out = execFileSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf8', timeout: 5000 })
+      const out = execFileSync('ps', ['-ax', '-o', 'pid=,stat=,command='], { encoding: 'utf8', timeout: 5000 })
       for (const line of out.split(/\r?\n/)) {
-        const m = line.trim().match(/^(\d+)\s+(.*)$/)
+        const m = line.trim().match(/^(\d+)\s+(\S+)\s+(.*)$/)
         if (!m) continue
         const pid = Number(m[1])
-        const cmd = m[2] || ''
+        const stat = m[2] || ''
+        const cmd = m[3] || ''
+        if (stat.startsWith('Z')) continue
         if (pid !== process.pid && cmd.includes('media_api_server.mjs')) {
           pids.push(pid)
         }
@@ -402,13 +427,47 @@ export async function stopGateway() {
       try { process.kill(pid, 'SIGKILL') } catch {}
     }
   }
-  appendBootLog(`已停止本地媒体网关（清理 ${pids.length} 个进程）。`)
+  appendBootLog(`已停止本地媒体网关（清理 ${pids.length} 个进程）`)
   return { ok: true, stoppedCount: pids.length }
 }
 
-export async function startGateway(gatewayPort = getPorts().gatewayPort) {
+export async function startGateway(gatewayPort = getPorts().gatewayPort, { waitExistingMs = 6000, waitAppBootMs = 0 } = {}) {
   const alive = await isGatewayAlive(gatewayPort)
   if (alive) return { ok: true, alreadyRunning: true, port: gatewayPort, health: alive }
+
+  // 若刚通过 `open -g -a` 拉起随心百宝.app，短暂等待 App init() 自行启动网关并优先复用，避免双边竞态
+  if (waitAppBootMs > 0) {
+    const appDeadline = Date.now() + waitAppBootMs
+    while (Date.now() < appDeadline) {
+      await sleep(350)
+      const health = await isGatewayAlive(gatewayPort)
+      if (health) {
+        return { ok: true, alreadyRunning: true, port: gatewayPort, health }
+      }
+    }
+  }
+
+  // spawn 前先检查是否已有运行中网关进程或端口已被占用，优先等待探活复用，绝不盲目重复拉起
+  const existingPids = findGatewayPids()
+  const portBusy = await isPortInUse(gatewayPort)
+  if (existingPids.length > 0 || portBusy) {
+    const waitDeadline = Date.now() + waitExistingMs
+    while (Date.now() < waitDeadline) {
+      const health = await isGatewayAlive(gatewayPort)
+      if (health) {
+        return { ok: true, alreadyRunning: true, port: gatewayPort, health }
+      }
+      await sleep(300)
+    }
+    const stillPids = findGatewayPids()
+    const stillBusy = await isPortInUse(gatewayPort)
+    if (stillPids.length > 0) {
+      throw new Error(`检测到本地媒体网关进程已在运行（PID: ${stillPids.join(', ')}），但端口 ${gatewayPort} 在 ${Math.ceil(waitExistingMs / 1000)} 秒内探活无响应`)
+    }
+    if (stillBusy) {
+      throw new Error(`启动本地媒体网关失败：端口 ${gatewayPort} 已被其他进程占用且健康检查无响应`)
+    }
+  }
 
   const serverScript = path.join(__dirname, 'media_api_server.mjs')
   const child = spawn(process.execPath, [serverScript], {
@@ -420,18 +479,41 @@ export async function startGateway(gatewayPort = getPorts().gatewayPort) {
       MEDIA_API_PORT: String(gatewayPort),
     },
   })
+  const spawnedPid = child.pid
+  let exited = false
+  let exitCode = null
+  const onExit = (code) => {
+    exited = true
+    exitCode = code
+  }
+  child.once('exit', onExit)
   child.unref()
 
-  const deadline = Date.now() + 15000
-  while (Date.now() < deadline) {
-    await sleep(350)
-    const health = await isGatewayAlive(gatewayPort)
-    if (health) {
-      appendBootLog(`本地媒体网关已启动（http://127.0.0.1:${gatewayPort}）。`)
-      return { ok: true, port: gatewayPort, health }
+  try {
+    const deadline = Date.now() + 15000
+    while (Date.now() < deadline) {
+      await sleep(350)
+      const health = await isGatewayAlive(gatewayPort)
+      if (health) {
+        const healthPid = Number(health.pid || 0)
+        if (healthPid > 0 && spawnedPid && healthPid !== spawnedPid) {
+          // 命中并发/既有网关 PID，绝不误写本次「已启动」假日志
+          return { ok: true, alreadyRunning: true, port: gatewayPort, health }
+        }
+        if (exited && exitCode === 0) {
+          return { ok: true, alreadyRunning: true, port: gatewayPort, health }
+        }
+        appendBootLog(`本地媒体网关已启动（http://127.0.0.1:${gatewayPort}）`)
+        return { ok: true, port: gatewayPort, health }
+      }
+      if (exited) {
+        throw new Error(`本地媒体网关进程提前退出（exit=${exitCode}），端口 ${gatewayPort} 未就绪`)
+      }
     }
+    throw new Error(`启动本地媒体网关失败：15 秒内端口 ${gatewayPort} 未就绪`)
+  } finally {
+    child.removeListener('exit', onExit)
   }
-  throw new Error(`启动本地媒体网关失败：15 秒内端口 ${gatewayPort} 未就绪。`)
 }
 
 function resolveTargetAccounts(accountId = '', { includeDisabled = false } = {}) {
@@ -492,7 +574,8 @@ export async function runServiceAction(action, { accountId = '' } = {}) {
     case 'start-all': {
       const targets = resolveTargetAccounts(accountId)
       const workers = await runWorkersBatch(targets, (_, opts) => startWorker({ visible: false, ...opts }))
-      const gateway = await startGateway(gatewayPort)
+      const launchedApp = workers.some((w) => w.launchedWishboxApp)
+      const gateway = await startGateway(gatewayPort, { waitAppBootMs: launchedApp ? 4500 : 0 })
       const anyOk = workers.some((w) => w.ok)
       if (!anyOk && workers[0]?.error) throw new Error(workers[0].error)
       return { ok: true, action, worker: workers[0], workers, gateway }

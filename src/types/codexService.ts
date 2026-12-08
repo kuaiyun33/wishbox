@@ -183,6 +183,8 @@ export interface ServiceRequestLog {
   id: number;
   timestamp: number;
   requestId: string;
+  /** 客户端原始 x-client-request-id 请求头（仅作排障关联；部分客户端会在整个会话内复用）。 */
+  clientRequestId: string | null;
   accountId: string;
   accountAlias: string;
   accountEmail: string;

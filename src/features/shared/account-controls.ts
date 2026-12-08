@@ -153,19 +153,41 @@ export const Dropdown = defineComponent({
 
 export const TableColumn = defineComponent({
   name: "AccountTableColumn",
-  props: { title: String, dataIndex: String, width: Number },
+  props: {
+    title: String,
+    dataIndex: String,
+    width: Number,
+    fixed: String as PropType<"left" | "right">,
+    align: String as PropType<"left" | "center" | "right">,
+    ellipsis: Boolean,
+  },
   setup: () => () => null,
 });
 
-/** Column slots preserve each account/audit formatter while VueUI renders the table. */
+/** 列插槽保留各账号/审计表格格式化逻辑，并交由 VueUI 渲染；可选 rowKey 支持稳定行键且默认回退索引。 */
 export const Table = defineComponent({
   name: "AccountTable",
   props: {
     data: { type: Array as PropType<TableRecord[]>, default: () => [] },
+    rowKey: [String, Function] as PropType<string | ((record: TableRecord, index: number) => string)>,
     bordered: Boolean,
     pagination: [Boolean, Object],
+    tableLayout: String as PropType<"auto" | "fixed">,
   },
   setup(props, { slots }) {
+    function resolveRowKey(record: TableRecord, index: number): string {
+      if (typeof props.rowKey === "function") {
+        return String(props.rowKey(record, index));
+      }
+      if (typeof props.rowKey === "string" && props.rowKey.length > 0) {
+        const value = record[props.rowKey];
+        if (value !== undefined && value !== null) {
+          return String(value);
+        }
+      }
+      return String(index);
+    }
+
     return () => {
       const columns = flatten(slots.columns?.() ?? slots.default?.())
         .filter(node => node.type === TableColumn)
@@ -173,14 +195,23 @@ export const Table = defineComponent({
           const cell = nodeSlots(node)?.cell;
           const key = node.props?.dataIndex ?? node.props?.["data-index"] ?? `column-${index}`;
           return {
-            title: node.props?.title ?? "", key, width: node.props?.width,
+            title: node.props?.title ?? "",
+            key,
+            width: node.props?.width,
+            fixed: node.props?.fixed,
+            align: node.props?.align,
+            ellipsis: node.props?.ellipsis === "" ? true : node.props?.ellipsis,
             cellRender: cell ? (_value, record, rowIndex) => cell({ record, rowIndex }) : undefined,
           };
         });
-      const rows = props.data.map((record, index) => ({ ...record, _accountTableRow: String(index) }));
+      const rows = props.data.map((record, index) => ({
+        ...record,
+        _accountTableRow: resolveRowKey(record, index),
+      }));
       return h(VuiTable, {
         columns, dataSource: rows, rowKey: "_accountTableRow",
         bordered: props.bordered,
+        tableLayout: props.tableLayout,
         pagination: (props.pagination && typeof props.pagination === "object"
           ? props.pagination
           : undefined) as InstanceType<typeof VuiTable>["$props"]["pagination"],

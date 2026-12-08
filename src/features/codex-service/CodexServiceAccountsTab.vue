@@ -20,6 +20,7 @@ import { useCodexServiceStore } from "../../stores/codexService";
 import type { AccountProfileView } from "../../types/accounts";
 import type { AccountHealthState, AccountSpeedTier, AccountUsageStat } from "../../types/codexService";
 import { isProfileAbnormal, planBadgeColor } from "../accounts/profile-format";
+import { formatCooldownRemaining } from "../accounts/api-service-quota-pool";
 import MemberIcon from "../../components/MemberIcon.vue";
 import CodexServiceRoutingDrawer from "./CodexServiceRoutingDrawer.vue";
 import {
@@ -84,12 +85,68 @@ const activeStrategyMeta = computed(() =>
   ROUTING_STRATEGY_OPTIONS.find((item) => item.value === (col.value?.routingStrategy ?? "auto")),
 );
 
+function isCoolingReason(reason: string | null | undefined): boolean {
+  return (
+    reason === "cooling" ||
+    reason === "account_cooling" ||
+    reason === "quota_exhausted" ||
+    reason === "hourly_quota_floor" ||
+    reason === "weekly_quota_floor"
+  );
+}
+
+function hasRecoverableCooldown(health: AccountHealthState | undefined): boolean {
+  if (!health || health.paused) return false;
+  return (
+    health.consecutiveFailures > 0 ||
+    health.schedulerReason === "cooling" ||
+    health.schedulerReason === "account_cooling"
+  );
+}
+
 function isMemberAbnormal(profile: AccountProfileView): boolean {
+  if (isProfileAbnormal(profile)) return true;
   const health = healthMap.value.get(profile.id);
-  if (health && !health.paused && (!health.available || health.consecutiveFailures > 0)) {
+  if (health && !health.paused && !health.available && !isCoolingReason(health.schedulerReason)) {
     return true;
   }
-  return isProfileAbnormal(profile);
+  return false;
+}
+
+function memberStatusColor(health: AccountHealthState | undefined): "green" | "orange" | "red" {
+  if (!health || health.available) return "green";
+  if (health.paused || isCoolingReason(health.schedulerReason)) return "orange";
+  return "red";
+}
+
+function memberCooldownHint(health: AccountHealthState | undefined): string {
+  if (!health || health.paused || health.available || health.cooldownRemainingMs <= 0) return "";
+  const label =
+    health.schedulerReason === "cooling" || health.schedulerReason === "account_cooling"
+      ? "冷却剩余"
+      : "预计重置";
+  return `${label} ${formatCooldownRemaining(health.cooldownRemainingMs)}`;
+}
+
+const recoverableMemberCount = computed(() =>
+  memberProfiles.value.filter((p) => hasRecoverableCooldown(healthMap.value.get(p.id))).length,
+);
+
+async function recoverAll(): Promise<void> {
+  busy.value = true;
+  try {
+    const count = recoverableMemberCount.value;
+    await serviceStore.recoverAccounts([]);
+    if (count > 0) {
+      Message.success(`已清除 ${count} 个账号的运行时冷却并恢复健康状态`);
+    } else {
+      Message.info("已同步账号健康状态（纯额度耗尽账号需等待重置时间到达或探测刷新后自动恢复）");
+    }
+  } catch (cause) {
+    Message.error(extractErrorMessage(cause));
+  } finally {
+    busy.value = false;
+  }
 }
 
 function openMemberDrawer(): void {
@@ -237,7 +294,7 @@ async function saveMemberPolicy(): Promise<void> {
           <p>可为单账号独立配置额度下限、并发与禁用模型。</p>
         </div>
         <div class="cs-panel__actions">
-          <Button size="small" variant="soft" tone="neutral" :disabled="busy" @click="serviceStore.recoverAccounts([])">
+          <Button size="small" variant="soft" tone="neutral" :disabled="busy" @click="recoverAll">
             全部恢复健康
           </Button>
           <Button size="small" type="primary" icon-before="v-plus" :disabled="busy" @click="openMemberDrawer">
@@ -265,7 +322,7 @@ async function saveMemberPolicy(): Promise<void> {
               </small>
             </div>
             <div class="cs-panel__actions">
-              <Tag size="small" :color="healthMap.get(profile.id)?.paused ? 'orange' : healthMap.get(profile.id)?.available ? 'green' : 'red'">
+              <Tag size="small" :color="memberStatusColor(healthMap.get(profile.id))">
                 {{
                   healthMap.get(profile.id)?.paused
                     ? "已暂停"
@@ -287,6 +344,9 @@ async function saveMemberPolicy(): Promise<void> {
             <span>今日：<strong>{{ dailyAccountStatsMap.get(profile.id)?.usage.requestCount ?? 0 }} 次</strong></span>
             <span>Token：<strong>{{ formatCompactNumber(dailyAccountStatsMap.get(profile.id)?.usage.totalTokens ?? 0) }}</strong></span>
             <span>费用：<strong>{{ formatUsd(dailyAccountStatsMap.get(profile.id)?.usage.estimatedCostUsd ?? 0) }}</strong></span>
+            <span v-if="memberCooldownHint(healthMap.get(profile.id))" style="color: var(--app-warning, #d97706);">
+              {{ memberCooldownHint(healthMap.get(profile.id)) }}
+            </span>
             <span v-if="(healthMap.get(profile.id)?.consecutiveFailures ?? 0) > 0" style="color: var(--app-danger);">
               连续失败 {{ healthMap.get(profile.id)?.consecutiveFailures }}
             </span>
@@ -298,7 +358,7 @@ async function saveMemberPolicy(): Promise<void> {
                 策略设置
               </Button>
               <Button
-                v-if="(healthMap.get(profile.id)?.consecutiveFailures ?? 0) > 0 || (healthMap.get(profile.id)?.cooldownRemainingMs ?? 0) > 0"
+                v-if="hasRecoverableCooldown(healthMap.get(profile.id))"
                 size="small"
                 variant="soft"
                 tone="neutral"

@@ -230,9 +230,10 @@ test("健康状态统计能区分可用、冷却、鉴权失败、额度受限�
 
   assert.equal(summary.total, 6);
   assert.equal(summary.available, 1);
-  assert.equal(summary.cooldown, 1);
+  // 对齐 cockpit-tools：额度受限/耗尽等待重置归入冷却，不再误计入异常
+  assert.equal(summary.cooldown, 2);
   assert.equal(summary.paused, 1);
-  assert.equal(summary.abnormal, 3);
+  assert.equal(summary.abnormal, 2);
   assert.equal(summary.missing, 1);
   assert.equal(summary.authError, 1);
   assert.equal(summary.quotaLimited, 1);
@@ -245,6 +246,71 @@ test("健康状态统计能区分可用、冷却、鉴权失败、额度受限�
   const coolIssue = summary.issues.find((item) => item.accountId === "cool");
   assert.equal(coolIssue?.recoverable, true);
   assert.match(coolIssue?.detailText ?? "", /剩余冷却/);
+
+  const quotaIssue = summary.issues.find((item) => item.accountId === "quota");
+  assert.equal(quotaIssue?.kind, "quota");
+  assert.equal(quotaIssue?.kindLabel, "额度冷却");
+  assert.equal(quotaIssue?.recoverable, false);
+});
+
+test("冷却到期按实时时钟自动解除，且历史 lastFailureStatus 不误报为异常", () => {
+  const now = 1_800_000_000_000;
+  const recoveredAuth = makeProfile({ id: "rec-auth", alias: "已恢复鉴权号" });
+  const recovered429 = makeProfile({ id: "rec-429", alias: "已恢复限流号" });
+  const expiredCool = makeProfile({ id: "exp-cool", alias: "到期冷却号" });
+  const expiredQuota = makeProfile({ id: "exp-quota", alias: "到期重置号" });
+  const activeQuota = makeProfile({ id: "act-quota", alias: "等待重置号" });
+
+  const healthList: AccountHealthState[] = [
+    makeHealth({
+      accountId: "rec-auth",
+      available: true,
+      lastFailureStatus: 401,
+      lastFailureCategory: "auth_error",
+    }),
+    makeHealth({
+      accountId: "rec-429",
+      available: true,
+      lastFailureStatus: 429,
+      lastFailureCategory: "quota_exhausted",
+    }),
+    makeHealth({
+      accountId: "exp-cool",
+      available: false,
+      schedulerReason: "cooling",
+      cooldownUntil: now - 1_000,
+      cooldownRemainingMs: 1_000,
+    }),
+    makeHealth({
+      accountId: "exp-quota",
+      available: false,
+      schedulerReason: "quota_exhausted",
+      cooldownUntil: now - 500,
+      cooldownRemainingMs: 500,
+    }),
+    makeHealth({
+      accountId: "act-quota",
+      available: false,
+      schedulerReason: "quota_exhausted",
+      cooldownUntil: now + 3 * 24 * 3600 * 1000 + 2 * 3600 * 1000,
+      cooldownRemainingMs: 3 * 24 * 3600 * 1000 + 2 * 3600 * 1000,
+    }),
+  ];
+
+  const summary = summarizeApiServicePoolHealth(
+    [recoveredAuth, recovered429, expiredCool, expiredQuota, activeQuota],
+    ["rec-auth", "rec-429", "exp-cool", "exp-quota", "act-quota"],
+    healthList,
+    [],
+    now,
+  );
+
+  assert.equal(summary.total, 5);
+  assert.equal(summary.available, 4);
+  assert.equal(summary.cooldown, 1);
+  assert.equal(summary.quotaLimited, 1);
+  assert.equal(summary.abnormal, 0);
+  assert.match(summary.issues[0]?.detailText ?? "", /3 天 2 小时/);
 });
 
 test("CLI 启动命令正确执行单引号转义并包含目录与环境变量", () => {

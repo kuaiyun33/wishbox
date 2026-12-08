@@ -166,16 +166,21 @@ let disposed = false;
 
 onMounted(async () => {
   await store.reload();
+  if (disposed) return;
   void store.loadPresets();
   try {
     const off = await listen("doubao-media://updated", () => {
       if (!disposed) void store.reload(true);
     });
-    if (disposed) off();
-    else unlisten = off;
+    if (disposed) {
+      off();
+      return;
+    }
+    unlisten = off;
   } catch {
     // 非桌面预览环境静默跳过
   }
+  if (disposed) return;
   timer = setInterval(() => {
     if (!disposed && !busy.value) {
       void store.reload(true);
@@ -186,8 +191,15 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true;
   unlisten?.();
-  if (timer) clearInterval(timer);
-  if (copiedTimer) clearTimeout(copiedTimer);
+  unlisten = null;
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+  if (copiedTimer) {
+    clearTimeout(copiedTimer);
+    copiedTimer = null;
+  }
 });
 </script>
 
@@ -269,11 +281,11 @@ onBeforeUnmount(() => {
             <p v-if="state" class="dm-hero__subtitle">
               <template v-if="accountPool">
                 <span class="dm-hero__meta">
-                  豆包账号 <strong>{{ accountPool.summary.healthy }}/{{ accountPool.summary.total }}</strong> 可用（{{ strategyLabel(accountPool.strategy) }}）
+                  豆包 <strong>{{ accountPool.summary.healthy }}/{{ accountPool.summary.total }}</strong>（{{ strategyLabel(accountPool.strategy) }}）
                 </span>
                 <span class="dm-hero__sep">·</span>
               </template>
-              <span class="dm-hero__meta">方舟密钥 <strong>{{ state.arkPool.summary.healthy }}/{{ state.arkPool.summary.total }}</strong> 健康</span>
+              <span class="dm-hero__meta">方舟 <strong>{{ state.arkPool.summary.healthy }}/{{ state.arkPool.summary.total }}</strong></span>
               <span class="dm-hero__sep">·</span>
               <span class="dm-hero__meta">排队 <strong>{{ state.gateway.doubaoPending }}</strong></span>
             </p>

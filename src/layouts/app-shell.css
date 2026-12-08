@@ -99,6 +99,93 @@
 .wishbox-nav__dot.is-warning {
   background: var(--app-warning);
 }
+.wishbox-nav__dot.is-danger {
+  background: var(--app-danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-danger) 24%, transparent);
+}
+.wishbox-alert-banner {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border-radius: var(--app-radius-md);
+  border: 1px solid color-mix(in srgb, var(--app-warning) 36%, transparent);
+  background: color-mix(in srgb, var(--app-warning) 10%, var(--app-surface-raised));
+  box-shadow: 0 6px 20px rgb(15 23 42 / 12%);
+}
+.wishbox-alert-banner.is-critical,
+.wishbox-alert-banner.is-error {
+  border-color: color-mix(in srgb, var(--app-danger) 42%, transparent);
+  background: color-mix(in srgb, var(--app-danger) 11%, var(--app-surface-raised));
+}
+.wishbox-alert-banner__icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  color: var(--app-warning);
+  background: color-mix(in srgb, var(--app-warning) 16%, transparent);
+}
+.wishbox-alert-banner.is-critical .wishbox-alert-banner__icon,
+.wishbox-alert-banner.is-error .wishbox-alert-banner__icon {
+  color: var(--app-danger);
+  background: color-mix(in srgb, var(--app-danger) 18%, transparent);
+  animation: wishbox-alert-pulse 1.8s ease-in-out infinite;
+}
+.wishbox-alert-banner__body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.wishbox-alert-banner__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wishbox-alert-banner__title {
+  color: var(--app-text);
+  font-size: var(--vui-font-size-m);
+  font-weight: var(--vui-font-weight-semibold, 600);
+}
+.wishbox-alert-banner__badge,
+.wishbox-alert-banner__count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--app-text-2);
+  background: color-mix(in srgb, var(--app-text) 7%, transparent);
+}
+.wishbox-alert-banner__msg {
+  margin: 0;
+  color: var(--app-text-2);
+  font-size: var(--vui-font-size-s);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.wishbox-alert-banner__actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+@keyframes wishbox-alert-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--app-danger) 36%, transparent); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--app-danger) 0%, transparent); }
+}
 .wishbox-sidebar__footer { margin-top: auto; padding-top: 9px; border-top: 1px solid var(--app-divider); }
 .wishbox-theme { display: flex; align-items: center; gap: 9px; min-height: 37px; padding: 0 9px; color: var(--app-text-2); white-space: nowrap; }
 .wishbox-theme > :last-child { margin-inline-start: auto; }

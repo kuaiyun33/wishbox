@@ -13,7 +13,7 @@ import {
 import { Alert, Message } from "../shared/account-controls";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { Check, Copy, FolderOpen } from "@lucide/vue";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useCodexServiceStore } from "../../stores/codexService";
 import { extractErrorMessage, maskSecretKey } from "../codex-service/format";
 import { buildApiServiceCliCommand } from "./api-service-quota-pool";
@@ -93,6 +93,13 @@ async function copyCommand(): Promise<void> {
     Message.error("复制失败");
   }
 }
+
+onBeforeUnmount(() => {
+  if (copiedTimer) {
+    clearTimeout(copiedTimer);
+    copiedTimer = null;
+  }
+});
 
 async function handleLaunchInTerminal(): Promise<void> {
   if (launching.value) return;

@@ -9,6 +9,7 @@
  *   GET  /v1/models             — OpenAI 兼容模型清单
  *   GET  /v1/audio/voices       — 14 套官方豆包角色声优预设清单（含《星梦拆盒间》5 角色）
  *   POST /v1/images/generations — 统一生图接口（固定独立静默豆包工位 Seedream 5.5 CDP 9226，支持透明背景/保留背景双模式、参考图自动防 40x40 预处理与可选 UrhoX .xml）
+ *   POST /v1/videos/generations — 统一视频生成接口（独立静默豆包工位 Seedance 2.0 Mini / Fast / 2.0 / 2.5，支持多号轮询、比例、4~15s 时长、参考图垫图、自动确认与无水印 MP4 直下）
  *   POST /v1/audio/generations  — 统一音乐/音效接口（默认火山方舟 Doubao-Seed-Audio-1.5，支持 BGM / 拟真 SFX / 无缝循环；支持 provider="local-sfx"）
  *   POST /v1/audio/speech       — 统一游戏角色语音接口（配置了 DOUBAO_VOICE_API_KEY 时自动优先走 TTS 2.0/3.0 免费4万字额度，否则直连方舟 Seed-Audio-1.5 speaker:// 精品音色）
  */
@@ -18,7 +19,11 @@ import path from 'node:path'
 import { getDataDir, getEnv } from './env_loader.mjs'
 import {
   getAllDoubaoStatuses,
+  refreshDoubaoAccountPool,
   runDoubaoImage,
+  runDoubaoVideo,
+  fetchDoubaoVideo,
+  VIDEO_MODELS,
   continueDoubaoConversation,
   listDoubaoConversations,
   readDoubaoConversation,
@@ -26,21 +31,28 @@ import {
   resolveTransparentIntent,
 } from './doubao_media.mjs'
 import {
+  loadAccountPool,
+  getAccountPoolPublicState,
   addDoubaoAccount,
   updateDoubaoAccount,
   deleteDoubaoAccount,
   setAccountPoolStrategy,
+  setAccountAutoRefreshInterval,
   resetAccountCooldown,
+  classifyDoubaoAccountFailure,
 } from './doubao_account_pool.mjs'
 import { getArkStatus, generateArkAudio, generateArkSpeech, generateOpenSpeechTTS, generateArkImage } from './ark_media.mjs'
 import {
+  loadArkKeyPool,
   getArkPoolPublicState,
   addArkKeys,
   updateArkKey,
   deleteArkKey,
   setArkStrategy,
+  setArkAutoRefreshInterval,
   resetArkKeyCooldown,
   testArkKeys,
+  refreshArkKeysQuota,
 } from './ark_key_pool.mjs'
 import { VOICE_PRESETS } from './voice_presets.mjs'
 import { listSfxPresets, synthesizeLocalSfx } from './sfx_synth.mjs'
@@ -100,7 +112,7 @@ function getTotalDoubaoPending() {
   for (const q of accountQueues.values()) sum += q.pending
   return sum
 }
-const stats = { startedAt: new Date().toISOString(), imagesOk: 0, audioOk: 0, speechOk: 0, errors: 0 }
+const stats = { startedAt: new Date().toISOString(), imagesOk: 0, videosOk: 0, audioOk: 0, speechOk: 0, errors: 0 }
 const LOG_FILE = path.join(DATA_DIR, 'media_api_server.log')
 
 function appendServerLog(obj) {
@@ -183,12 +195,46 @@ function inferRatioFromSize(size = '', ratio = '') {
   return '1:1'
 }
 
-async function handleHealth(res) {
+const HEALTH_CACHE_TTL_MS = 3000
+let healthCacheEntry = null
+let healthInflightPromise = null
+
+function invalidateHealthCache() {
+  healthCacheEntry = null
+}
+
+function isTruthyQueryParam(url, name) {
+  const raw = String(url?.searchParams?.get(name) || '').trim().toLowerCase()
+  return raw === '1' || raw === 'true' || raw === 'yes'
+}
+
+function emptyDoubaoPoolState() {
+  return {
+    ok: true,
+    strategy: 'round-robin',
+    lastAccountId: '',
+    summary: {
+      total: 0,
+      enabled: 0,
+      online: 0,
+      loggedIn: 0,
+      healthy: 0,
+      coolingDown: 0,
+      exhausted: 0,
+      needsVerify: 0,
+      loginRequired: 0,
+      totalPending: 0,
+    },
+    accounts: [],
+  }
+}
+
+async function computeFullHealthPayload() {
   const pendingById = getPendingByAccount()
   const [doubaoAll, ark] = await Promise.all([
     getAllDoubaoStatuses({ pendingById }).catch((e) => ({
       primaryStatus: { ok: false, cdpAlive: false, port: DOUBAO_CDP_PORT, error: String(e?.message || e) },
-      poolState: { ok: true, strategy: 'round-robin', lastAccountId: '', summary: { total: 0, enabled: 0, online: 0, loggedIn: 0, healthy: 0, coolingDown: 0, exhausted: 0, needsVerify: 0, loginRequired: 0, totalPending: 0 }, accounts: [] },
+      poolState: emptyDoubaoPoolState(),
       imageReady: false,
       readyCount: 0,
       imageRecoveryHint: String(e?.message || e),
@@ -198,14 +244,19 @@ async function handleHealth(res) {
   const doubao = doubaoAll.primaryStatus
   const imageReady = Boolean(doubaoAll.imageReady)
   const imageRecoveryHint = doubaoAll.imageRecoveryHint || null
-  sendJson(res, 200, {
+  const payload = {
     ok: true,
+    pid: process.pid,
+    startedAt: stats.startedAt,
     service: 'wishbox-doubao-media-api',
     endpoint: `http://${HOST}:${PORT}`,
     imageReady,
+    videoReady: imageReady,
     imageRecoveryHint,
     defaults: {
       imageProvider: 'doubao-cdp',
+      videoProvider: 'doubao-cdp',
+      videoModel: 'seedance-2.0-mini',
       audioProvider: ark.configured ? 'ark' : 'local-sfx',
       speechProvider: ark.voiceTtsConfigured ? 'tts2' : (ark.configured ? 'ark' : 'none'),
     },
@@ -218,7 +269,72 @@ async function handleHealth(res) {
     },
     queue: { doubaoPending: getTotalDoubaoPending(), byAccount: pendingById },
     stats,
-  })
+  }
+  healthCacheEntry = { payload, at: Date.now() }
+  return payload
+}
+
+async function handleHealth(url, res) {
+  // 轻量探活模式：不连 CDP、不扫 ps，毫秒级返回网关存活与多账号池基本信息
+  if (isTruthyQueryParam(url, 'fast')) {
+    const pendingById = getPendingByAccount()
+    let poolState
+    try {
+      poolState = getAccountPoolPublicState()
+    } catch {
+      poolState = emptyDoubaoPoolState()
+    }
+    const cached = healthCacheEntry?.payload || null
+    const ark = cached?.providers?.volcengineArk || getArkStatus()
+    const imageReady = cached ? Boolean(cached.imageReady) : false
+    return sendJson(res, 200, {
+      ok: true,
+      fast: true,
+      pid: process.pid,
+      startedAt: stats.startedAt,
+      service: 'wishbox-doubao-media-api',
+      endpoint: `http://${HOST}:${PORT}`,
+      imageReady,
+      videoReady: imageReady,
+      imageRecoveryHint: cached?.imageRecoveryHint ?? null,
+      defaults: {
+        imageProvider: 'doubao-cdp',
+        videoProvider: 'doubao-cdp',
+        videoModel: 'seedance-2.0-mini',
+        audioProvider: ark.configured ? 'ark' : 'local-sfx',
+        speechProvider: ark.voiceTtsConfigured ? 'tts2' : (ark.configured ? 'ark' : 'none'),
+      },
+      providers: {
+        doubaoCdp: cached?.providers?.doubaoCdp || { ok: false, cdpAlive: false, port: DOUBAO_CDP_PORT, fast: true },
+        doubaoAccounts: poolState,
+        volcengineArk: ark,
+        localSfx: { ok: true, presets: listSfxPresets().length, engine: 'native-js' },
+        voicePresets: Object.keys(VOICE_PRESETS).length,
+      },
+      queue: { doubaoPending: getTotalDoubaoPending(), byAccount: pendingById },
+      stats,
+    })
+  }
+
+  const forceRefresh = isTruthyQueryParam(url, 'refresh') || isTruthyQueryParam(url, 'nocache')
+  if (!forceRefresh && healthCacheEntry && (Date.now() - healthCacheEntry.at) < HEALTH_CACHE_TTL_MS) {
+    const pendingById = getPendingByAccount()
+    return sendJson(res, 200, {
+      ...healthCacheEntry.payload,
+      cached: true,
+      queue: { doubaoPending: getTotalDoubaoPending(), byAccount: pendingById },
+      stats,
+    })
+  }
+
+  // 并发合并 in-flight 完整探活请求，避免前端/告警线程/MCP 同时打爆 CDP 与事件循环
+  const promise = forceRefresh
+    ? computeFullHealthPayload()
+    : (healthInflightPromise || (healthInflightPromise = computeFullHealthPayload().finally(() => {
+        healthInflightPromise = null
+      })))
+  const payload = await promise
+  sendJson(res, 200, payload)
 }
 
 function handleModels(res) {
@@ -226,6 +342,15 @@ function handleModels(res) {
   const ark = getArkStatus()
   const models = [
     { id: 'doubao-seedream-5-5', object: 'model', created: now, owned_by: `doubao-cdp (isolated silent desktop port ${DOUBAO_CDP_PORT})`, type: 'image' },
+    ...VIDEO_MODELS.map((m) => ({
+      id: m.id,
+      object: 'model',
+      created: now,
+      owned_by: `doubao-cdp (${m.tier === 'free' ? 'free' : 'upgrade required'})`,
+      label: m.label,
+      tier: m.tier,
+      type: 'video',
+    })),
     { id: 'doubao-seed-audio-1-5-261128', object: 'model', created: now, owned_by: 'volcengine-ark', type: 'audio+speech' },
     { id: 'doubao-seed-tts-3.0', object: 'model', created: now, owned_by: 'volcengine-openspeech', type: 'speech' },
     { id: 'seed-tts-2.0', object: 'model', created: now, owned_by: 'volcengine-openspeech', type: 'speech' },
@@ -287,7 +412,7 @@ async function load() {
     const ak = d.providers?.volcengineArk || {};
     const cards = [
       { title:'豆包多账号生图池 (' + (ds.healthy ?? (dp.ready ? 1 : 0)) + '/' + (ds.total ?? 1) + ' 可用)', ok:!!d.imageReady, text: d.imageReady ? ('静默就绪 · ' + (da.strategy || 'round-robin')) : (ds.needsVerify > 0 ? '需手动验证' : (dp.ok ? '待登录' : '未启动')), kv:'在线/已登录: ' + (ds.online ?? (dp.ok?1:0)) + ' / ' + (ds.loggedIn ?? (dp.loggedIn?1:0)) + (ds.needsVerify ? (' · 待验证 ' + ds.needsVerify) : '') + '<br>模型: Seedream 5.5 (多号轮询 + 会话强绑定)' },
-      { title:'本地媒体网关 (HTTP ${PORT})', ok:!!d.ok, text:'运行中', kv:'排队: ' + (d.queue?.doubaoPending||0) + '<br>计数: 图 ' + (d.stats?.imagesOk||0) + ' / 音 ' + (d.stats?.audioOk||0) + ' / 语 ' + (d.stats?.speechOk||0) },
+      { title:'本地媒体网关 (HTTP ${PORT})', ok:!!d.ok, text:'运行中', kv:'排队: ' + (d.queue?.doubaoPending||0) + '<br>计数: 图 ' + (d.stats?.imagesOk||0) + ' / 视 ' + (d.stats?.videosOk||0) + ' / 音 ' + (d.stats?.audioOk||0) + ' / 语 ' + (d.stats?.speechOk||0) },
       { title:'火山方舟音频/语音', ok:!!ak.configured, text: ak.configured ? ('已配置 · ' + (ak.keyPool?.healthy ?? 1) + '/' + (ak.keyPool?.total ?? 1) + ' 可用') : '未配置', kv:'模型: ' + (ak.audioModel||'-') + '<br>调度策略: ' + (ak.keyPool?.strategy || 'random') + ' (遇无额度自动切换)' }
     ];
     document.getElementById('cards').innerHTML = cards.map(c =>
@@ -388,6 +513,8 @@ async function handleImageGeneration(req, res) {
     accountId: result.accountId || null,
     accountLabel: result.accountLabel || '',
     cdpPort: result.cdpPort || null,
+    ...(result.failoverCount ? { failoverCount: result.failoverCount, failoverHistory: result.failoverHistory } : {}),
+    ...(result.autoRecovered ? { autoRecovered: true, autoRecoveryReason: result.autoRecoveryReason || 'retry' } : {}),
     seconds: result.seconds,
     conversationId: result.conversationId || null,
     file: result.absFile || result.file,
@@ -425,6 +552,169 @@ async function handleImageGeneration(req, res) {
   })
 }
 
+async function handleVideoGeneration(req, res, { forceDownloadExisting = false } = {}) {
+  const body = await readJsonBody(req)
+  const downloadExisting = forceDownloadExisting || body.download_existing === true || body.downloadExisting === true
+  const waitIfRendering = body.wait_if_rendering !== false && body.waitIfRendering !== false
+  const prompt = String(body.prompt || '').trim()
+  const conversationId = String(body.conversation_id || body.conversationId || '').trim()
+
+  if (downloadExisting) {
+    if (!conversationId) {
+      return sendJson(res, 400, { ok: false, errorCode: 'MISSING_CONVERSATION_ID', error: 'conversation_id is required when download_existing=true' })
+    }
+  } else if (!prompt) {
+    return sendJson(res, 400, { ok: false, errorCode: 'MISSING_PROMPT', error: 'prompt is required' })
+  }
+
+  const providerReq = String(body.provider || 'auto').toLowerCase()
+  const provider = providerReq === 'auto' ? 'doubao-cdp' : providerReq
+  if (provider !== 'doubao-cdp' && provider !== 'doubao') {
+    return sendJson(res, 400, { ok: false, errorCode: 'INVALID_ARGUMENT', error: `Unknown video provider: ${provider} (expected auto|doubao-cdp)` })
+  }
+
+  const accountId = String(body.account_id || body.accountId || '').trim()
+  const model = String(body.model || 'auto').trim() || 'auto'
+  const ratio = String(body.ratio || '').trim()
+  const rawDuration = body.duration_seconds !== undefined
+    ? body.duration_seconds
+    : (body.duration !== undefined ? body.duration : body.durationSec)
+  const durationSec = rawDuration !== undefined && rawDuration !== null && String(rawDuration).trim() !== ''
+    ? rawDuration
+    : null
+  const callerRoot = String(body.workspace_root || body.base_dir || '').trim()
+  const rawOut = body.output_path || body.out || ''
+  const out = rawOut
+    ? resolveCallerPath(rawOut, callerRoot)
+    : defaultOutPath(downloadExisting ? 'vid_fetch' : 'vid', 'mp4')
+  const rawRefs = downloadExisting
+    ? []
+    : (Array.isArray(body.refs) ? body.refs : (Array.isArray(body.image_paths) ? body.image_paths : []))
+  const resolvedRawRefs = rawRefs.map((r) => (/^(https?:\/\/|data:)/i.test(String(r)) ? r : resolveCallerPath(r, callerRoot)))
+  let refs = resolvedRawRefs
+  if (resolvedRawRefs.length) {
+    try {
+      refs = prepareRefImagesForDoubao(resolvedRawRefs)
+    } catch (e) {
+      return sendJson(res, 400, { ok: false, errorCode: 'REF_PREPARE_FAILED', error: `参考图预处理失败: ${String(e?.message || e)}` })
+    }
+  }
+  const useSameChat = body.same_chat === true
+  const useNewChat = conversationId ? false : (useSameChat ? false : (body.new_chat !== false))
+  const autoConfirm = body.auto_confirm !== false
+  const preferUnwatermarked = body.prefer_unwatermarked !== false
+  const autoRetryOnRefDrop = body.auto_retry_ref_drop !== false
+  const timeout = Number(body.timeout_ms || 360000)
+
+  const result = downloadExisting
+    ? await fetchDoubaoVideo({
+        conversationId,
+        out,
+        accountId,
+        preferUnwatermarked,
+        waitIfRendering,
+        timeout,
+        runInAccountQueue,
+        busyAccountIds: getBusyAccountIds(),
+      })
+    : await runDoubaoVideo({
+        prompt,
+        out,
+        model,
+        ratio,
+        durationSec,
+        refs,
+        autoConfirm,
+        preferUnwatermarked,
+        downloadExisting: false,
+        waitIfRendering,
+        timeout,
+        newChat: useNewChat,
+        sameChat: useSameChat,
+        conversationId,
+        accountId,
+        autoRetryOnRefDrop,
+        runInAccountQueue,
+        pendingById: getPendingByAccount(),
+        busyAccountIds: getBusyAccountIds(),
+      })
+
+  if (result.status !== 'awaiting_confirmation') {
+    stats.videosOk++
+    appendServerLog({
+      event: 'video_ok',
+      provider: result.provider,
+      model: result.model,
+      modelLabel: result.modelLabel || '',
+      accountId: result.accountId || null,
+      accountLabel: result.accountLabel || '',
+      cdpPort: result.cdpPort || null,
+      ...(result.fetchedExisting ? { fetchedExisting: true, waitedForRender: Boolean(result.waitedForRender) } : {}),
+      ...(result.failoverCount ? { failoverCount: result.failoverCount, failoverHistory: result.failoverHistory } : {}),
+      ...(result.autoConfirmed ? { autoConfirmed: true } : {}),
+      ...(result.autoRecovered ? { autoRecovered: true, autoRecoveryReason: result.autoRecoveryReason || 'retry' } : {}),
+      width: result.width || 0,
+      height: result.height || 0,
+      durationSec: result.durationSec || null,
+      bytes: result.bytes || 0,
+      unwatermarked: Boolean(result.unwatermarked),
+      seconds: result.seconds,
+      conversationId: result.conversationId || null,
+      file: result.absFile || result.file,
+    })
+  } else {
+    appendServerLog({
+      event: 'video_awaiting_confirm',
+      provider: result.provider,
+      model: result.model,
+      modelLabel: result.modelLabel || '',
+      accountId: result.accountId || null,
+      accountLabel: result.accountLabel || '',
+      cdpPort: result.cdpPort || null,
+      seconds: result.seconds,
+      conversationId: result.conversationId || null,
+    })
+  }
+
+  const data = result.absFile
+    ? [{
+        file: result.file,
+        width: result.width,
+        height: result.height,
+        duration_seconds: result.durationSec,
+        bytes: result.bytes,
+        unwatermarked: result.unwatermarked,
+        ratio: result.ratio,
+        cover_url: result.coverUrl,
+      }]
+    : []
+  sendJson(res, 200, {
+    ok: true,
+    created: Math.floor(Date.now() / 1000),
+    ...(result.status ? { status: result.status } : {}),
+    ...(result.fetchedExisting ? { fetchedExisting: true, waitedForRender: Boolean(result.waitedForRender) } : {}),
+    kind: result.kind || 'video',
+    provider: result.provider,
+    model: result.model,
+    modelLabel: result.modelLabel || '',
+    accountId: result.accountId || null,
+    accountLabel: result.accountLabel || '',
+    cdpPort: result.cdpPort || null,
+    failoverCount: result.failoverCount || 0,
+    seconds: result.seconds,
+    conversationId: result.conversationId || null,
+    conversationTitle: result.conversationTitle || '',
+    assistantReply: result.assistantReply || '',
+    followUp: result.followUp || null,
+    turnCount: result.turnCount || 1,
+    autoConfirmed: Boolean(result.autoConfirmed),
+    autoRecovered: Boolean(result.autoRecovered),
+    canContinue: Boolean(result.conversationId),
+    data,
+    meta: result,
+  })
+}
+
 async function handleDoubaoContinue(req, res) {
   const body = await readJsonBody(req)
   const conversationId = String(body.conversation_id || body.conversationId || '').trim()
@@ -433,12 +723,23 @@ async function handleDoubaoContinue(req, res) {
   if (!conversationId) return sendJson(res, 400, { ok: false, errorCode: 'MISSING_CONVERSATION_ID', error: 'conversation_id is required' })
   if (!prompt) return sendJson(res, 400, { ok: false, errorCode: 'MISSING_PROMPT', error: 'prompt is required' })
 
-  const expectImage = body.expect_image !== false
+  const expectVideo = body.expect_video === true
+  const expectImage = expectVideo ? false : (body.expect_image !== false)
   const callerRoot = String(body.workspace_root || body.base_dir || '').trim()
   const rawOut = body.output_path || body.out || ''
-  const out = rawOut ? resolveCallerPath(rawOut, callerRoot) : (expectImage ? defaultOutPath('cont', 'png') : '')
+  const out = rawOut
+    ? resolveCallerPath(rawOut, callerRoot)
+    : (expectVideo ? defaultOutPath('cont_vid', 'mp4') : (expectImage ? defaultOutPath('cont', 'png') : ''))
   const size = String(body.size || '')
-  const ratio = size || body.ratio ? inferRatioFromSize(size, body.ratio || '') : ''
+  const ratio = expectVideo
+    ? String(body.ratio || '').trim()
+    : (size || body.ratio ? inferRatioFromSize(size, body.ratio || '') : '')
+  const rawDuration = body.duration_seconds !== undefined
+    ? body.duration_seconds
+    : (body.duration !== undefined ? body.duration : body.durationSec)
+  const durationSec = rawDuration !== undefined && rawDuration !== null && String(rawDuration).trim() !== ''
+    ? rawDuration
+    : null
   const writeXml = body.urhox_srgb === true
   const rawRefs = Array.isArray(body.refs) ? body.refs : (Array.isArray(body.image_paths) ? body.image_paths : [])
   const resolvedRawRefs = rawRefs.map((r) => (/^(https?:\/\/|data:)/i.test(String(r)) ? r : resolveCallerPath(r, callerRoot)))
@@ -457,21 +758,37 @@ async function handleDoubaoContinue(req, res) {
     prompt,
     out,
     expectImage,
+    expectVideo,
+    model: String(body.model || 'auto'),
     ratio,
+    durationSec,
+    autoConfirm: body.auto_confirm !== false,
+    preferUnwatermarked: body.prefer_unwatermarked !== false,
     transparent: typeof body.transparent === 'boolean' ? body.transparent : undefined,
     background: body.background,
     size,
     refs,
-    timeout: Number(body.timeout_ms || 180000),
+    timeout: Number(body.timeout_ms || (expectVideo ? 360000 : 180000)),
     autoRetryOnRefDrop: body.auto_retry_ref_drop !== false,
     writeXml,
     runInAccountQueue,
     busyAccountIds: getBusyAccountIds(),
   })
 
-  if (result.absFile) stats.imagesOk++
+  if (result.absFile) {
+    if (expectVideo || result.kind === 'video') stats.videosOk++
+    else stats.imagesOk++
+  }
   appendServerLog({
-    event: 'continue_ok',
+    event: expectVideo && result.absFile ? 'video_ok' : 'continue_ok',
+    ...(expectVideo ? {
+      model: result.model,
+      modelLabel: result.modelLabel || '',
+      width: result.width || 0,
+      height: result.height || 0,
+      durationSec: result.durationSec || null,
+      unwatermarked: Boolean(result.unwatermarked),
+    } : {}),
     accountId: result.accountId || null,
     accountLabel: result.accountLabel || '',
     cdpPort: result.cdpPort || null,
@@ -484,15 +801,26 @@ async function handleDoubaoContinue(req, res) {
     created: Math.floor(Date.now() / 1000),
     ...result,
     ...(result.absFile ? {
-      data: [{
-        file: result.file,
-        width: result.width,
-        height: result.height,
-        mode: result.mode,
-        hasAlpha: result.hasAlpha,
-        backgroundMode: result.backgroundMode,
-        transparentSource: result.transparentSource,
-      }],
+      data: [expectVideo || result.kind === 'video'
+        ? {
+            file: result.file,
+            width: result.width,
+            height: result.height,
+            duration_seconds: result.durationSec,
+            bytes: result.bytes,
+            unwatermarked: result.unwatermarked,
+            ratio: result.ratio,
+            cover_url: result.coverUrl,
+          }
+        : {
+            file: result.file,
+            width: result.width,
+            height: result.height,
+            mode: result.mode,
+            hasAlpha: result.hasAlpha,
+            backgroundMode: result.backgroundMode,
+            transparentSource: result.transparentSource,
+          }],
     } : {}),
     meta: result,
   })
@@ -669,7 +997,7 @@ const server = http.createServer(async (req, res) => {
       return handleDashboard(res)
     }
     if (req.method === 'GET' && (url.pathname === '/v1/health' || url.pathname === '/health')) {
-      return await handleHealth(res)
+      return await handleHealth(url, res)
     }
     if (req.method === 'GET' && url.pathname === '/v1/models') {
       return handleModels(res)
@@ -686,27 +1014,59 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/v1/ark/keys') {
       const body = await readJsonBody(req)
       const items = Array.isArray(body.items) ? body.items : [{ label: body.label || '', apiKey: body.apiKey || body.key || '' }]
+      invalidateHealthCache()
       return sendJson(res, 200, addArkKeys(items))
     }
     if (req.method === 'POST' && url.pathname === '/v1/ark/keys/update') {
       const body = await readJsonBody(req)
-      return sendJson(res, 200, updateArkKey({ id: body.id, label: body.label, enabled: body.enabled, apiKey: body.apiKey || body.key }))
+      invalidateHealthCache()
+      return sendJson(res, 200, updateArkKey({
+        id: body.id,
+        label: body.label,
+        enabled: body.enabled,
+        apiKey: body.apiKey || body.key,
+        volcAccessKey: body.volcAccessKey ?? body.volc_access_key,
+        volcSecretKey: body.volcSecretKey ?? body.volc_secret_key,
+        volcRegion: body.volcRegion ?? body.volc_region,
+        clearBillingCreds: Boolean(body.clearBillingCreds ?? body.clear_billing_creds),
+        manualLimits: body.manualLimits ?? body.manual_limits,
+        resetLocalUsage: Boolean(body.resetLocalUsage ?? body.reset_local_usage),
+      }))
     }
     if (req.method === 'POST' && url.pathname === '/v1/ark/keys/delete') {
       const body = await readJsonBody(req)
+      invalidateHealthCache()
       return sendJson(res, 200, deleteArkKey(body.id))
     }
     if (req.method === 'POST' && url.pathname === '/v1/ark/keys/strategy') {
       const body = await readJsonBody(req)
+      invalidateHealthCache()
       return sendJson(res, 200, setArkStrategy(body.strategy))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys/refresh-config') {
+      const body = await readJsonBody(req)
+      invalidateHealthCache()
+      return sendJson(res, 200, setArkAutoRefreshInterval(body.intervalSec ?? body.interval_sec ?? body.autoRefreshIntervalSec))
     }
     if (req.method === 'POST' && url.pathname === '/v1/ark/keys/reset') {
       const body = await readJsonBody(req)
+      invalidateHealthCache()
       return sendJson(res, 200, resetArkKeyCooldown({ id: body.id || '', all: Boolean(body.all || !body.id) }))
     }
     if (req.method === 'POST' && url.pathname === '/v1/ark/keys/test') {
       const body = await readJsonBody(req)
       const result = await testArkKeys({ id: body.id || '', all: Boolean(body.all || !body.id) })
+      invalidateHealthCache()
+      return sendJson(res, 200, result)
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/ark/keys/quota') {
+      const body = await readJsonBody(req)
+      const result = await refreshArkKeysQuota({
+        id: body.id || '',
+        all: Boolean(body.all || !body.id),
+        onlyEnabled: !body.id,
+      })
+      invalidateHealthCache()
       return sendJson(res, 200, result)
     }
     if (req.method === 'GET' && url.pathname === '/v1/doubao/accounts') {
@@ -715,26 +1075,59 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts') {
       const body = await readJsonBody(req)
+      invalidateHealthCache()
       return sendJson(res, 200, addDoubaoAccount({ label: body.label || '', cdpPort: body.cdpPort ?? body.cdp_port, enabled: body.enabled !== false }))
     }
     if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/update') {
       const body = await readJsonBody(req)
-      return sendJson(res, 200, updateDoubaoAccount({ id: body.id, label: body.label, enabled: body.enabled, cdpPort: body.cdpPort ?? body.cdp_port }))
+      invalidateHealthCache()
+      return sendJson(res, 200, updateDoubaoAccount({
+        id: body.id,
+        label: body.label,
+        enabled: body.enabled,
+        cdpPort: body.cdpPort ?? body.cdp_port,
+        dailyQuotaLimit: body.dailyQuotaLimit !== undefined ? body.dailyQuotaLimit : body.daily_quota_limit,
+        resetDailyUsed: Boolean(body.resetDailyUsed ?? body.reset_daily_used),
+      }))
     }
     if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/delete') {
       const body = await readJsonBody(req)
+      invalidateHealthCache()
       return sendJson(res, 200, deleteDoubaoAccount(body.id))
     }
     if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/strategy') {
       const body = await readJsonBody(req)
+      invalidateHealthCache()
       return sendJson(res, 200, setAccountPoolStrategy(body.strategy))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/refresh-config') {
+      const body = await readJsonBody(req)
+      invalidateHealthCache()
+      return sendJson(res, 200, setAccountAutoRefreshInterval(body.intervalSec ?? body.interval_sec ?? body.autoRefreshIntervalSec))
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/refresh') {
+      const body = await readJsonBody(req)
+      const result = await refreshDoubaoAccountPool({
+        id: body.id || '',
+        pendingById: getPendingByAccount(),
+        onlyEnabled: !body.id,
+      })
+      invalidateHealthCache()
+      return sendJson(res, 200, result)
     }
     if (req.method === 'POST' && url.pathname === '/v1/doubao/accounts/reset') {
       const body = await readJsonBody(req)
+      invalidateHealthCache()
       return sendJson(res, 200, resetAccountCooldown({ id: body.id || '', all: Boolean(body.all || !body.id) }))
     }
     if (req.method === 'POST' && url.pathname === '/v1/images/generations') {
       return await handleImageGeneration(req, res)
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/videos/generations') {
+      return await handleVideoGeneration(req, res)
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/videos/fetch') {
+      return await handleVideoGeneration(req, res, { forceDownloadExisting: true })
     }
     if (req.method === 'POST' && url.pathname === '/v1/doubao/continue') {
       return await handleDoubaoContinue(req, res)
@@ -753,39 +1146,60 @@ const server = http.createServer(async (req, res) => {
     }
     sendJson(res, 404, { ok: false, error: `Route not found: ${req.method} ${url.pathname}` })
   } catch (e) {
-    stats.errors++
     const structured = e?.structured && typeof e.structured === 'object' ? e.structured : null
+    const errCode = String(structured?.errorCode || '')
+    const isClientError = ['INVALID_ARGUMENT', 'MISSING_PROMPT', 'MISSING_CONVERSATION_ID', 'REF_PREPARE_FAILED'].includes(errCode)
+    const isNonErrorReply = ['TEXT_ONLY_REPLY', 'POLICY_REFUSED', 'NEEDS_CLARIFICATION', 'NEEDS_CONFIRMATION', 'MODEL_UPGRADE_REQUIRED', 'NO_VIDEO_RETURNED'].includes(errCode)
+    const isVideoRoute = String(req.url || '').includes('/videos/')
+    const logEvent = isClientError
+      ? 'client_error'
+      : errCode === 'MODEL_UPGRADE_REQUIRED'
+        ? 'video_upgrade_required'
+        : isNonErrorReply
+          ? (isVideoRoute || errCode === 'NO_VIDEO_RETURNED' ? 'reply_no_video' : 'reply_no_image')
+          : 'error'
+    const acctCls = errCode ? classifyDoubaoAccountFailure(errCode, String(e?.message || e)) : null
+    if (acctCls?.affectsAccount) invalidateHealthCache()
+    if (!isClientError && !isNonErrorReply) stats.errors++
     appendServerLog({
-      event: 'error',
+      event: logEvent,
       method: req.method,
       url: req.url,
       errorCode: structured?.errorCode,
+      accountAffected: Boolean(acctCls?.affectsAccount),
       accountId: structured?.accountId || null,
       accountLabel: structured?.accountLabel || '',
       cdpPort: structured?.cdpPort || null,
+      ...(structured?.failoverCount ? { failoverCount: structured.failoverCount, failoverHistory: structured.failoverHistory } : {}),
       conversationId: structured?.conversationId,
       error: String(e?.message || e),
     })
-    const httpStatus = structured && [
-      'REF_IMAGE_NOT_RECEIVED',
-      'POLICY_REFUSED',
-      'NEEDS_CLARIFICATION',
-      'TEXT_ONLY_REPLY',
-      'QUOTA_EXHAUSTED',
-      'RATE_LIMITED',
-      'VERIFICATION_REQUIRED',
-      'LOGIN_REQUIRED',
-      'CONVERSATION_NOT_FOUND',
-      'CONVERSATION_OWNER_UNKNOWN',
-      'ACCOUNT_NOT_FOUND',
-      'ACCOUNT_MISMATCH',
-      'BOUND_ACCOUNT_NOT_FOUND',
-      'BOUND_ACCOUNT_DISABLED',
-      'BOUND_ACCOUNT_OFFLINE',
-      'NO_ENABLED_ACCOUNTS',
-      'ALL_ACCOUNTS_UNAVAILABLE',
-      'UPLOAD_REJECTED',
-    ].includes(structured.errorCode) ? 422 : 500
+    const httpStatus = isClientError
+      ? (errCode === 'INVALID_ARGUMENT' ? 422 : 400)
+      : structured && [
+          'REF_IMAGE_NOT_RECEIVED',
+          'POLICY_REFUSED',
+          'NEEDS_CLARIFICATION',
+          'NEEDS_CONFIRMATION',
+          'MODEL_UPGRADE_REQUIRED',
+          'NO_VIDEO_RETURNED',
+          'TEXT_ONLY_REPLY',
+          'QUOTA_EXHAUSTED',
+          'RATE_LIMITED',
+          'VERIFICATION_REQUIRED',
+          'LOGIN_REQUIRED',
+          'CONVERSATION_NOT_FOUND',
+          'CONVERSATION_OWNER_UNKNOWN',
+          'ACCOUNT_NOT_FOUND',
+          'ACCOUNT_DISABLED',
+          'ACCOUNT_MISMATCH',
+          'BOUND_ACCOUNT_NOT_FOUND',
+          'BOUND_ACCOUNT_DISABLED',
+          'BOUND_ACCOUNT_OFFLINE',
+          'NO_ENABLED_ACCOUNTS',
+          'ALL_ACCOUNTS_UNAVAILABLE',
+          'UPLOAD_REJECTED',
+        ].includes(structured.errorCode) ? 422 : 500
     sendJson(res, httpStatus, structured || { ok: false, error: String(e?.message || e) })
   }
 })
@@ -797,15 +1211,97 @@ process.on('uncaughtException', (err) => {
   appendServerLog({ event: 'uncaughtException', error: String(err?.stack || err) })
 })
 
+let arkRefreshRunning = false
+let doubaoRefreshRunning = false
+
+/** 双池定时自动刷新调度器：严格跳过手动停用 (enabled=false) 项，有额度或冷却到期时自动恢复可用。 */
+async function runScheduledQuotaChecks({ forceInitialArk = false } = {}) {
+  const now = Date.now()
+
+  // 1) 火山方舟密钥池定时查额与自动恢复
+  if (!arkRefreshRunning) {
+    try {
+      const arkPool = loadArkKeyPool()
+      const intervalMs = (Number(arkPool.autoRefreshIntervalSec || 0) || 0) * 1000
+      const enabledKeys = arkPool.keys.filter((k) => k.enabled)
+      const lastAt = arkPool.lastQuotaRefreshAt ? Date.parse(arkPool.lastQuotaRefreshAt) : 0
+      const needsInitial = forceInitialArk && enabledKeys.some((k) =>
+        k.quotaSnapshot?.source === 'none' || k.autoPaused || (k.volcAccessKey && k.volcSecretKey)
+      )
+      if (enabledKeys.length > 0 && ((intervalMs > 0 && (!lastAt || now - lastAt >= intervalMs)) || needsInitial)) {
+        arkRefreshRunning = true
+        refreshArkKeysQuota({ all: true, onlyEnabled: true })
+          .then((res) => {
+            if (res.recoveredCount > 0 || res.autoPausedCount > 0) {
+              appendServerLog({
+                event: 'ark_quota_auto_refresh',
+                checked: res.results.length,
+                recoveredCount: res.recoveredCount,
+                autoPausedCount: res.autoPausedCount,
+              })
+            }
+          })
+          .catch((e) => appendServerLog({ event: 'ark_quota_auto_refresh_error', error: String(e?.message || e) }))
+          .finally(() => { arkRefreshRunning = false })
+      }
+    } catch {
+      arkRefreshRunning = false
+    }
+  }
+
+  // 2) 豆包多账号池定时状态/跨天额度刷新（绝不启用手动关闭账号，绝不自动解除人机验证 needs_verify）
+  if (!doubaoRefreshRunning) {
+    try {
+      const accPool = loadAccountPool()
+      const intervalMs = (Number(accPool.autoRefreshIntervalSec || 0) || 0) * 1000
+      const enabledAccs = accPool.accounts.filter((a) => a.enabled)
+      const lastAt = accPool.lastQuotaRefreshAt ? Date.parse(accPool.lastQuotaRefreshAt) : 0
+      if (enabledAccs.length > 0 && intervalMs > 0 && (!lastAt || now - lastAt >= intervalMs)) {
+        doubaoRefreshRunning = true
+        refreshDoubaoAccountPool({ pendingById: getPendingByAccount(), onlyEnabled: true })
+          .then((res) => {
+            if (res.recoveredCount > 0 || res.autoPausedCount > 0) {
+              appendServerLog({
+                event: 'doubao_accounts_auto_refresh',
+                checked: res.checkedCount,
+                recoveredCount: res.recoveredCount,
+                autoPausedCount: res.autoPausedCount,
+              })
+            }
+          })
+          .catch((e) => appendServerLog({ event: 'doubao_accounts_auto_refresh_error', error: String(e?.message || e) }))
+          .finally(() => { doubaoRefreshRunning = false })
+      }
+    } catch {
+      doubaoRefreshRunning = false
+    }
+  }
+}
+
+server.on('error', (err) => {
+  if (err?.code === 'EADDRINUSE') {
+    // 端口已被同款运行中网关占用（如 tauri dev 热重载重复拉起），静默退出避免用 uncaughtException 刷屏运行日志
+    process.exit(0)
+  }
+  appendServerLog({ event: 'server_error', code: err?.code || '', error: String(err?.stack || err) })
+  process.exit(1)
+})
+
 server.listen(PORT, HOST, () => {
   const readyInfo = {
     event: 'media_api_ready',
     pid: process.pid,
     url: `http://${HOST}:${PORT}`,
-    endpoints: ['/', '/v1/health', '/v1/models', '/v1/audio/voices', '/v1/images/generations', '/v1/doubao/continue', '/v1/doubao/conversations', '/v1/doubao/conversation', '/v1/audio/generations', '/v1/audio/speech'],
+    endpoints: ['/', '/v1/health', '/v1/models', '/v1/audio/voices', '/v1/images/generations', '/v1/videos/generations', '/v1/videos/fetch', '/v1/doubao/continue', '/v1/doubao/conversations', '/v1/doubao/conversation', '/v1/doubao/accounts', '/v1/doubao/accounts/refresh', '/v1/ark/keys', '/v1/ark/keys/quota', '/v1/audio/generations', '/v1/audio/speech'],
     ark: getArkStatus(),
     doubaoCdpPort: DOUBAO_CDP_PORT,
   }
   appendServerLog(readyInfo)
   console.log(JSON.stringify(readyInfo))
+
+  // 启动后延迟 12 秒执行首次未探测密钥轻探活，此后每 30 秒检查一次是否到达配置的刷新周期
+  const initTimer = setTimeout(() => { void runScheduledQuotaChecks({ forceInitialArk: true }) }, 12000)
+  initTimer.unref()
+  const loopTimer = setInterval(() => { void runScheduledQuotaChecks() }, 30000)
+  loopTimer.unref()
 })

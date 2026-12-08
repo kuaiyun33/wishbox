@@ -40,12 +40,18 @@ pub(crate) const NORMAL_LEVEL: isize = 0;
 /// 截全部屏并为每块屏建一个隐藏的遮罩窗口
 ///
 /// 注：先截屏后建窗口，遮罩不会被截进去；遮罩已打开且全部可见时直接返回现有显示器列表。
-/// 建好后起一个 READY_TIMEOUT 的超时检查（见 spawn_ready_watchdog）。成败都写日志
+/// 建好后起一个 READY_TIMEOUT 的超时检查（见 spawn_ready_watchdog）。失败常驻写日志，成功过程按 winlog 开关门控
 pub fn start(app: &AppHandle) -> Result<Vec<SnapDisplay>, String> {
-    log_line!("[snaptrans] start：开始");
+    if crate::winlog::enabled() {
+        log_line!("[snaptrans] start：开始");
+    }
     let result = start_inner(app);
     match &result {
-        Ok(displays) => log_line!("[snaptrans] start：完成，{} 块屏", displays.len()),
+        Ok(displays) => {
+            if crate::winlog::enabled() {
+                log_line!("[snaptrans] start：完成，{} 块屏", displays.len());
+            }
+        }
         Err(error) => log_line!("[snaptrans] start：失败：{error}"),
     }
     result
@@ -63,7 +69,9 @@ fn start_inner(app: &AppHandle) -> Result<Vec<SnapDisplay>, String> {
             displays
         };
         if !displays.is_empty() && overlays_visible(app) {
-            log_line!("[snaptrans] 遮罩已打开且可见，沿用现有遮罩");
+            if crate::winlog::enabled() {
+                log_line!("[snaptrans] 遮罩已打开且可见，沿用现有遮罩");
+            }
             return Ok(displays);
         }
         // 注：有窗口却不可见、或没有冻结帧，属于残留（总架构 2026-10-17 21:33 批准），先关掉再重新截。
@@ -81,7 +89,9 @@ fn start_inner(app: &AppHandle) -> Result<Vec<SnapDisplay>, String> {
     let snapshot = super::windows::window_snapshot();
     let frames = capture(app)?;
     let displays: Vec<SnapDisplay> = frames.iter().map(|frame| frame.display.clone()).collect();
-    log_line!("[snaptrans] 截屏完成，{} 块屏", displays.len());
+    if crate::winlog::enabled() {
+        log_line!("[snaptrans] 截屏完成，{} 块屏", displays.len());
+    }
     {
         let mut stored = lock(&state.frames)?;
         stored.clear();
@@ -128,11 +138,13 @@ fn capture(_app: &AppHandle) -> Result<Vec<super::FrozenFrame>, String> {
 ///
 /// 注：在后台线程调用。未授权时不建遮罩：显示主窗口、发事件让它切到 /snaptrans，并请求一次权限
 pub(crate) fn start_from_hotkey(app: &AppHandle) {
-    log_line!("[snaptrans] 截图翻译快捷键触发");
-    crate::winlog::log(app, "截图快捷键触发时");
+    if crate::winlog::enabled() {
+        log_line!("[snaptrans] 截图翻译快捷键触发");
+        crate::winlog::log(app, "截图快捷键触发时");
+    }
     if !permission::permission().granted {
         log_line!("[snaptrans] 没有屏幕录制权限，转去主窗口引导");
-        if let Err(error) = reveal_main(app, "permission") {
+        if let Err(error) = crate::settings::reveal_main(app, "permission") {
             log_line!("[snaptrans] 显示主窗口失败：{error}");
         }
         if let Err(error) = emit_to_main(app, NEED_PERMISSION_EVENT) {
@@ -156,7 +168,9 @@ pub(crate) fn start_from_hotkey(app: &AppHandle) {
 /// （snaptrans 规格 L905 遮罩工具栏的「重新截屏」是保留冻结帧；总架构 2026-10-17 19:34 裁定保持现做法）
 pub(crate) fn recapture(app: &AppHandle) {
     if !overlay_open(app) {
-        log_line!("[snaptrans] 遮罩没有打开，忽略「重新截图」");
+        if crate::winlog::enabled() {
+            log_line!("[snaptrans] 遮罩没有打开，忽略「重新截图」");
+        }
         return;
     }
     if let Err(error) = close_overlays(app, "重新截图快捷键") {
@@ -212,14 +226,16 @@ fn build_overlays(app: &AppHandle, displays: &[SnapDisplay]) -> Result<(), Strin
 /// 注：由 build_overlays 在主线程调用
 fn build_overlay(app: &AppHandle, display: &SnapDisplay) -> Result<(), String> {
     let label = format!("{OVERLAY_PREFIX}{}", display.display_id);
-    log_line!(
-        "[snaptrans] 建遮罩 {label}：{}x{} @ ({}, {})",
-        display.width,
-        display.height,
-        display.x,
-        display.y
-    );
-    crate::winlog::log(app, "建遮罩前");
+    if crate::winlog::enabled() {
+        log_line!(
+            "[snaptrans] 建遮罩 {label}：{}x{} @ ({}, {})",
+            display.width,
+            display.height,
+            display.x,
+            display.y
+        );
+        crate::winlog::log(app, "建遮罩前");
+    }
     let url = WebviewUrl::App(
         format!(
             "index.html#/snaptrans/overlay?display={}",
@@ -248,12 +264,18 @@ fn build_overlay(app: &AppHandle, display: &SnapDisplay) -> Result<(), String> {
     Ok(())
 }
 
-/// 前端画好冻结帧后调用：设层级、显示、聚焦，读回 is_visible；成败都写日志
+/// 前端画好冻结帧后调用：设层级、显示、聚焦，读回 is_visible；失败常驻写日志，成功按 winlog 门控
 pub fn overlay_ready(app: &AppHandle, display_id: u32) -> Result<(), String> {
-    log_line!("[snaptrans] 前端报 ready：遮罩 {display_id}");
+    if crate::winlog::enabled() {
+        log_line!("[snaptrans] 前端报 ready：遮罩 {display_id}");
+    }
     let result = show_overlay(app, display_id);
     match &result {
-        Ok(()) => log_line!("[snaptrans] 遮罩 {display_id} 已显示"),
+        Ok(()) => {
+            if crate::winlog::enabled() {
+                log_line!("[snaptrans] 遮罩 {display_id} 已显示");
+            }
+        }
         Err(error) => log_line!("[snaptrans] 显示遮罩 {display_id} 失败：{error}"),
     }
     result
@@ -272,10 +294,15 @@ fn show_overlay(app: &AppHandle, display_id: u32) -> Result<(), String> {
     let window = app
         .get_webview_window(&label)
         .ok_or_else(|| "没有这块屏幕的遮罩窗口".to_string())?;
-    crate::winlog::log(app, &format!("显示遮罩 {display_id} 前"));
+    let debug = crate::winlog::enabled();
+    if debug {
+        crate::winlog::log(app, &format!("显示遮罩 {display_id} 前"));
+    }
     platform::raise_overlay(app, &window)?;
     platform::order_front(app, &window)?;
-    crate::winlog::log(app, &format!("显示遮罩 {display_id} 后"));
+    if debug {
+        crate::winlog::log(app, &format!("显示遮罩 {display_id} 后"));
+    }
     match window.is_visible() {
         Ok(true) => Ok(()),
         Ok(false) => Err("遮罩窗口没有显示出来".to_string()),
@@ -365,7 +392,9 @@ fn ready_watchdog(app: &AppHandle, generation: u64, display_ids: &[u32]) {
 /// 其他方式销毁的遮罩由 overlay_destroyed（WindowEvent::Destroyed）兜底注销 Esc
 pub fn close_overlays(app: &AppHandle, reason: &str) -> Result<(), String> {
     OVERLAY_GENERATION.fetch_add(1, Ordering::SeqCst);
-    log_line!("[snaptrans] 关闭遮罩（{reason}）");
+    if crate::winlog::enabled() {
+        log_line!("[snaptrans] 关闭遮罩（{reason}）");
+    }
     unregister_escape_unless(app, reason, None);
     crate::winlog::log(app, "关闭遮罩前");
     let state = snap_state(app)?;
@@ -373,6 +402,7 @@ pub fn close_overlays(app: &AppHandle, reason: &str) -> Result<(), String> {
     lock(&state.windows)?.clear();
     for (label, window) in app.webview_windows() {
         if label.starts_with(OVERLAY_PREFIX) {
+            let _ = platform::order_out(app, &window);
             let _ = window.destroy();
         }
     }
@@ -414,16 +444,22 @@ fn register_escape(app: &AppHandle) {
     };
     let shortcut = escape_shortcut();
     if manager.is_registered(shortcut) {
-        log_line!("[snaptrans] 遮罩期间的 Esc 已经注册着");
+        if crate::winlog::enabled() {
+            log_line!("[snaptrans] 遮罩期间的 Esc 已经注册着");
+        }
         return;
     }
     match manager.register(shortcut) {
-        Ok(()) => log_line!("[snaptrans] 遮罩期间注册全局 Esc 成功"),
+        Ok(()) => {
+            if crate::winlog::enabled() {
+                log_line!("[snaptrans] 遮罩期间注册全局 Esc 成功");
+            }
+        }
         Err(error) => log_line!("[snaptrans] 遮罩期间注册全局 Esc 失败：{error}"),
     }
 }
 
-/// 注销遮罩期间的 Esc，每次调用都按 reason 写一行日志；没注册着就只记日志（幂等）
+/// 注销遮罩期间的 Esc；失败常驻记日志，常规成功/跳过按 winlog 开关门控（幂等）
 ///
 /// 注：destroyed 为 Some(label) 时（遮罩窗口销毁事件），除这个 label 外还有遮罩就保留 Esc。
 /// 判断和注销都持 ESCAPE_LOCK：register_escape 在建完新遮罩后才注册，所以旧遮罩的销毁事件
@@ -440,7 +476,9 @@ fn unregister_escape_unless(app: &AppHandle, reason: &str, destroyed: Option<&st
             .filter(|other| other.starts_with(OVERLAY_PREFIX) && other.as_str() != label)
             .count();
         if others > 0 {
-            log_line!("[snaptrans] 注销全局 Esc（{reason}）：还有 {others} 个遮罩，保留");
+            if crate::winlog::enabled() {
+                log_line!("[snaptrans] 注销全局 Esc（{reason}）：还有 {others} 个遮罩，保留");
+            }
             return;
         }
     }
@@ -450,11 +488,17 @@ fn unregister_escape_unless(app: &AppHandle, reason: &str, destroyed: Option<&st
     };
     let shortcut = escape_shortcut();
     if !manager.is_registered(shortcut) {
-        log_line!("[snaptrans] 注销全局 Esc（{reason}）：没有注册着，跳过");
+        if crate::winlog::enabled() {
+            log_line!("[snaptrans] 注销全局 Esc（{reason}）：没有注册着，跳过");
+        }
         return;
     }
     match manager.unregister(shortcut) {
-        Ok(()) => log_line!("[snaptrans] 注销全局 Esc（{reason}）：成功"),
+        Ok(()) => {
+            if crate::winlog::enabled() {
+                log_line!("[snaptrans] 注销全局 Esc（{reason}）：成功");
+            }
+        }
         Err(error) => log_line!("[snaptrans] 注销全局 Esc（{reason}）：失败：{error}"),
     }
 }
@@ -482,7 +526,9 @@ pub(crate) fn overlay_destroyed(app: &AppHandle, label: &str) {
 /// 注：在后台线程调用（close_overlays 要等窗口销毁）
 pub(crate) fn escape_pressed(app: &AppHandle) {
     if overlay_open(app) {
-        log_line!("[snaptrans] 遮罩期间按下 Esc，关闭遮罩");
+        if crate::winlog::enabled() {
+            log_line!("[snaptrans] 遮罩期间按下 Esc，关闭遮罩");
+        }
         if let Err(error) = close_overlays(app, "全局 Esc") {
             log_line!("[snaptrans] 按 Esc 关闭遮罩失败：{error}");
         }
@@ -494,33 +540,13 @@ pub(crate) fn escape_pressed(app: &AppHandle) {
 
 /// 显示并聚焦 main 窗口，再通知它跳到 /snaptrans
 ///
-/// 注：用于「切换到词典窗口」（用户决定：打开主窗口）。显示、聚焦、读回可见后，
-/// 发 `snaptrans://show-main` 给 main；发事件失败也报错。未授权引导走 reveal_main，只发 need-permission
+/// 注：用于「切换到词典窗口」（用户决定：打开主窗口）。复用 `settings::reveal_main` 显示、聚焦、
+/// 读回可见后，发 `snaptrans://show-main` 给 main；发事件失败也报错。未授权引导同样复用
+/// `settings::reveal_main`，只发 need-permission
 pub fn show_main(app: &AppHandle) -> Result<(), String> {
-    reveal_main(app, "snaptrans_show_main")?;
+    crate::settings::reveal_main(app, "snaptrans_show_main")?;
     emit_to_main(app, SHOW_MAIN_EVENT)
         .map_err(|error| format!("主窗口已显示，但发送跳转事件失败：{error}"))
-}
-
-/// 显示并聚焦 main 窗口，读回可见；不发事件
-///
-/// 注：前后各写一行窗口状态，source 写明调用方（permission / snaptrans_show_main）
-fn reveal_main(app: &AppHandle, source: &str) -> Result<(), String> {
-    log_line!("[main-window] {source}：unminimize + show + set_focus + activate 主窗口");
-    crate::winlog::log(app, &format!("{source} 显示主窗口前"));
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| "找不到主窗口".to_string())?;
-    window.unminimize().map_err(|error| error.to_string())?;
-    window.show().map_err(|error| error.to_string())?;
-    window.set_focus().map_err(|error| error.to_string())?;
-    platform::activate_app(app)?;
-    crate::winlog::log(app, &format!("{source} 显示主窗口后"));
-    match window.is_visible() {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("主窗口没有显示出来".to_string()),
-        Err(error) => Err(error.to_string()),
-    }
 }
 
 /// 发不带 payload 的事件给 label 为 main 的 WebviewWindow
@@ -555,7 +581,7 @@ mod platform {
     };
     use tauri::{AppHandle, WebviewWindow};
 
-    use super::OVERLAY_LEVEL;
+    use super::{NORMAL_LEVEL, OVERLAY_LEVEL};
     use crate::applog::log_line;
     use crate::snaptrans::thread::on_main;
     use crate::winlog::policy_name;
@@ -592,16 +618,22 @@ mod platform {
         })?
     }
 
-    /// 激活本应用
+    /// 关闭遮罩前先降回普通层级并立即从屏幕移除（`orderOut`）。
     ///
-    /// 注：只给主窗口用（reveal_main）。遮罩不能走这里：应用一激活，系统会把隐藏的主窗口一起拉出来。
-    /// NSApplication.activate 从 macOS 14.0 起提供；在主线程执行
-    pub(super) fn activate_app(app: &AppHandle) -> Result<(), String> {
-        on_main(app, || {
-            if let Some(mtm) = MainThreadMarker::new() {
-                NSApplication::sharedApplication(mtm).activate();
-            }
-        })
+    /// 注：上游 `tao 0.37.1`（`platform_impl/macos/window.rs` L246–255）在 `alloc/init`（+1）后
+    /// 误用 `Retained::retain`（再 +1）而非 `Retained::from_raw`，且 L262 设置了
+    /// `setReleasedWhenClosed(false)`，导致 `window.destroy()` 后 `TaoWindow` 仍以 `visible=false`
+    /// 滞留在 `NSApp.windows()`；同时 `wry 0.57.0`（`wkwebview/mod.rs` L1432–1435）在 Drop 时
+    /// 也会额外 `retain` webview。此处绝不调用 `setReleasedWhenClosed(true)` 或手动 `release`，
+    /// 避免在上游修复后或 `UnownedWindow`/`WindowDelegate` Drop 时触发 double-free / UAF。
+    pub(super) fn order_out(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
+        let window = window.clone();
+        on_main(app, move || {
+            let ns_window = ns_window(&window)?;
+            ns_window.setLevel(NORMAL_LEVEL);
+            ns_window.orderOut(None);
+            Ok(())
+        })?
     }
 
     /// 把遮罩放到最前并设为本应用的 key 窗口，不激活应用
@@ -636,21 +668,27 @@ mod platform {
         let ns_app = NSApplication::sharedApplication(mtm);
         let previous = ns_app.activationPolicy();
         if ns_app.isActive() {
-            log_line!(
-                "[snaptrans] 建遮罩：应用已是活动状态（policy={}），不切 policy",
-                policy_name(previous)
-            );
+            if crate::winlog::enabled() {
+                log_line!(
+                    "[snaptrans] 建遮罩：应用已是活动状态（policy={}），不切 policy",
+                    policy_name(previous)
+                );
+            }
             return None;
         }
         if previous == NSApplicationActivationPolicy::Prohibited {
             return None;
         }
         let accepted = ns_app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
-        log_line!(
-            "[snaptrans] 建遮罩：policy {} → prohibited，系统返回 {accepted}，读回 {}",
-            policy_name(previous),
-            policy_name(ns_app.activationPolicy())
-        );
+        let back = ns_app.activationPolicy();
+        if !accepted || back != NSApplicationActivationPolicy::Prohibited || crate::winlog::enabled()
+        {
+            log_line!(
+                "[snaptrans] 建遮罩：policy {} → prohibited，系统返回 {accepted}，读回 {}",
+                policy_name(previous),
+                policy_name(back)
+            );
+        }
         Some(previous)
     }
 
@@ -668,12 +706,14 @@ mod platform {
         let ns_app = NSApplication::sharedApplication(mtm);
         let accepted = ns_app.setActivationPolicy(previous);
         let back = ns_app.activationPolicy();
-        log_line!(
-            "[snaptrans] 建遮罩后：policy 恢复为 {}，系统返回 {accepted}，读回 {}，active={}",
-            policy_name(previous),
-            policy_name(back),
-            ns_app.isActive()
-        );
+        if !accepted || back != previous || crate::winlog::enabled() {
+            log_line!(
+                "[snaptrans] 建遮罩后：policy 恢复为 {}，系统返回 {accepted}，读回 {}，active={}",
+                policy_name(previous),
+                policy_name(back),
+                ns_app.isActive()
+            );
+        }
     }
 
     /// 取 NSWindow 引用
@@ -704,7 +744,7 @@ mod platform {
 
     pub(super) fn resume_activation(_previous: Option<()>) {}
 
-    pub(super) fn activate_app(_app: &AppHandle) -> Result<(), String> {
+    pub(super) fn order_out(_app: &AppHandle, _window: &WebviewWindow) -> Result<(), String> {
         Ok(())
     }
 }

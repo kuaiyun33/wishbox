@@ -42,6 +42,8 @@ const oauthCompleting = ref(false);
 const oauthError = ref<string | null>(null);
 const manualCallbackUrl = ref("");
 let unlistenOAuth: UnlistenFn | null = null;
+let oauthGen = 0;
+let disposed = false;
 
 // ---------- 批量导入状态 ----------
 const bulkInput = ref("");
@@ -56,9 +58,10 @@ async function teardownOAuthListener(): Promise<void> {
 }
 
 async function resetOAuth(): Promise<void> {
+  oauthGen += 1;
   await teardownOAuthListener();
   if (oauthSession.value) {
-    void store.cancelOAuth();
+    void store.cancelOAuth().catch(() => {});
   }
   oauthSession.value = null;
   oauthError.value = null;
@@ -68,50 +71,81 @@ async function resetOAuth(): Promise<void> {
 }
 
 async function handleStartOAuth(openBrowser = true): Promise<void> {
+  const gen = ++oauthGen;
   oauthError.value = null;
   oauthLoading.value = true;
   try {
     await teardownOAuthListener();
     const session = await store.startOAuth(openBrowser);
+    if (disposed || !props.visible || gen !== oauthGen) {
+      // 仅在抽屉已关闭/卸载或当前无新一轮 OAuth 流程时取消后端会话，避免无参 cancel 误杀新会话
+      if (disposed || !props.visible || (!oauthLoading.value && !oauthSession.value)) {
+        void store.cancelOAuth().catch(() => {});
+      }
+      return;
+    }
     oauthSession.value = session;
 
-    unlistenOAuth = await listen<{ loginId?: string }>(
+    const off = await listen<{ loginId?: string }>(
       "antigravity://oauth-callback-received",
       (event) => {
-        if (event.payload?.loginId === session.loginId) {
-          void handleCompleteOAuth(session.loginId);
+        if (!disposed && gen === oauthGen && event.payload?.loginId === session.loginId) {
+          void handleCompleteOAuth(session.loginId, gen);
         }
       },
     );
+    if (disposed || !props.visible || gen !== oauthGen) {
+      off();
+      return;
+    }
+    unlistenOAuth = off;
 
     // 启动后台等待完成
-    void handleCompleteOAuth(session.loginId);
+    void handleCompleteOAuth(session.loginId, gen);
   } catch (err) {
-    oauthError.value = extractErrorMessage(err);
+    if (!disposed && gen === oauthGen) {
+      oauthError.value = extractErrorMessage(err);
+    }
   } finally {
-    oauthLoading.value = false;
+    if (!disposed && gen === oauthGen) {
+      oauthLoading.value = false;
+    }
   }
 }
 
-async function handleCompleteOAuth(loginId: string): Promise<void> {
-  if (oauthCompleting.value || !oauthSession.value || oauthSession.value.loginId !== loginId) {
+async function handleCompleteOAuth(loginId: string, gen = oauthGen): Promise<void> {
+  if (
+    disposed ||
+    gen !== oauthGen ||
+    oauthCompleting.value ||
+    !oauthSession.value ||
+    oauthSession.value.loginId !== loginId
+  ) {
     return;
   }
   oauthCompleting.value = true;
   oauthError.value = null;
   try {
     const view = await store.completeOAuth(loginId);
+    if (disposed || gen !== oauthGen) {
+      return;
+    }
     Message.success(`已添加账号：${view.email}`);
     await teardownOAuthListener();
     oauthSession.value = null;
     emit("update:visible", false);
   } catch (err) {
+    if (disposed || gen !== oauthGen) {
+      return;
+    }
     const msg = extractErrorMessage(err);
     if (!msg.includes("取消")) {
       oauthError.value = msg;
     }
   } finally {
-    oauthCompleting.value = false;
+    if (!disposed && gen === oauthGen) {
+      oauthCompleting.value = false;
+    }
   }
 }
 
@@ -209,6 +243,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  disposed = true;
   void resetOAuth();
 });
 </script>

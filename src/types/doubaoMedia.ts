@@ -14,6 +14,7 @@ export interface DoubaoMediaConfig {
   arkAudioModel: string;
   arkImageModel: string;
   arkImageEnabled: boolean;
+  alertSoundEnabled?: boolean;
 }
 
 export interface VoiceCredentialsSummary {
@@ -69,6 +70,7 @@ export interface WorkerStatus {
 export interface GatewayStats {
   startedAt: string;
   imagesOk: number;
+  videosOk?: number;
   audioOk: number;
   speechOk: number;
   errors: number;
@@ -91,12 +93,77 @@ export interface GatewayStatus {
 
 export type ArkKeyStrategy = "random" | "round-robin" | "least-used";
 
+export type ArkModelKey = "audio" | "image" | "tts";
+
+export interface ArkManualLimitItem {
+  total: number;
+  unit: "sec" | "min" | "count" | "char" | "wchar" | "token" | "cny" | string;
+}
+
+export interface ArkManualLimits {
+  audio?: ArkManualLimitItem | null;
+  image?: ArkManualLimitItem | null;
+  tts?: ArkManualLimitItem | null;
+}
+
+export interface ArkModelQuota {
+  modelKey: ArkModelKey;
+  modelId: string;
+  label: string;
+  status: "unknown" | "available" | "exhausted" | "rate_limited" | "unavailable" | string;
+  listed: boolean | null;
+  source: "openapi" | "manual" | "local" | string;
+  unit: string;
+  total: number | null;
+  used: number;
+  remaining: number | null;
+  localCalls: number;
+  localUsedUnits: number;
+  expireTime: string;
+  packageCount: number;
+  cooldownRemainingSec?: number;
+  autoPaused: boolean;
+  lastError: string;
+  updatedAt: string;
+}
+
+export interface ArkResourcePackageItem {
+  id: string;
+  product: string;
+  spec: string;
+  total: number | null;
+  used: number | null;
+  remaining: number | null;
+  unit: string;
+  expireTime: string;
+  status: string;
+  matchedModel: string;
+}
+
+export interface ArkQuotaSnapshot {
+  source: "openapi" | "probe" | "none" | string;
+  availableBalance: number | null;
+  cashBalance: number | null;
+  creditLimit: number | null;
+  arrearsBalance: number | null;
+  currency: string;
+  packageSummary: ArkResourcePackageItem[];
+  lastCheckedAt: string;
+  error: string;
+}
+
 export interface ArkKeyEntry {
   id: string;
   label: string;
   maskedKey: string;
+  hasBillingCreds?: boolean;
+  maskedAccessKey?: string;
+  volcRegion?: string;
   enabled: boolean;
+  autoPaused?: boolean;
+  autoPauseReason?: string;
   status: string;
+  healthyNow?: boolean;
   cooldownRemainingSec: number;
   successCount: number;
   failCount: number;
@@ -104,12 +171,21 @@ export interface ArkKeyEntry {
   lastUsedAt: string;
   lastError: string;
   lastHttpStatus: number;
+  manualLimits?: ArkManualLimits;
+  modelQuotas?: {
+    audio?: ArkModelQuota;
+    image?: ArkModelQuota;
+    tts?: ArkModelQuota;
+  };
+  quotaSnapshot?: ArkQuotaSnapshot;
   createdAt: string;
 }
 
 export interface ArkPoolSummary {
   total: number;
   enabled: number;
+  manualDisabled?: number;
+  autoPaused?: number;
   healthy: number;
   coolingDown: number;
   exhausted: number;
@@ -118,6 +194,8 @@ export interface ArkPoolSummary {
 
 export interface ArkPoolState {
   strategy: ArkKeyStrategy | string;
+  autoRefreshIntervalSec?: number;
+  lastQuotaRefreshAt?: string;
   summary: ArkPoolSummary;
   keys: ArkKeyEntry[];
 }
@@ -172,6 +250,13 @@ export type DoubaoAccountStatus =
   | "disabled"
   | string;
 
+export interface DoubaoDailyQuota {
+  limit: number | null;
+  usedToday: number;
+  remaining: number | null;
+  date: string;
+}
+
 export interface DoubaoAccountEntry {
   id: string;
   label: string;
@@ -181,9 +266,13 @@ export interface DoubaoAccountEntry {
   profileDir: string;
   isDefault: boolean;
   enabled: boolean;
+  autoPaused?: boolean;
+  autoPauseReason?: string;
   status: DoubaoAccountStatus;
   healthyNow: boolean;
   cooldownRemainingSec: number;
+  dailyQuota?: DoubaoDailyQuota;
+  lastQuotaCheckedAt?: string;
   running: boolean;
   cdpAlive: boolean;
   loggedIn: boolean | null;
@@ -207,6 +296,8 @@ export interface DoubaoAccountEntry {
 export interface DoubaoAccountPoolSummary {
   total: number;
   enabled: number;
+  manualDisabled?: number;
+  autoPaused?: number;
   online: number;
   loggedIn: number;
   healthy: number;
@@ -220,6 +311,8 @@ export interface DoubaoAccountPoolSummary {
 export interface DoubaoAccountPoolState {
   strategy: DoubaoAccountStrategy | string;
   lastAccountId: string;
+  autoRefreshIntervalSec?: number;
+  lastQuotaRefreshAt?: string;
   summary: DoubaoAccountPoolSummary;
   accounts: DoubaoAccountEntry[];
 }
@@ -255,6 +348,7 @@ export interface UpdateConfigInput {
   arkAudioModel?: string;
   arkImageModel?: string;
   arkImageEnabled?: boolean;
+  alertSoundEnabled?: boolean;
 }
 
 export interface UpdateCredentialsInput {
@@ -299,6 +393,9 @@ export interface ConversationItem {
   ratio?: string;
   transparent?: boolean;
   backgroundMode?: string;
+  mediaType?: "image" | "video" | string;
+  videoModel?: string;
+  durationSec?: number | null;
   turnCount?: number;
   status?: string;
   errorCode?: string | null;
@@ -313,6 +410,18 @@ export interface ConversationMessage {
   role: "user" | "assistant" | string;
   text: string;
   imageCount?: number;
+  videoCount?: number;
+}
+
+export interface ConversationVideoSummary {
+  videoId?: string;
+  creationId?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number | null;
+  unwatermarked?: boolean;
+  downloadName?: string;
+  coverUrl?: string;
 }
 
 export interface ConversationDetail {
@@ -323,6 +432,8 @@ export interface ConversationDetail {
   accountLabel?: string;
   cdpPort?: number | null;
   totalMessages?: number;
+  videoCount?: number;
+  videos?: ConversationVideoSummary[];
   messages: ConversationMessage[];
   ledger?: ConversationItem | null;
   canContinue?: boolean;
@@ -342,16 +453,53 @@ export interface LegacyImportResult {
   sourceDir: string;
 }
 
-export type StudioMode = "image" | "audio" | "voice" | "sfx";
+export type StudioMode = "image" | "video" | "audio" | "voice" | "sfx";
 
 export interface StudioPrefill {
   mode: StudioMode;
   conversationId?: string;
   accountId?: string;
   accountLabel?: string;
+  model?: string;
+  durationSec?: number;
   voice?: string;
   sfxPreset?: string;
   prompt?: string;
   ratio?: string;
   transparent?: boolean;
+}
+
+export type DoubaoAlertType =
+  | "verification_required"
+  | "login_required"
+  | "quota_exhausted"
+  | "rate_limited"
+  | "service_error";
+
+export interface ActiveDoubaoAlert {
+  id: number;
+  alertKey: string;
+  alertType: DoubaoAlertType | string;
+  severity: "critical" | "error" | "warning" | string;
+  title: string;
+  message: string;
+  sourceKind: "doubao_account" | "doubao_gateway" | "ark_key" | string;
+  targetId: string;
+  targetLabel: string;
+  cdpPort?: number | null;
+  soundFile: string;
+  soundLabel: string;
+  soundPlaying: boolean;
+  createdAt: string;
+  totalAnomalyCount: number;
+}
+
+export interface DoubaoAlertState {
+  active: ActiveDoubaoAlert | null;
+  soundEnabled: boolean;
+  totalAnomalyCount: number;
+  highestSeverity: "critical" | "error" | "warning" | string | null;
+  summaryText: string;
+  lastDismissReason: string | null;
+  updatedAt: string;
 }

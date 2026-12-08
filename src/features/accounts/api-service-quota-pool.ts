@@ -382,7 +382,8 @@ export function summarizeApiServiceQuotaPool(
   };
 }
 
-function formatCooldownRemaining(ms: number): string {
+/** 格式化冷却/预计重置的剩余中文时长。 */
+export function formatCooldownRemaining(ms: number): string {
   const secs = Math.max(1, Math.ceil(ms / 1000));
   if (secs < 60) return `${secs} 秒`;
   const mins = Math.floor(secs / 60);
@@ -390,19 +391,76 @@ function formatCooldownRemaining(ms: number): string {
   if (mins < 60) return remSecs > 0 ? `${mins} 分 ${remSecs} 秒` : `${mins} 分钟`;
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return remMins > 0 ? `${hours} 小时 ${remMins} 分` : `${hours} 小时`;
+  if (hours < 24) return remMins > 0 ? `${hours} 小时 ${remMins} 分` : `${hours} 小时`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days} 天 ${remHours} 小时` : `${days} 天`;
+}
+
+function isProfileCoolingAt(profile: AccountProfileView, nowMs: number): boolean {
+  if (!profile.cooldownUntil) return false;
+  const parsed = Date.parse(profile.cooldownUntil);
+  return Number.isFinite(parsed) && parsed > nowMs;
+}
+
+function profileCooldownRemainingMs(profile: AccountProfileView, nowMs: number): number {
+  if (!profile.cooldownUntil) return 0;
+  const parsed = Date.parse(profile.cooldownUntil);
+  return Number.isFinite(parsed) && parsed > nowMs ? parsed - nowMs : 0;
+}
+
+function resolveCooldownRemainingMs(
+  profile: AccountProfileView,
+  health: AccountHealthState | undefined,
+  nowMs: number,
+): number {
+  let remaining = profileCooldownRemainingMs(profile, nowMs);
+  if (health) {
+    if (health.cooldownUntil != null && Number.isFinite(health.cooldownUntil)) {
+      remaining = Math.max(remaining, Math.max(0, health.cooldownUntil - nowMs));
+    } else if (health.cooldownRemainingMs > 0) {
+      remaining = Math.max(remaining, health.cooldownRemainingMs);
+    }
+  }
+  return remaining;
+}
+
+function isQuotaCooldownReason(reason: string): boolean {
+  return (
+    reason === "quota_exhausted" ||
+    reason === "hourly_quota_floor" ||
+    reason === "weekly_quota_floor"
+  );
+}
+
+function isRuntimeCoolingReason(reason: string): boolean {
+  return reason === "cooling" || reason === "account_cooling";
+}
+
+function hasCooldownExpiredByClock(
+  health: AccountHealthState | undefined,
+  nowMs: number,
+): boolean {
+  return Boolean(
+    health &&
+      health.cooldownUntil != null &&
+      Number.isFinite(health.cooldownUntil) &&
+      health.cooldownUntil <= nowMs,
+  );
 }
 
 function classifyIssue(
   profile: AccountProfileView | undefined,
   health: AccountHealthState | undefined,
   paused: boolean,
+  nowMs: number,
 ): {
   kind: ApiServiceHealthIssueKind;
   kindLabel: string;
   detailText: string;
   recoverable: boolean;
   needsReauthorize: boolean;
+  cooldownRemainingMs: number;
 } | null {
   if (!profile) {
     return {
@@ -411,6 +469,7 @@ function classifyIssue(
       detailText: "该成员已不在当前账号列表中，建议重新保存成员列表清理无效项。",
       recoverable: false,
       needsReauthorize: false,
+      cooldownRemainingMs: 0,
     };
   }
 
@@ -421,19 +480,61 @@ function classifyIssue(
       detailText: "已手动暂停参与 API 调度，点击「恢复调度」即可重新启用。",
       recoverable: false,
       needsReauthorize: false,
+      cooldownRemainingMs: 0,
+    };
+  }
+
+  // 明确的账号级重登需求优先标为鉴权异常
+  if (profileNeedsReauthorization(profile)) {
+    return {
+      kind: "auth",
+      kindLabel: "鉴权异常",
+      detailText:
+        health?.lastFailureMessage?.trim() ||
+        profile.usage.lastTokenRefreshError?.trim() ||
+        "OAuth 授权已失效，需要重新授权后继续参与 API 调度。",
+      recoverable: false,
+      needsReauthorize: !profile.apiConfig,
+      cooldownRemainingMs: 0,
     };
   }
 
   const reason = (health?.schedulerReason ?? "").toLowerCase();
   const failureCat = (health?.lastFailureCategory ?? "").toLowerCase();
-  const cooldownMs = health?.cooldownRemainingMs ?? 0;
+  const profileCooling = isProfileCoolingAt(profile, nowMs);
+  const cooldownMs = resolveCooldownRemainingMs(profile, health, nowMs);
+  const expiredByClock = hasCooldownExpiredByClock(health, nowMs);
+  const runtimeAvailable = health ? health.available : profile.enabled;
 
-  if (
-    cooldownMs > 0 ||
-    reason === "cooling" ||
-    reason === "account_cooling" ||
-    isCooling(profile)
-  ) {
+  // 额度耗尽 / 保留下限等待重置：重置时间一到立即自动解除；活跃期间归入“冷却”而非“异常”（对齐 cockpit-tools）。
+  if (isQuotaCooldownReason(reason)) {
+    if (expiredByClock && !profileCooling) {
+      return null;
+    }
+    const baseText =
+      reason === "hourly_quota_floor"
+        ? "触发 5h 额度保留下限"
+        : reason === "weekly_quota_floor"
+          ? "触发周额度保留下限"
+          : "账号额度已耗尽";
+    const resetSuffix =
+      cooldownMs > 0 ? `，预计 ${formatCooldownRemaining(cooldownMs)} 后自动恢复` : "，等待重置或探测刷新";
+    const failNote = health?.lastFailureMessage?.trim();
+    return {
+      kind: "quota",
+      kindLabel: "额度冷却",
+      detailText: failNote ? `${baseText}${resetSuffix}（${failNote}）` : `${baseText}${resetSuffix}`,
+      recoverable: (health?.consecutiveFailures ?? 0) > 0,
+      needsReauthorize: false,
+      cooldownRemainingMs: cooldownMs,
+    };
+  }
+
+  // 运行时失败冷却 / 账号持久化冷却：cooldownUntil <= nowMs 时立即自动解除。
+  if (isRuntimeCoolingReason(reason)) {
+    if (cooldownMs <= 0 && (expiredByClock || !profileCooling)) {
+      return null;
+    }
     const failNote = health?.lastFailureMessage?.trim();
     const remainText = cooldownMs > 0 ? `剩余冷却约 ${formatCooldownRemaining(cooldownMs)}` : "当前处于冷却期";
     return {
@@ -442,14 +543,27 @@ function classifyIssue(
       detailText: failNote ? `${remainText}（${failNote}）` : remainText,
       recoverable: true,
       needsReauthorize: false,
+      cooldownRemainingMs: cooldownMs,
     };
   }
 
+  if (cooldownMs > 0 || profileCooling) {
+    const failNote = health?.lastFailureMessage?.trim();
+    const remainText = cooldownMs > 0 ? `剩余冷却约 ${formatCooldownRemaining(cooldownMs)}` : "当前处于冷却期";
+    return {
+      kind: "cooldown",
+      kindLabel: "冷却中",
+      detailText: failNote ? `${remainText}（${failNote}）` : remainText,
+      recoverable: true,
+      needsReauthorize: false,
+      cooldownRemainingMs: cooldownMs,
+    };
+  }
+
+  // 仅当账号当前确实不可用时才依据失败状态归类，避免冷却过期/恢复后因历史 lastFailureStatus 误报为异常。
   if (
-    profileNeedsReauthorization(profile) ||
-    reason === "unauthorized" ||
-    failureCat.includes("auth") ||
-    health?.lastFailureStatus === 401
+    !runtimeAvailable &&
+    (reason === "unauthorized" || failureCat.includes("auth") || health?.lastFailureStatus === 401)
   ) {
     return {
       kind: "auth",
@@ -460,28 +574,18 @@ function classifyIssue(
         "OAuth 授权已失效，需要重新授权后继续参与 API 调度。",
       recoverable: false,
       needsReauthorize: !profile.apiConfig,
+      cooldownRemainingMs: 0,
     };
   }
 
-  if (
-    reason === "quota_exhausted" ||
-    reason === "hourly_quota_floor" ||
-    reason === "weekly_quota_floor" ||
-    failureCat.includes("quota") ||
-    health?.lastFailureStatus === 429
-  ) {
-    const reasonText =
-      reason === "hourly_quota_floor"
-        ? "触发 5h 额度保留下限，已暂停调度"
-        : reason === "weekly_quota_floor"
-          ? "触发周额度保留下限，已暂停调度"
-          : "账号额度已耗尽或受限，等待重置或恢复";
+  if (!runtimeAvailable && (failureCat.includes("quota") || health?.lastFailureStatus === 429)) {
     return {
       kind: "quota",
-      kindLabel: "额度受限",
-      detailText: health?.lastFailureMessage?.trim() || reasonText,
+      kindLabel: "额度冷却",
+      detailText: health?.lastFailureMessage?.trim() || "账号额度已耗尽或受限，等待重置或恢复",
       recoverable: (health?.consecutiveFailures ?? 0) > 0,
       needsReauthorize: false,
+      cooldownRemainingMs: 0,
     };
   }
 
@@ -506,6 +610,7 @@ function classifyIssue(
       detailText: reasonText,
       recoverable,
       needsReauthorize: false,
+      cooldownRemainingMs: 0,
     };
   }
 
@@ -520,6 +625,7 @@ export function summarizeApiServicePoolHealth(
   accountIds: readonly string[],
   healthList: readonly AccountHealthState[] = [],
   pausedAccountIds: readonly string[] = [],
+  nowMs: number = Date.now(),
 ): ApiServicePoolHealthSummary {
   const profileMap = new Map(profiles.map((item) => [item.id, item]));
   const healthMap = new Map(healthList.map((item) => [item.accountId, item]));
@@ -539,7 +645,7 @@ export function summarizeApiServicePoolHealth(
     const profile = profileMap.get(id);
     const health = healthMap.get(id);
     const isPaused = pausedSet.has(id) || Boolean(health?.paused);
-    const issue = classifyIssue(profile, health, isPaused);
+    const issue = classifyIssue(profile, health, isPaused, nowMs);
 
     if (!issue) {
       available += 1;
@@ -548,13 +654,14 @@ export function summarizeApiServicePoolHealth(
 
     if (issue.kind === "paused") {
       paused += 1;
-    } else if (issue.kind === "cooldown") {
+    } else if (issue.kind === "cooldown" || issue.kind === "quota") {
+      // 对齐 cockpit-tools：运行时冷却与额度耗尽/保留下限等待重置均归入“冷却”，不误计入“异常”。
       cooldown += 1;
+      if (issue.kind === "quota") quotaLimited += 1;
     } else {
       abnormal += 1;
       if (issue.kind === "missing") missing += 1;
       if (issue.kind === "auth") authError += 1;
-      if (issue.kind === "quota") quotaLimited += 1;
     }
 
     const bucket = profile ? resolveProfilePlanBucket(profile) : null;
@@ -572,7 +679,7 @@ export function summarizeApiServicePoolHealth(
       recoverable: issue.recoverable,
       needsReauthorize: issue.needsReauthorize,
       paused: issue.kind === "paused",
-      cooldownRemainingMs: health?.cooldownRemainingMs ?? 0,
+      cooldownRemainingMs: issue.cooldownRemainingMs,
       consecutiveFailures: health?.consecutiveFailures ?? 0,
       quotas: windows.map(({ key, label, percent }) => ({ key, label, percent })),
     });

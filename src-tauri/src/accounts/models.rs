@@ -65,7 +65,42 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl PartialEq for AppSettings {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            codex_home,
+            current_profile_id,
+            auto_switch_enabled,
+            probe_proxy,
+            auto_token_refresh_enabled,
+            auto_refresh_interval_secs,
+            background_token_refresh_enabled,
+            background_token_refresh_interval_secs,
+            token_refresh_threshold_secs,
+            auto_probe_enabled,
+            auto_probe_interval_secs,
+            routing,
+        } = self;
+        codex_home == &other.codex_home
+            && current_profile_id == &other.current_profile_id
+            && auto_switch_enabled == &other.auto_switch_enabled
+            && probe_proxy.enabled == other.probe_proxy.enabled
+            && probe_proxy.url == other.probe_proxy.url
+            && auto_token_refresh_enabled == &other.auto_token_refresh_enabled
+            && auto_refresh_interval_secs == &other.auto_refresh_interval_secs
+            && background_token_refresh_enabled == &other.background_token_refresh_enabled
+            && background_token_refresh_interval_secs
+                == &other.background_token_refresh_interval_secs
+            && token_refresh_threshold_secs == &other.token_refresh_threshold_secs
+            && auto_probe_enabled == &other.auto_probe_enabled
+            && auto_probe_interval_secs == &other.auto_probe_interval_secs
+            && routing == &other.routing
+    }
+}
+
+impl Eq for AppSettings {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RoutingSettings {
     #[serde(default = "default_routing_listen_host")]
@@ -149,7 +184,7 @@ pub(crate) fn default_token_refresh_threshold_secs() -> u64 {
 }
 
 pub(crate) fn default_auto_probe_interval_secs() -> u64 {
-    60
+    300
 }
 
 pub(crate) fn default_true() -> bool {
@@ -182,7 +217,7 @@ pub(crate) struct AccountProfile {
     pub(crate) updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ApiProviderConfig {
     pub(crate) provider_id: String,
@@ -192,7 +227,7 @@ pub(crate) struct ApiProviderConfig {
     pub(crate) wire_api: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct QuotaRule {
     pub(crate) hourly_limit: Option<u32>,
@@ -210,7 +245,7 @@ impl Default for QuotaRule {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageStats {
     pub(crate) hourly_used: u32,
@@ -238,7 +273,7 @@ pub(crate) struct UsageStats {
     pub(crate) reset_lowest_remaining_percent: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DetectedLimit {
     pub(crate) window: String,
@@ -267,7 +302,7 @@ pub(crate) struct AuthSummary {
     pub(crate) auth_mode: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SecretEnvelope {
     pub(crate) v: u32,
@@ -276,7 +311,7 @@ pub(crate) struct SecretEnvelope {
     pub(crate) ciphertext: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppEvent {
     pub(crate) ts: String,
@@ -331,7 +366,7 @@ pub(crate) struct UsageResetSafety {
     pub(crate) blocked_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RouteHealth {
     #[serde(default)]

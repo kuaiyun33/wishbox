@@ -86,6 +86,33 @@ async function toggleCapsule(next: boolean): Promise<void> {
   }
 }
 
+const recoverableCount = computed(() =>
+  (store.state?.accountHealth ?? []).filter(
+    (item) =>
+      !item.paused &&
+      (item.consecutiveFailures > 0 ||
+        item.schedulerReason === "cooling" ||
+        item.schedulerReason === "account_cooling"),
+  ).length,
+);
+
+async function recoverCoolingAccounts(): Promise<void> {
+  saving.value = true;
+  try {
+    const count = recoverableCount.value;
+    await store.recoverAccounts([]);
+    if (count > 0) {
+      Message.success(`已清除 ${count} 个账号的冷却与失败状态`);
+    } else {
+      Message.info("已同步账号池状态");
+    }
+  } catch (cause) {
+    Message.error(extractErrorMessage(cause));
+  } finally {
+    saving.value = false;
+  }
+}
+
 async function launchCodex(): Promise<void> {
   launchingCodex.value = true;
   try {
@@ -289,13 +316,14 @@ async function launchCodex(): Promise<void> {
         <h2><Activity :size="15" /> 账号池套餐分布</h2>
         <div class="cs-panel__actions">
           <Button
-            v-if="(quota?.coolingAccounts ?? 0) + (quota?.abnormalAccounts ?? 0) > 0"
+            v-if="recoverableCount > 0"
             size="small"
             variant="soft"
             tone="neutral"
-            @click="store.recoverAccounts([])"
+            :loading="saving"
+            @click="recoverCoolingAccounts"
           >
-            恢复冷却/异常
+            恢复冷却（{{ recoverableCount }}）
           </Button>
           <Button size="small" type="primary" icon-before="v-plus" @click="emit('manageMembers')">
             管理成员

@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use super::models::{
-    AntigravityAccount, AntigravityActivityEvent, AntigravityQuotaData, AntigravityQuotaErrorInfo,
+    AntigravityAccount, AntigravityActivityEvent, AntigravityCreditInfo, AntigravityModelQuota,
+    AntigravityQuotaData, AntigravityQuotaErrorInfo, AntigravityQuotaSummaryGroup,
     AntigravitySettings, AntigravityTokenData,
 };
 
@@ -270,6 +271,241 @@ pub fn upsert_imported_account(incoming: AntigravityAccount) -> Result<Antigravi
     Ok(saved)
 }
 
+fn apply_token_to_account(acc: &mut AntigravityAccount, token: AntigravityTokenData) {
+    acc.token = token;
+    if acc.disabled
+        && acc
+            .disabled_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("invalid_grant"))
+    {
+        acc.disabled = false;
+        acc.disabled_reason = None;
+        acc.disabled_at = None;
+    }
+}
+
+/// 生成模型配额的实质比较键：满额（`percentage >= 100`）时忽略滑动窗口 `reset_time` 平移，
+/// 非满额（`percentage < 100`）时保留 `reset_time` 参与比较。
+fn model_sort_key(
+    model: &AntigravityModelQuota,
+) -> (&str, Option<&str>, Option<bool>, i32, &str) {
+    let reset_time = if model.percentage < 100 {
+        model.reset_time.as_str()
+    } else {
+        ""
+    };
+    (
+        model.name.as_str(),
+        model.display_name.as_deref(),
+        model.summary_exhausted,
+        model.percentage,
+        reset_time,
+    )
+}
+
+fn models_materially_equal(a: &[AntigravityModelQuota], b: &[AntigravityModelQuota]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut lhs: Vec<&AntigravityModelQuota> = a.iter().collect();
+    let mut rhs: Vec<&AntigravityModelQuota> = b.iter().collect();
+    lhs.sort_by(|l, r| model_sort_key(l).cmp(&model_sort_key(r)));
+    rhs.sort_by(|l, r| model_sort_key(l).cmp(&model_sort_key(r)));
+    lhs.iter()
+        .zip(rhs.iter())
+        .all(|(l, r)| model_sort_key(l) == model_sort_key(r))
+}
+
+fn credit_sort_key(credit: &AntigravityCreditInfo) -> (&str, Option<&str>, Option<&str>) {
+    (
+        credit.credit_type.as_str(),
+        credit.credit_amount.as_deref(),
+        credit.minimum_credit_amount_for_usage.as_deref(),
+    )
+}
+
+fn credits_materially_equal(a: &[AntigravityCreditInfo], b: &[AntigravityCreditInfo]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut lhs: Vec<&AntigravityCreditInfo> = a.iter().collect();
+    let mut rhs: Vec<&AntigravityCreditInfo> = b.iter().collect();
+    lhs.sort_by(|l, r| credit_sort_key(l).cmp(&credit_sort_key(r)));
+    rhs.sort_by(|l, r| credit_sort_key(l).cmp(&credit_sort_key(r)));
+    lhs.iter()
+        .zip(rhs.iter())
+        .all(|(l, r)| credit_sort_key(l) == credit_sort_key(r))
+}
+
+fn summary_groups_materially_equal(
+    a: &Option<Vec<AntigravityQuotaSummaryGroup>>,
+    b: &Option<Vec<AntigravityQuotaSummaryGroup>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.len() == rhs.len()
+                && lhs.iter().zip(rhs.iter()).all(|(g1, g2)| {
+                    g1.id == g2.id
+                        && g1.name == g2.name
+                        && g1.models == g2.models
+                        && g1.windows.len() == g2.windows.len()
+                        && g1.windows.iter().zip(g2.windows.iter()).all(|(w1, w2)| {
+                            w1.id == w2.id
+                                && w1.period == w2.period
+                                && w1.percentage == w2.percentage
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn quota_materially_equal(
+    a: &Option<AntigravityQuotaData>,
+    b: &Option<AntigravityQuotaData>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.is_forbidden == rhs.is_forbidden
+                && lhs.subscription_tier == rhs.subscription_tier
+                && lhs.tier_id == rhs.tier_id
+                && lhs.is_gcp_tos == rhs.is_gcp_tos
+                && lhs.project_id == rhs.project_id
+                && lhs.quota_summary_stale == rhs.quota_summary_stale
+                && models_materially_equal(&lhs.models, &rhs.models)
+                && credits_materially_equal(&lhs.credits, &rhs.credits)
+                && summary_groups_materially_equal(
+                    &lhs.quota_summary_groups,
+                    &rhs.quota_summary_groups,
+                )
+        }
+        _ => false,
+    }
+}
+
+fn quota_error_materially_equal(
+    a: &Option<AntigravityQuotaErrorInfo>,
+    b: &Option<AntigravityQuotaErrorInfo>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.code == rhs.code
+                && lhs.message == rhs.message
+                && lhs.reason == rhs.reason
+                && lhs.validation_url == rhs.validation_url
+        }
+        _ => false,
+    }
+}
+
+fn account_quota_state_changed(
+    before: &AntigravityAccount,
+    after: &AntigravityAccount,
+) -> bool {
+    !quota_materially_equal(&before.quota, &after.quota)
+        || !quota_error_materially_equal(&before.quota_error, &after.quota_error)
+        || before.disabled != after.disabled
+        || before.disabled_reason != after.disabled_reason
+        || before.token.project_id != after.token.project_id
+}
+
+fn token_materially_changed(
+    before: &AntigravityTokenData,
+    after: &AntigravityTokenData,
+) -> bool {
+    before.access_token != after.access_token
+        || before.refresh_token != after.refresh_token
+        || before.expires_in != after.expires_in
+        || before.expiry_timestamp != after.expiry_timestamp
+        || before.token_type != after.token_type
+        || before.email != after.email
+        || before.project_id != after.project_id
+        || before.is_gcp_tos != after.is_gcp_tos
+        || before.oauth_client_key != after.oauth_client_key
+        || before.id_token != after.id_token
+        || before.session_id != after.session_id
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuotaRefreshApplyOutcome {
+    should_persist: bool,
+    quota_changed: bool,
+}
+
+fn apply_quota_refresh_to_account(
+    acc: &mut AntigravityAccount,
+    refreshed_token: Option<AntigravityTokenData>,
+    quota: Option<AntigravityQuotaData>,
+    quota_error: Option<AntigravityQuotaErrorInfo>,
+    disabled_reason: Option<String>,
+    force_persist: bool,
+    now: i64,
+) -> QuotaRefreshApplyOutcome {
+    let mut candidate = acc.clone();
+    if let Some(new_token) = refreshed_token {
+        apply_token_to_account(&mut candidate, new_token);
+    }
+
+    if let Some(mut next_quota) = quota {
+        // 如果新返回没有 models 但原有配额有，保留原有 models 避免短暂空白
+        if next_quota.models.is_empty() {
+            if let Some(existing) = candidate.quota.as_ref().filter(|q| !q.models.is_empty()) {
+                next_quota.models = existing.models.clone();
+                next_quota.quota_summary_stale = true;
+                next_quota.quota_summary_groups = existing.quota_summary_groups.clone();
+            }
+        }
+        if let Some(pid) = next_quota.project_id.clone() {
+            candidate.token.project_id = Some(pid);
+        }
+        candidate.update_quota(next_quota);
+        candidate.usage_updated_at = Some(now);
+    }
+
+    candidate.quota_error = quota_error;
+    if let Some(reason) = disabled_reason {
+        let same_reason = acc.disabled && acc.disabled_reason.as_deref() == Some(reason.as_str());
+        candidate.disabled = true;
+        candidate.disabled_reason = Some(reason);
+        candidate.disabled_at = if same_reason {
+            acc.disabled_at.or(Some(now))
+        } else {
+            Some(now)
+        };
+    } else if candidate.quota_error.is_none() {
+        candidate.disabled = false;
+        candidate.disabled_reason = None;
+        candidate.disabled_at = None;
+    }
+
+    let quota_changed = account_quota_state_changed(acc, &candidate);
+    let token_changed = token_materially_changed(&acc.token, &candidate.token);
+
+    if force_persist || quota_changed {
+        *acc = candidate;
+        QuotaRefreshApplyOutcome {
+            should_persist: true,
+            quota_changed,
+        }
+    } else if token_changed {
+        // 仅 OAuth 凭据续期、配额与账号状态无实质变化：落盘新 token，避免无意义覆写配额时间戳
+        acc.token = candidate.token;
+        QuotaRefreshApplyOutcome {
+            should_persist: true,
+            quota_changed: false,
+        }
+    } else {
+        QuotaRefreshApplyOutcome {
+            should_persist: false,
+            quota_changed: false,
+        }
+    }
+}
+
 pub fn update_account_token(
     account_id: &str,
     token: AntigravityTokenData,
@@ -283,28 +519,22 @@ pub fn update_account_token(
         .iter_mut()
         .find(|a| a.id == account_id)
         .ok_or_else(|| format!("找不到 Antigravity 账号: {account_id}"))?;
-    acc.token = token;
-    if acc.disabled
-        && acc
-            .disabled_reason
-            .as_deref()
-            .is_some_and(|r| r.starts_with("invalid_grant"))
-    {
-        acc.disabled = false;
-        acc.disabled_reason = None;
-        acc.disabled_at = None;
-    }
+    apply_token_to_account(acc, token);
     let updated = acc.clone();
     save_doc_unlocked(&doc)?;
     Ok(updated)
 }
 
-pub fn update_account_quota_result(
+/// 合并应用单次配额刷新结果（含可选新 token）；`force_persist` 为 `false` 且无实质变化时跳过写盘与 `.bak` 覆盖。
+/// 返回 `(最新账号, 配额或状态是否发生实质变化)`。
+pub fn apply_account_quota_refresh(
     account_id: &str,
+    refreshed_token: Option<AntigravityTokenData>,
     quota: Option<AntigravityQuotaData>,
     quota_error: Option<AntigravityQuotaErrorInfo>,
     disabled_reason: Option<String>,
-) -> Result<AntigravityAccount, String> {
+    force_persist: bool,
+) -> Result<(AntigravityAccount, bool), String> {
     let _guard = store_mutex()
         .lock()
         .map_err(|_| "Antigravity 账号库锁已损坏".to_string())?;
@@ -315,37 +545,20 @@ pub fn update_account_quota_result(
         .find(|a| a.id == account_id)
         .ok_or_else(|| format!("找不到 Antigravity 账号: {account_id}"))?;
     let now = chrono::Utc::now().timestamp();
-
-    if let Some(mut next_quota) = quota {
-        // 如果新返回没有 models 但原有配额有，保留原有 models 避免短暂空白
-        if next_quota.models.is_empty() {
-            if let Some(existing) = acc.quota.as_ref().filter(|q| !q.models.is_empty()) {
-                next_quota.models = existing.models.clone();
-                next_quota.quota_summary_stale = true;
-                next_quota.quota_summary_groups = existing.quota_summary_groups.clone();
-            }
-        }
-        if let Some(pid) = next_quota.project_id.clone() {
-            acc.token.project_id = Some(pid);
-        }
-        acc.update_quota(next_quota);
-        acc.usage_updated_at = Some(now);
-    }
-
-    acc.quota_error = quota_error;
-    if let Some(reason) = disabled_reason {
-        acc.disabled = true;
-        acc.disabled_reason = Some(reason);
-        acc.disabled_at = Some(now);
-    } else if acc.quota_error.is_none() {
-        acc.disabled = false;
-        acc.disabled_reason = None;
-        acc.disabled_at = None;
-    }
-
+    let outcome = apply_quota_refresh_to_account(
+        acc,
+        refreshed_token,
+        quota,
+        quota_error,
+        disabled_reason,
+        force_persist,
+        now,
+    );
     let updated = acc.clone();
-    save_doc_unlocked(&doc)?;
-    Ok(updated)
+    if outcome.should_persist {
+        save_doc_unlocked(&doc)?;
+    }
+    Ok((updated, outcome.quota_changed))
 }
 
 pub fn update_account_meta(
@@ -846,5 +1059,254 @@ mod tests {
         assert_eq!(decoded.email, "tester@example.com");
         assert_eq!(decoded.token.refresh_token, "1//0gtest-refresh");
         assert_eq!(decoded.tags, vec!["主力".to_string()]);
+    }
+
+    fn sample_token(access: &str, expiry: i64) -> AntigravityTokenData {
+        AntigravityTokenData {
+            access_token: access.to_string(),
+            refresh_token: "1//0g-refresh".to_string(),
+            expires_in: 3600,
+            expiry_timestamp: expiry,
+            token_type: "Bearer".to_string(),
+            email: Some("user@example.com".to_string()),
+            project_id: Some("proj-a".to_string()),
+            is_gcp_tos: Some(false),
+            oauth_client_key: None,
+            id_token: None,
+            session_id: None,
+        }
+    }
+
+    fn sample_quota(
+        models: Vec<(&str, i32, &str)>,
+        last_updated: i64,
+        tier: Option<&str>,
+    ) -> AntigravityQuotaData {
+        let mut q = AntigravityQuotaData::new();
+        q.last_updated = last_updated;
+        q.subscription_tier = tier.map(str::to_string);
+        q.project_id = Some("proj-a".to_string());
+        q.is_gcp_tos = Some(false);
+        for (name, pct, reset) in models {
+            q.add_model(name.to_string(), None, pct, reset.to_string());
+        }
+        q
+    }
+
+    #[test]
+    fn background_refresh_skips_persist_for_full_quota_sliding_reset_and_reordered_models() {
+        let mut acc = AntigravityAccount::new(
+            "ag_1".to_string(),
+            "user@example.com".to_string(),
+            sample_token("ya29.old", 2_000_000_000),
+        );
+        acc.quota = Some(sample_quota(
+            vec![
+                ("gemini-2.5-pro", 100, "2026-12-08T05:00:00Z"),
+                ("claude-sonnet-4", 100, "2026-12-08T05:00:00Z"),
+            ],
+            1000,
+            Some("PRO"),
+        ));
+        acc.usage_updated_at = Some(1000);
+
+        // 满额 100% 仅滑动窗口 reset_time 平移 + 模型顺序变化 + last_updated 推进
+        let next = sample_quota(
+            vec![
+                ("claude-sonnet-4", 100, "2026-12-08T05:15:00Z"),
+                ("gemini-2.5-pro", 100, "2026-12-08T05:15:00Z"),
+            ],
+            1900,
+            Some("PRO"),
+        );
+
+        let bg = apply_quota_refresh_to_account(&mut acc, None, Some(next.clone()), None, None, false, 1900);
+        assert_eq!(
+            bg,
+            QuotaRefreshApplyOutcome {
+                should_persist: false,
+                quota_changed: false,
+            }
+        );
+        assert_eq!(acc.quota.as_ref().map(|q| q.last_updated), Some(1000));
+        assert_eq!(acc.usage_updated_at, Some(1000));
+
+        // 手动刷新仍强制写盘并更新 last_updated / usage_updated_at
+        let manual = apply_quota_refresh_to_account(&mut acc, None, Some(next), None, None, true, 1900);
+        assert_eq!(
+            manual,
+            QuotaRefreshApplyOutcome {
+                should_persist: true,
+                quota_changed: false,
+            }
+        );
+        assert_eq!(acc.quota.as_ref().map(|q| q.last_updated), Some(1900));
+        assert_eq!(acc.usage_updated_at, Some(1900));
+    }
+
+    #[test]
+    fn background_refresh_detects_non_full_reset_time_and_percentage_changes() {
+        let mut acc = AntigravityAccount::new(
+            "ag_1".to_string(),
+            "user@example.com".to_string(),
+            sample_token("ya29.old", 2_000_000_000),
+        );
+        acc.quota = Some(sample_quota(
+            vec![("claude-sonnet-4", 80, "2026-12-08T05:00:00Z")],
+            1000,
+            Some("PRO"),
+        ));
+
+        // 非满额模型 reset_time 变化属于实质变化
+        let reset_shifted = sample_quota(
+            vec![("claude-sonnet-4", 80, "2026-12-08T06:00:00Z")],
+            1900,
+            Some("PRO"),
+        );
+        let outcome = apply_quota_refresh_to_account(
+            &mut acc,
+            None,
+            Some(reset_shifted),
+            None,
+            None,
+            false,
+            1900,
+        );
+        assert_eq!(
+            outcome,
+            QuotaRefreshApplyOutcome {
+                should_persist: true,
+                quota_changed: true,
+            }
+        );
+        assert_eq!(
+            acc.quota.as_ref().unwrap().models[0].reset_time,
+            "2026-12-08T06:00:00Z"
+        );
+
+        // 百分比变化属于实质变化
+        let pct_changed = sample_quota(
+            vec![("claude-sonnet-4", 60, "2026-12-08T06:00:00Z")],
+            2800,
+            Some("PRO"),
+        );
+        let outcome2 = apply_quota_refresh_to_account(
+            &mut acc,
+            None,
+            Some(pct_changed),
+            None,
+            None,
+            false,
+            2800,
+        );
+        assert_eq!(
+            outcome2,
+            QuotaRefreshApplyOutcome {
+                should_persist: true,
+                quota_changed: true,
+            }
+        );
+        assert_eq!(acc.quota.as_ref().unwrap().models[0].percentage, 60);
+    }
+
+    #[test]
+    fn background_refresh_persists_token_renewal_without_marking_quota_changed() {
+        let mut acc = AntigravityAccount::new(
+            "ag_1".to_string(),
+            "user@example.com".to_string(),
+            sample_token("ya29.old", 2_000_000_000),
+        );
+        acc.quota = Some(sample_quota(
+            vec![("claude-sonnet-4", 100, "2026-12-08T05:00:00Z")],
+            1000,
+            Some("PRO"),
+        ));
+
+        let next = sample_quota(
+            vec![("claude-sonnet-4", 100, "2026-12-08T06:00:00Z")],
+            4600,
+            Some("PRO"),
+        );
+        let outcome = apply_quota_refresh_to_account(
+            &mut acc,
+            Some(sample_token("ya29.new", 2_000_003_600)),
+            Some(next),
+            None,
+            None,
+            false,
+            4600,
+        );
+        assert_eq!(
+            outcome,
+            QuotaRefreshApplyOutcome {
+                should_persist: true,
+                quota_changed: false,
+            }
+        );
+        assert_eq!(acc.token.access_token, "ya29.new");
+        assert_eq!(acc.quota.as_ref().map(|q| q.last_updated), Some(1000));
+    }
+
+    #[test]
+    fn background_refresh_detects_invalid_grant_recovery_and_skips_identical_error() {
+        let mut acc = AntigravityAccount::new(
+            "ag_1".to_string(),
+            "user@example.com".to_string(),
+            sample_token("ya29.old", 2_000_000_000),
+        );
+        let err1 = AntigravityQuotaErrorInfo {
+            code: Some(403),
+            message: "Verify your account".to_string(),
+            reason: Some("VALIDATION_REQUIRED".to_string()),
+            validation_url: Some("https://example.com/verify".to_string()),
+            timestamp: 1000,
+        };
+        let first = apply_quota_refresh_to_account(
+            &mut acc,
+            None,
+            None,
+            Some(err1.clone()),
+            Some("verification_required".to_string()),
+            false,
+            1000,
+        );
+        assert!(first.should_persist && first.quota_changed);
+
+        // 相同错误仅 timestamp 变化时跳过写盘
+        let mut err2 = err1;
+        err2.timestamp = 1900;
+        let dup = apply_quota_refresh_to_account(
+            &mut acc,
+            None,
+            None,
+            Some(err2),
+            Some("verification_required".to_string()),
+            false,
+            1900,
+        );
+        assert_eq!(
+            dup,
+            QuotaRefreshApplyOutcome {
+                should_persist: false,
+                quota_changed: false,
+            }
+        );
+
+        // 从 invalid_grant 禁用状态通过 token 刷新恢复属于实质状态变化
+        acc.disabled = true;
+        acc.disabled_reason = Some("invalid_grant: expired".to_string());
+        acc.quota_error = None;
+        let recovered = apply_quota_refresh_to_account(
+            &mut acc,
+            Some(sample_token("ya29.fresh", 2_000_003_600)),
+            None,
+            None,
+            None,
+            false,
+            2800,
+        );
+        assert!(recovered.should_persist && recovered.quota_changed);
+        assert!(!acc.disabled);
+        assert!(acc.disabled_reason.is_none());
     }
 }

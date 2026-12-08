@@ -1,27 +1,62 @@
-import { ChevronLeft, ChevronRight, Moon, Settings2, Sun } from "@lucide/vue";
+import { AlertTriangle, ChevronLeft, ChevronRight, Moon, Settings2, ShieldAlert, Sun, Volume2, VolumeX, X } from "@lucide/vue";
 import { computed, defineComponent, onBeforeUnmount, onMounted, ref } from "vue";
 import { RouterLink, RouterView, useRouter } from "vue-router";
 import { VuiButton, VuiSwitch } from "vueui";
 import { useSnaptransEvents } from "../composables/useSnaptransEvents";
-import { autoLoginPath, tools } from "../features/registry";
+import { autoLoginPath, doubaoMediaPath, tools } from "../features/registry";
 import { useAutoLoginStore } from "../stores/autoLogin";
+import { useDoubaoMediaStore } from "../stores/doubaoMedia";
 import { toMessage, useSettingsStore } from "../stores/settings";
 import { useSnaptransStore } from "../stores/snaptrans";
 import { useThemeStore } from "../stores/theme";
+import type { ActiveDoubaoAlert } from "../types/doubaoMedia";
 import { notify } from "../utils/notify";
 
 const sidebarKey = "wishbox.sidebar.folded";
 
+function alertActionLabel(alert: ActiveDoubaoAlert): string {
+  if (alert.alertType === "verification_required" && alert.sourceKind === "doubao_account") {
+    return "打开前台验证";
+  }
+  if (alert.alertType === "login_required" && alert.sourceKind === "doubao_account") {
+    return "扫码登录";
+  }
+  return "前往处理";
+}
+
 export default defineComponent({
-  components: { ChevronLeft, ChevronRight, Moon, RouterLink, RouterView, Settings2, Sun, VuiButton, VuiSwitch },
+  components: {
+    AlertTriangle,
+    ChevronLeft,
+    ChevronRight,
+    Moon,
+    RouterLink,
+    RouterView,
+    Settings2,
+    ShieldAlert,
+    Sun,
+    Volume2,
+    VolumeX,
+    VuiButton,
+    VuiSwitch,
+    X,
+  },
   setup() {
     const router = useRouter();
     const theme = useThemeStore();
     const autoLogin = useAutoLoginStore();
+    const doubaoMedia = useDoubaoMediaStore();
     const folded = ref(localStorage.getItem(sidebarKey) === "true");
     const desktop = "__TAURI_INTERNALS__" in window;
     const autoLoginPendingCount = computed(() => autoLogin.state.pending.length);
     const autoLoginRunning = computed(() => autoLogin.state.running);
+    const activeDoubaoAlert = computed(() => doubaoMedia.alertState.active);
+    const doubaoAnomalyCount = computed(() => doubaoMedia.alertState.totalAnomalyCount);
+    const doubaoAnomalySeverity = computed(() => doubaoMedia.alertState.highestSeverity);
+    const doubaoAnomalySummary = computed(() => doubaoMedia.alertState.summaryText);
+    const doubaoAlertActionText = computed(() =>
+      activeDoubaoAlert.value ? alertActionLabel(activeDoubaoAlert.value) : "前往处理",
+    );
 
     if (desktop) {
       useSnaptransEvents();
@@ -38,9 +73,18 @@ export default defineComponent({
         });
       }
 
+      function handleWindowFocus(): void {
+        refreshSystemState();
+        // 打开或切回随心百宝窗口时自动关闭活跃异常警告与提示音，无需手动点击
+        if (doubaoMedia.alertState.active) {
+          void doubaoMedia.dismissAlert("app_opened:window_focus").catch(() => {});
+        }
+      }
+
       onMounted(() => {
         refreshSystemState();
-        window.addEventListener("focus", refreshSystemState);
+        window.addEventListener("focus", handleWindowFocus);
+        void doubaoMedia.ensureAlertListening();
         void autoLogin.ensureListening((request) => {
           notify.warning(`自动登录需要邮箱验证码：${request.email}`);
           if (router.currentRoute.value.path !== autoLoginPath) {
@@ -49,8 +93,9 @@ export default defineComponent({
         });
       });
       onBeforeUnmount(() => {
-        window.removeEventListener("focus", refreshSystemState);
+        window.removeEventListener("focus", handleWindowFocus);
         autoLogin.stopListening();
+        doubaoMedia.stopAlertListening();
       });
     }
 
@@ -59,15 +104,58 @@ export default defineComponent({
       localStorage.setItem(sidebarKey, String(folded.value));
     }
 
+    async function dismissDoubaoAlert(): Promise<void> {
+      try {
+        await doubaoMedia.dismissAlert("manual");
+      } catch (cause) {
+        notify.warning(toMessage(cause, "关闭警告失败"));
+      }
+    }
+
+    async function handleDoubaoAlertAction(): Promise<void> {
+      const current = activeDoubaoAlert.value;
+      if (!current) return;
+      try {
+        await doubaoMedia.dismissAlert("action_clicked");
+        if (current.sourceKind === "ark_key") {
+          doubaoMedia.activeTab = "keys";
+        } else if (current.sourceKind === "doubao_account") {
+          doubaoMedia.activeTab = "accounts";
+        } else {
+          doubaoMedia.activeTab = "overview";
+        }
+        if (router.currentRoute.value.path !== doubaoMediaPath) {
+          await router.push(doubaoMediaPath);
+        }
+        if (current.sourceKind === "doubao_account" && current.alertType === "verification_required") {
+          await doubaoMedia.showWorker(current.targetId);
+          notify.info(`已在前台打开「${current.targetLabel}」窗口，请手动完成验证`);
+        } else if (current.sourceKind === "doubao_account" && current.alertType === "login_required") {
+          await doubaoMedia.loginWorker(current.targetId);
+          notify.info(`已在前台打开「${current.targetLabel}」登录窗口，请扫码登录`);
+        }
+      } catch (cause) {
+        notify.error(toMessage(cause, "处理异常操作失败"));
+      }
+    }
+
     return {
       tools,
       autoLoginPath,
+      doubaoMediaPath,
       autoLoginPendingCount,
       autoLoginRunning,
+      activeDoubaoAlert,
+      doubaoAnomalyCount,
+      doubaoAnomalySeverity,
+      doubaoAnomalySummary,
+      doubaoAlertActionText,
       desktop,
       folded,
       theme,
       toggleSidebar,
+      dismissDoubaoAlert,
+      handleDoubaoAlertAction,
     };
   },
 });

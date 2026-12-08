@@ -11,6 +11,7 @@ import {
   Search,
   SlidersHorizontal,
   Square,
+  Video,
   Volume2,
   WandSparkles,
 } from "@lucide/vue";
@@ -274,6 +275,83 @@ function shortConvId(id: string): string {
   return `${id.slice(0, 8)}…${id.slice(-6)}`;
 }
 
+/** 判断会话是否为视频生成会话。 */
+function isVideoSession(row: ConversationItem): boolean {
+  return row.mediaType === "video" || Boolean(row.videoModel);
+}
+
+/** 将规范 Seedance 模型 ID 精简为卡片徽标短名。 */
+function shortVideoModel(model?: string): string {
+  const s = String(model || "").trim().toLowerCase();
+  if (!s || s === "auto") return "";
+  const map: Record<string, string> = {
+    "seedance-2.0-mini": "2.0 Mini",
+    "seedance-2.0-fast": "2.0 Fast",
+    "seedance-2.0": "2.0",
+    "seedance-2.5-flash": "2.5 Flash",
+    "seedance-2.5": "2.5",
+  };
+  return map[s] || model || "";
+}
+
+/** 根据会话媒体类型构造测试台预填参数，自动切入生图或视频模式。 */
+function buildContinuePrefill(row: ConversationItem): StudioPrefill {
+  if (isVideoSession(row)) {
+    return {
+      mode: "video",
+      conversationId: row.conversationId,
+      accountId: row.accountId,
+      accountLabel: row.accountLabel,
+      model: row.videoModel || "auto",
+      ratio: row.ratio || "auto",
+      ...(typeof row.durationSec === "number" && row.durationSec >= 4 ? { durationSec: row.durationSec } : {}),
+    };
+  }
+  return {
+    mode: "image",
+    conversationId: row.conversationId,
+    accountId: row.accountId,
+    accountLabel: row.accountLabel,
+    ratio: row.ratio,
+    transparent: row.transparent,
+  };
+}
+
+const activeDetailIsVideo = computed(() => {
+  const d = activeDetail.value;
+  if (!d) return false;
+  if ((d.videoCount ?? 0) > 0 || (d.videos?.length ?? 0) > 0) return true;
+  return Boolean(d.ledger && isVideoSession(d.ledger));
+});
+
+function continueFromActiveDetail(): void {
+  const d = activeDetail.value;
+  if (!d) return;
+  detailOpen.value = false;
+  if (activeDetailIsVideo.value) {
+    emit("openStudio", {
+      mode: "video",
+      conversationId: d.conversationId,
+      accountId: d.accountId || d.ledger?.accountId,
+      accountLabel: d.accountLabel || d.ledger?.accountLabel,
+      model: d.ledger?.videoModel || "auto",
+      ratio: d.ledger?.ratio || "auto",
+      ...(typeof d.ledger?.durationSec === "number" && d.ledger.durationSec >= 4
+        ? { durationSec: d.ledger.durationSec }
+        : {}),
+    });
+    return;
+  }
+  emit("openStudio", {
+    mode: "image",
+    conversationId: d.conversationId,
+    accountId: d.accountId || d.ledger?.accountId,
+    accountLabel: d.accountLabel || d.ledger?.accountLabel,
+    ratio: d.ledger?.ratio,
+    transparent: d.ledger?.transparent,
+  });
+}
+
 async function refreshSessions(live = true): Promise<void> {
   loadingSessions.value = true;
   try {
@@ -439,8 +517,15 @@ onBeforeUnmount(() => {
             :key="row.conversationId"
             class="dm-session-card"
           >
-            <div class="dm-session-card__thumb" :class="{ 'is-transparent': row.transparent }">
-              <ImageIcon :size="16" />
+            <div
+              class="dm-session-card__thumb"
+              :class="{
+                'is-video': isVideoSession(row),
+                'is-transparent': !isVideoSession(row) && row.transparent,
+              }"
+            >
+              <Video v-if="isVideoSession(row)" :size="16" />
+              <ImageIcon v-else :size="16" />
             </div>
 
             <div class="dm-session-card__body">
@@ -454,8 +539,17 @@ onBeforeUnmount(() => {
                     {{ row.accountLabel || row.accountId }}
                   </span>
                 </Tooltip>
+                <span v-if="isVideoSession(row)" class="dm-meta-chip is-teal">视频</span>
+                <span v-if="isVideoSession(row) && shortVideoModel(row.videoModel)" class="dm-meta-chip">
+                  {{ shortVideoModel(row.videoModel) }}
+                </span>
+                <span v-if="isVideoSession(row) && row.durationSec" class="dm-meta-chip">
+                  {{ row.durationSec }}s
+                </span>
+                <span v-if="row.status === 'awaiting_confirmation'" class="dm-meta-chip is-amber">待确认</span>
+                <span v-else-if="row.status === 'rendering'" class="dm-meta-chip is-purple">渲染中</span>
                 <span v-if="row.ratio" class="dm-meta-chip">{{ row.ratio }}</span>
-                <span v-if="row.transparent" class="dm-meta-chip is-cyan">透明底</span>
+                <span v-if="!isVideoSession(row) && row.transparent" class="dm-meta-chip is-cyan">透明底</span>
                 <span v-if="row.turnCount && row.turnCount > 1" class="dm-meta-chip">{{ row.turnCount }} 轮</span>
               </div>
 
@@ -488,19 +582,13 @@ onBeforeUnmount(() => {
                 size="small"
                 variant="soft"
                 tone="brand"
-                @click="
-                  emit('openStudio', {
-                    mode: 'image',
-                    conversationId: row.conversationId,
-                    accountId: row.accountId,
-                    accountLabel: row.accountLabel,
-                    ratio: row.ratio,
-                    transparent: row.transparent,
-                  })
-                "
+                @click="emit('openStudio', buildContinuePrefill(row))"
               >
-                <template #icon-before><WandSparkles :size="12" /></template>
-                续接
+                <template #icon-before>
+                  <Video v-if="isVideoSession(row)" :size="12" />
+                  <WandSparkles v-else :size="12" />
+                </template>
+                {{ row.status === "rendering" ? "回捞 / 续接" : row.status === "awaiting_confirmation" ? "去确认" : "续接" }}
               </Button>
             </div>
           </article>
@@ -757,24 +845,20 @@ onBeforeUnmount(() => {
               绑定：{{ activeDetail.accountLabel || activeDetail.accountId }}
               <template v-if="activeDetail.cdpPort"> (:{{ activeDetail.cdpPort }})</template>
             </Tag>
+            <Tag v-if="activeDetail.videoCount && activeDetail.videoCount > 0" size="small" color="cyan">
+              {{ activeDetail.videoCount }} 条视频
+            </Tag>
           </div>
           <Button
             size="small"
             type="primary"
-            @click="
-              detailOpen = false;
-              emit('openStudio', {
-                mode: 'image',
-                conversationId: activeDetail.conversationId,
-                accountId: activeDetail.accountId || activeDetail.ledger?.accountId,
-                accountLabel: activeDetail.accountLabel || activeDetail.ledger?.accountLabel,
-                ratio: activeDetail.ledger?.ratio,
-                transparent: activeDetail.ledger?.transparent,
-              });
-            "
+            @click="continueFromActiveDetail"
           >
-            <template #icon-before><WandSparkles :size="12" /></template>
-            在此会话继续修图 / 追问
+            <template #icon-before>
+              <Video v-if="activeDetailIsVideo" :size="12" />
+              <WandSparkles v-else :size="12" />
+            </template>
+            {{ activeDetailIsVideo ? "在此会话继续生成视频" : "在此会话继续修图 / 追问" }}
           </Button>
         </div>
 
@@ -789,8 +873,11 @@ onBeforeUnmount(() => {
             <Tag v-if="m.imageCount && m.imageCount > 0" size="small" color="blue">
               {{ m.imageCount }} 张图
             </Tag>
+            <Tag v-if="m.videoCount && m.videoCount > 0" size="small" color="cyan">
+              {{ m.videoCount }} 条视频
+            </Tag>
           </div>
-          <p class="dm-chat-msg__text">{{ m.text || "（图片消息）" }}</p>
+          <p class="dm-chat-msg__text">{{ m.text || (m.videoCount ? "（视频消息）" : "（图片消息）") }}</p>
         </div>
       </div>
     </Drawer>

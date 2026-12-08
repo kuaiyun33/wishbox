@@ -177,7 +177,8 @@ export function useAccounts() {
   async function probeAll(): Promise<void> {
     await execute(async () => {
       let failed = 0;
-      for (const profile of store.value?.profiles.filter(p => p.enabled && !p.apiConfig && !isCooling(p) && !profileNeedsReauthorization(p)) || []) {
+      // 手动探测全部额度不跳过冷却中的账号，探测确认可用后自动解除冷却
+      for (const profile of store.value?.profiles.filter(p => p.enabled && !p.apiConfig && !profileNeedsReauthorization(p)) || []) {
         try {
           const result = await invoke<{ status: string }>("accounts_probe_usage", { profileId: profile.id });
           if (result.status !== "ok") failed++;
@@ -321,7 +322,8 @@ export function useAccounts() {
       } catch { /* 原版的三秒本地读回失败时，保留界面并在下一轮重试 */ }
       finally { polling = false; }
     }, 3000);
-    await Promise.all([refresh(), codexService.reload(true)]);
+    // refresh() 内部已通过 reload() 并发调用 accounts.reload() 与 codexService.reload(true)
+    await refresh();
     try {
       if (await invoke<OAuthPendingSession | null>("accounts_codex_oauth_pending")) addVisible.value = true;
     } catch { /* 普通账号操作不依赖待完成的授权会话 */ }

@@ -6,6 +6,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 use tauri::AppHandle;
 
+use super::alerts;
 use super::build_state;
 use super::mcp_setup;
 use super::models::*;
@@ -30,6 +31,8 @@ pub(crate) async fn doubao_media_get_state(app: AppHandle) -> Result<DoubaoMedia
 #[tauri::command]
 pub(crate) async fn doubao_media_start_all(app: AppHandle) -> Result<DoubaoMediaState, String> {
     blocking(move || {
+        alerts::mark_boot_grace();
+        alerts::set_gateway_manually_stopped(false);
         runtime::set_last_error(None);
         store::set_enabled_flag(&app, true)?;
         if let Err(e) = runtime::start_worker(&app, false) {
@@ -48,6 +51,7 @@ pub(crate) async fn doubao_media_start_all(app: AppHandle) -> Result<DoubaoMedia
 #[tauri::command]
 pub(crate) async fn doubao_media_stop_all(app: AppHandle) -> Result<DoubaoMediaState, String> {
     blocking(move || {
+        alerts::set_gateway_manually_stopped(true);
         store::set_enabled_flag(&app, false)?;
         let _ = runtime::stop_gateway(&app);
         let _ = runtime::stop_worker(&app);
@@ -63,6 +67,7 @@ pub(crate) async fn doubao_media_start_worker(
     account_id: Option<String>,
 ) -> Result<DoubaoMediaState, String> {
     blocking(move || {
+        alerts::mark_boot_grace();
         match account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => runtime::start_account_worker(&app, Some(id), false)?,
             None => runtime::start_worker(&app, false)?,
@@ -97,6 +102,7 @@ pub(crate) async fn doubao_media_restart_worker(
     account_id: Option<String>,
 ) -> Result<DoubaoMediaState, String> {
     blocking(move || {
+        alerts::mark_boot_grace();
         match account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => {
                 let _ = runtime::stop_account_worker(&app, id);
@@ -204,10 +210,20 @@ pub(crate) async fn doubao_media_accounts_update(
     label: Option<String>,
     enabled: Option<bool>,
     cdp_port: Option<u16>,
+    daily_quota_limit: Option<i64>,
+    reset_daily_used: Option<bool>,
 ) -> Result<DoubaoMediaState, String> {
     blocking(move || {
         let data_dir = store::data_dir(&app)?;
         let (prev, next) = store::update_doubao_account_in(&data_dir, &id, label, enabled, cdp_port)?;
+        if daily_quota_limit.is_some() || reset_daily_used.unwrap_or(false) {
+            store::update_doubao_account_quota_in(
+                &data_dir,
+                &id,
+                daily_quota_limit,
+                reset_daily_used.unwrap_or(false),
+            )?;
+        }
         if prev.cdp_port != next.cdp_port {
             let was_running = crate::embedded_browser::has_session(&app, &prev.session_id)
                 || !runtime::inspect_process_tree(
@@ -311,8 +327,112 @@ pub(crate) async fn doubao_media_accounts_reset(
 }
 
 #[tauri::command]
+pub(crate) async fn doubao_media_accounts_set_refresh(
+    app: AppHandle,
+    interval_sec: u64,
+) -> Result<DoubaoMediaState, String> {
+    blocking(move || {
+        let data_dir = store::data_dir(&app)?;
+        let next = store::set_doubao_account_refresh_interval_in(&data_dir, interval_sec)?;
+        runtime::push_activity(
+            "info",
+            "account-pool",
+            if next == 0 {
+                "已关闭豆包账号池定时自动刷新".to_string()
+            } else {
+                format!("豆包账号池定时自动刷新已设为每 {next} 秒（仅检查已启用账号）")
+            },
+            None,
+        );
+        runtime::emit_updated(&app);
+        build_state(&app)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_accounts_refresh(
+    app: AppHandle,
+    id: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || {
+        let cfg = store::load_config(&app)?;
+        let target = id.clone().unwrap_or_default();
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
+            runtime::gateway_post_json(
+                cfg.gateway_port,
+                "/v1/doubao/accounts/refresh",
+                &json!({ "id": target }),
+                30,
+            )?
+        } else {
+            // 网关离线时直接在 Rust 刷新已到期冷却与时间戳（绝不修改手动关闭的 enabled=false）
+            let data_dir = store::data_dir(&app)?;
+            let mut pool = store::load_accounts_pool_file_in(&data_dir, &cfg);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let mut recovered = 0usize;
+            for acc in &mut pool.accounts {
+                if !target.is_empty() && acc.id != target {
+                    continue;
+                }
+                if target.is_empty() && !acc.enabled {
+                    continue;
+                }
+                let was_paused = acc.auto_paused || acc.status == "exhausted";
+                if acc.daily_used_date != today {
+                    acc.daily_used_date = today.clone();
+                    acc.daily_used_today = 0;
+                    if acc.status == "exhausted" {
+                        acc.status = "healthy".to_string();
+                        acc.auto_paused = false;
+                        acc.auto_pause_reason.clear();
+                        acc.cooldown_until = 0;
+                    }
+                }
+                if acc.cooldown_until > 0 && acc.cooldown_until <= now_ms {
+                    acc.cooldown_until = 0;
+                    if !matches!(acc.status.as_str(), "needs_verify" | "login_required" | "healthy") {
+                        acc.status = "healthy".to_string();
+                        acc.auto_paused = false;
+                        acc.auto_pause_reason.clear();
+                    }
+                }
+                if acc.enabled {
+                    let probe = runtime::probe_cdp_worker_detail(acc.cdp_port);
+                    if probe.cdp_alive && probe.has_verification && acc.status != "needs_verify" {
+                        acc.status = "needs_verify".to_string();
+                        acc.auto_paused = true;
+                        acc.auto_pause_reason = "探活检测到人机/安全验证，待手动前台完成".to_string();
+                    } else if probe.cdp_alive && probe.logged_in == Some(true) && !probe.has_verification {
+                        if matches!(acc.status.as_str(), "login_required" | "offline") {
+                            acc.status = "healthy".to_string();
+                            acc.auto_paused = false;
+                            acc.auto_pause_reason.clear();
+                        }
+                    }
+                    acc.last_quota_checked_at = chrono::Utc::now().to_rfc3339();
+                    if was_paused && !acc.auto_paused && acc.status == "healthy" {
+                        recovered += 1;
+                    }
+                }
+            }
+            pool.last_quota_refresh_at = chrono::Utc::now().to_rfc3339();
+            store::save_accounts_pool_file_in(&data_dir, &pool)?;
+            json!({ "ok": true, "recoveredCount": recovered, "autoPausedCount": 0 })
+        };
+        runtime::push_activity("info", "account-pool", "已完成豆包账号池状态与额度刷新", None);
+        runtime::emit_updated(&app);
+        Ok(res)
+    })
+    .await
+}
+
+#[tauri::command]
 pub(crate) async fn doubao_media_start_gateway(app: AppHandle) -> Result<DoubaoMediaState, String> {
     blocking(move || {
+        alerts::mark_boot_grace();
+        alerts::set_gateway_manually_stopped(false);
         runtime::start_gateway(&app)?;
         build_state(&app)
     })
@@ -322,6 +442,7 @@ pub(crate) async fn doubao_media_start_gateway(app: AppHandle) -> Result<DoubaoM
 #[tauri::command]
 pub(crate) async fn doubao_media_stop_gateway(app: AppHandle) -> Result<DoubaoMediaState, String> {
     blocking(move || {
+        alerts::set_gateway_manually_stopped(true);
         runtime::stop_gateway(&app)?;
         build_state(&app)
     })
@@ -331,6 +452,8 @@ pub(crate) async fn doubao_media_stop_gateway(app: AppHandle) -> Result<DoubaoMe
 #[tauri::command]
 pub(crate) async fn doubao_media_restart_gateway(app: AppHandle) -> Result<DoubaoMediaState, String> {
     blocking(move || {
+        alerts::mark_boot_grace();
+        alerts::set_gateway_manually_stopped(false);
         let _ = runtime::stop_gateway(&app);
         runtime::start_gateway(&app)?;
         build_state(&app)
@@ -377,8 +500,11 @@ pub(crate) async fn doubao_media_change_random_port(
                 ark_audio_model: None,
                 ark_image_model: None,
                 ark_image_enabled: None,
+                alert_sound_enabled: None,
             },
         )?;
+        alerts::mark_boot_grace();
+        alerts::set_gateway_manually_stopped(false);
         runtime::start_gateway(&app)?;
         build_state(&app)
     })
@@ -394,8 +520,11 @@ pub(crate) async fn doubao_media_update_config(
         let prev = store::load_config(&app)?;
         let next = store::update_config(&app, input)?;
         runtime::invalidate_probe_cache();
+        if prev.alert_sound_enabled != next.alert_sound_enabled {
+            alerts::sync_sound_enabled(&app, next.alert_sound_enabled);
+        }
 
-        if prev.gateway_port != next.gateway_port && runtime::probe_gateway_health(prev.gateway_port).is_some() {
+        if prev.gateway_port != next.gateway_port && runtime::probe_gateway_health_fast(prev.gateway_port).is_some() {
             let _ = runtime::stop_gateway(&app);
             let _ = runtime::start_gateway(&app);
         }
@@ -524,7 +653,7 @@ pub(crate) async fn doubao_media_ark_keys_add(
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        let res = if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             runtime::gateway_post_json(cfg.gateway_port, "/v1/ark/keys", &json!({ "items": items }), 15)?
         } else {
             let mut added = 0usize;
@@ -554,27 +683,36 @@ pub(crate) async fn doubao_media_ark_keys_update(
     id: String,
     label: Option<String>,
     enabled: Option<bool>,
+    volc_access_key: Option<String>,
+    volc_secret_key: Option<String>,
+    volc_region: Option<String>,
+    clear_billing_creds: Option<bool>,
+    manual_limits: Option<Value>,
+    reset_local_usage: Option<bool>,
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        let res = if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
-            runtime::gateway_post_json(
-                cfg.gateway_port,
-                "/v1/ark/keys/update",
-                &json!({ "id": id, "label": label, "enabled": enabled }),
-                15,
-            )?
+        let payload = json!({
+            "id": id,
+            "label": label,
+            "enabled": enabled,
+            "volcAccessKey": volc_access_key,
+            "volcSecretKey": volc_secret_key,
+            "volcRegion": volc_region,
+            "clearBillingCreds": clear_billing_creds.unwrap_or(false),
+            "manualLimits": manual_limits,
+            "resetLocalUsage": reset_local_usage.unwrap_or(false),
+        });
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
+            runtime::gateway_post_json(cfg.gateway_port, "/v1/ark/keys/update", &payload, 15)?
         } else {
-            let mut args = vec!["update".to_string(), "--id".to_string(), id.clone()];
-            if let Some(ref l) = label {
-                args.push("--label".to_string());
-                args.push(l.clone());
-            }
-            if let Some(en) = enabled {
-                args.push("--enabled".to_string());
-                args.push(if en { "true" } else { "false" }.to_string());
-            }
-            runtime::run_node_engine_json(&app, "ark_key_pool.mjs", &args)?
+            // 通过 stdin JSON 传入，防止 AK/SK 出现在进程命令行参数中
+            runtime::run_node_engine_json_stdin(
+                &app,
+                "ark_key_pool.mjs",
+                &["update".to_string(), "--stdin-json".to_string()],
+                &payload,
+            )?
         };
         runtime::push_activity("info", "ark-pool", format!("已更新方舟密钥 {id}（热生效）"), None);
         runtime::emit_updated(&app);
@@ -590,7 +728,7 @@ pub(crate) async fn doubao_media_ark_keys_delete(
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        let res = if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             runtime::gateway_post_json(cfg.gateway_port, "/v1/ark/keys/delete", &json!({ "id": id }), 15)?
         } else {
             runtime::run_node_engine_json(&app, "ark_key_pool.mjs", &["delete".to_string(), "--id".to_string(), id.clone()])?
@@ -609,7 +747,7 @@ pub(crate) async fn doubao_media_ark_keys_strategy(
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        let res = if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             runtime::gateway_post_json(cfg.gateway_port, "/v1/ark/keys/strategy", &json!({ "strategy": strategy }), 15)?
         } else {
             runtime::run_node_engine_json(&app, "ark_key_pool.mjs", &["strategy".to_string(), strategy.clone()])?
@@ -629,7 +767,7 @@ pub(crate) async fn doubao_media_ark_keys_reset(
     blocking(move || {
         let cfg = store::load_config(&app)?;
         let is_all = id.as_deref().unwrap_or("").is_empty();
-        let res = if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             runtime::gateway_post_json(
                 cfg.gateway_port,
                 "/v1/ark/keys/reset",
@@ -661,7 +799,7 @@ pub(crate) async fn doubao_media_ark_keys_test(
     blocking(move || {
         let cfg = store::load_config(&app)?;
         let is_all = id.as_deref().unwrap_or("").is_empty();
-        let res = if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             runtime::gateway_post_json(
                 cfg.gateway_port,
                 "/v1/ark/keys/test",
@@ -685,6 +823,87 @@ pub(crate) async fn doubao_media_ark_keys_test(
     .await
 }
 
+#[tauri::command]
+pub(crate) async fn doubao_media_ark_keys_query_quota(
+    app: AppHandle,
+    id: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || {
+        let cfg = store::load_config(&app)?;
+        let is_all = id.as_deref().unwrap_or("").is_empty();
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
+            runtime::gateway_post_json(
+                cfg.gateway_port,
+                "/v1/ark/keys/quota",
+                &json!({ "id": id.clone().unwrap_or_default(), "all": is_all }),
+                45,
+            )?
+        } else {
+            let mut args = vec!["quota".to_string()];
+            if let Some(ref k) = id {
+                if !k.is_empty() {
+                    args.push("--id".to_string());
+                    args.push(k.clone());
+                }
+            }
+            runtime::run_node_engine_json(&app, "ark_key_pool.mjs", &args)?
+        };
+        let recovered = res.get("recoveredCount").and_then(Value::as_u64).unwrap_or(0);
+        let paused = res.get("autoPausedCount").and_then(Value::as_u64).unwrap_or(0);
+        let target_desc = match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key_id) => format!("密钥 {key_id}"),
+            None => "全部密钥".to_string(),
+        };
+        let note = if recovered > 0 || paused > 0 {
+            format!("已完成方舟密钥额度查询（{target_desc}：自动恢复 {recovered} 把，无额度暂停 {paused} 把）")
+        } else {
+            format!("已完成方舟密钥额度与模型状态查询（{target_desc}）")
+        };
+        runtime::push_activity("info", "ark-pool", note, None);
+        runtime::emit_updated(&app);
+        Ok(res)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_ark_keys_set_refresh(
+    app: AppHandle,
+    interval_sec: u64,
+) -> Result<Value, String> {
+    blocking(move || {
+        let cfg = store::load_config(&app)?;
+        let clamped = store::clamp_refresh_interval_sec(interval_sec);
+        let res = if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
+            runtime::gateway_post_json(
+                cfg.gateway_port,
+                "/v1/ark/keys/refresh-config",
+                &json!({ "intervalSec": clamped }),
+                15,
+            )?
+        } else {
+            runtime::run_node_engine_json(
+                &app,
+                "ark_key_pool.mjs",
+                &["refresh-config".to_string(), "--interval".to_string(), clamped.to_string()],
+            )?
+        };
+        runtime::push_activity(
+            "info",
+            "ark-pool",
+            if clamped == 0 {
+                "已关闭方舟密钥池定时自动刷新额度".to_string()
+            } else {
+                format!("方舟密钥池定时自动刷新已设为每 {clamped} 秒（仅刷新已启用密钥）")
+            },
+            None,
+        );
+        runtime::emit_updated(&app);
+        Ok(res)
+    })
+    .await
+}
+
 // ---------------- 会话、预设库与创作测试台 ----------------
 
 #[tauri::command]
@@ -702,7 +921,7 @@ pub(crate) async fn doubao_media_list_conversations(
             .as_deref()
             .map(store::sanitize_account_id)
             .unwrap_or_default();
-        if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             let acc_qs = if filter_acc.is_empty() {
                 String::new()
             } else {
@@ -784,7 +1003,7 @@ pub(crate) async fn doubao_media_read_conversation(
     blocking(move || {
         let cfg = store::load_config(&app)?;
         let t = turns.unwrap_or(8).clamp(1, 30);
-        if runtime::probe_gateway_health(cfg.gateway_port).is_none() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_none() {
             runtime::start_gateway(&app)?;
         }
         let encoded = urlencoding::encode(conversation_id.trim());
@@ -807,7 +1026,7 @@ pub(crate) async fn doubao_media_read_conversation(
 pub(crate) async fn doubao_media_list_voices(app: AppHandle) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             return runtime::gateway_get_json(cfg.gateway_port, "/v1/audio/voices", 10);
         }
         runtime::run_node_engine_json(&app, "media_cli.mjs", &["voices".to_string()])
@@ -819,7 +1038,7 @@ pub(crate) async fn doubao_media_list_voices(app: AppHandle) -> Result<Value, St
 pub(crate) async fn doubao_media_list_sfx_presets(app: AppHandle) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        if runtime::probe_gateway_health(cfg.gateway_port).is_some() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_some() {
             return runtime::gateway_get_json(cfg.gateway_port, "/v1/sfx/presets", 10);
         }
         let raw = runtime::run_node_engine_json(&app, "sfx_synth.mjs", &["--list-presets".to_string()])?;
@@ -841,10 +1060,32 @@ pub(crate) async fn doubao_media_generate_image(
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        if runtime::probe_gateway_health(cfg.gateway_port).is_none() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_none() {
             runtime::start_gateway(&app)?;
         }
         let res = runtime::gateway_post_json(cfg.gateway_port, "/v1/images/generations", &payload, 210)?;
+        runtime::emit_updated(&app);
+        Ok(res)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_generate_video(
+    app: AppHandle,
+    payload: Value,
+) -> Result<Value, String> {
+    blocking(move || {
+        let cfg = store::load_config(&app)?;
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_none() {
+            runtime::start_gateway(&app)?;
+        }
+        let timeout_sec = payload
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .map(|ms| (ms / 1000).saturating_add(45).clamp(60, 900))
+            .unwrap_or(420);
+        let res = runtime::gateway_post_json(cfg.gateway_port, "/v1/videos/generations", &payload, timeout_sec)?;
         runtime::emit_updated(&app);
         Ok(res)
     })
@@ -858,10 +1099,20 @@ pub(crate) async fn doubao_media_continue_conversation(
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        if runtime::probe_gateway_health(cfg.gateway_port).is_none() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_none() {
             runtime::start_gateway(&app)?;
         }
-        let res = runtime::gateway_post_json(cfg.gateway_port, "/v1/doubao/continue", &payload, 210)?;
+        let is_video = payload.get("expect_video").and_then(Value::as_bool).unwrap_or(false);
+        let timeout_sec = if is_video {
+            payload
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .map(|ms| (ms / 1000).saturating_add(45).clamp(60, 900))
+                .unwrap_or(420)
+        } else {
+            210
+        };
+        let res = runtime::gateway_post_json(cfg.gateway_port, "/v1/doubao/continue", &payload, timeout_sec)?;
         runtime::emit_updated(&app);
         Ok(res)
     })
@@ -875,7 +1126,7 @@ pub(crate) async fn doubao_media_generate_audio(
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        if runtime::probe_gateway_health(cfg.gateway_port).is_none() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_none() {
             runtime::start_gateway(&app)?;
         }
         let res = runtime::gateway_post_json(cfg.gateway_port, "/v1/audio/generations", &payload, 210)?;
@@ -892,7 +1143,7 @@ pub(crate) async fn doubao_media_generate_voice(
 ) -> Result<Value, String> {
     blocking(move || {
         let cfg = store::load_config(&app)?;
-        if runtime::probe_gateway_health(cfg.gateway_port).is_none() {
+        if runtime::probe_gateway_health_fast(cfg.gateway_port).is_none() {
             runtime::start_gateway(&app)?;
         }
         let res = runtime::gateway_post_json(cfg.gateway_port, "/v1/audio/speech", &payload, 150)?;
@@ -920,8 +1171,10 @@ pub(crate) async fn doubao_media_read_logs(
     blocking(move || {
         let data_dir = store::data_dir(&app)?;
         let lim = limit.unwrap_or(100).clamp(10, 500);
+        let mut activity = runtime::list_activity_logs();
+        activity.truncate(lim);
         Ok(LogsResponse {
-            activity: runtime::list_activity_logs(),
+            activity,
             requests: store::read_request_logs(&data_dir, lim),
             boot: store::read_boot_logs(&data_dir, lim),
         })
@@ -1066,4 +1319,37 @@ pub(crate) async fn doubao_media_open_target(
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_get_alert() -> Result<alerts::DoubaoAlertState, String> {
+    Ok(alerts::current_state())
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_dismiss_alert(
+    app: AppHandle,
+    reason: Option<String>,
+) -> Result<alerts::DoubaoAlertState, String> {
+    let why = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual")
+        .to_string();
+    Ok(alerts::dismiss_active(&app, &why))
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_preview_alert_sound(
+    app: AppHandle,
+    alert_type: String,
+) -> Result<String, String> {
+    blocking(move || alerts::preview_sound(&app, &alert_type)).await
+}
+
+#[tauri::command]
+pub(crate) async fn doubao_media_stop_alert_sound(app: AppHandle) -> Result<(), String> {
+    alerts::stop_sound(&app);
+    Ok(())
 }

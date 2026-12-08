@@ -44,6 +44,12 @@
             :class="{ 'is-warning': autoLoginPendingCount > 0 }"
             :title="autoLoginPendingCount > 0 ? `${autoLoginPendingCount} 个账号等待邮箱验证码` : '自动登录运行中'"
           />
+          <span
+            v-else-if="tool.path === doubaoMediaPath && doubaoAnomalyCount > 0"
+            class="wishbox-nav__dot"
+            :class="doubaoAnomalySeverity === 'critical' || doubaoAnomalySeverity === 'error' ? 'is-danger' : 'is-warning'"
+            :title="doubaoAnomalySummary || `豆包媒体当前有 ${doubaoAnomalyCount} 项异常`"
+          />
         </RouterLink>
       </nav>
 
@@ -62,7 +68,47 @@
       </div>
     </aside>
 
-    <main class="wishbox-content"><RouterView /></main>
+    <main class="wishbox-content">
+      <section
+        v-if="activeDoubaoAlert"
+        class="wishbox-alert-banner"
+        :class="`is-${activeDoubaoAlert.severity}`"
+        role="alert"
+        aria-live="assertive"
+        data-testid="doubao-global-alert"
+      >
+        <span class="wishbox-alert-banner__icon" aria-hidden="true">
+          <ShieldAlert v-if="activeDoubaoAlert.severity === 'critical'" :size="18" />
+          <AlertTriangle v-else :size="18" />
+        </span>
+        <div class="wishbox-alert-banner__body">
+          <div class="wishbox-alert-banner__head">
+            <strong class="wishbox-alert-banner__title">{{ activeDoubaoAlert.title }}</strong>
+            <span class="wishbox-alert-banner__badge">
+              <Volume2 v-if="activeDoubaoAlert.soundPlaying" :size="12" aria-hidden="true" />
+              <VolumeX v-else :size="12" aria-hidden="true" />
+              {{ activeDoubaoAlert.soundPlaying ? activeDoubaoAlert.soundLabel : "提示音已静音" }}
+            </span>
+            <span v-if="activeDoubaoAlert.totalAnomalyCount > 1" class="wishbox-alert-banner__count">
+              共 {{ activeDoubaoAlert.totalAnomalyCount }} 项异常 · 仅播报最新
+            </span>
+          </div>
+          <p class="wishbox-alert-banner__msg">{{ activeDoubaoAlert.message }}</p>
+        </div>
+        <div class="wishbox-alert-banner__actions">
+          <VuiButton size="small" type="primary" @click="handleDoubaoAlertAction">
+            {{ doubaoAlertActionText }}
+          </VuiButton>
+          <VuiButton size="small" type="secondary" tone="neutral" @click="dismissDoubaoAlert">
+            <template #icon-before>
+              <X :size="13" aria-hidden="true" />
+            </template>
+            关闭警告
+          </VuiButton>
+        </div>
+      </section>
+      <RouterView />
+    </main>
   </div>
 </template>
 

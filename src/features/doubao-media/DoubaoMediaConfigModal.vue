@@ -14,20 +14,32 @@ import {
   VuiSwitch as Switch,
 } from "vueui";
 import { Message } from "../shared/account-controls";
+import { Volume2, VolumeX } from "@lucide/vue";
 import { computed, reactive, ref, watch } from "vue";
 import { useDoubaoMediaStore } from "../../stores/doubaoMedia";
+import type { DoubaoAlertType } from "../../types/doubaoMedia";
 import { extractErrorMessage } from "./format";
+
+const ALERT_SOUND_ITEMS: readonly { type: DoubaoAlertType; label: string }[] = [
+  { type: "verification_required", label: "二次验证" },
+  { type: "login_required", label: "登录失效" },
+  { type: "quota_exhausted", label: "额度耗尽" },
+  { type: "rate_limited", label: "频率限流" },
+  { type: "service_error", label: "离线异常" },
+];
 
 const props = defineProps<{ visible: boolean }>();
 const emit = defineEmits<{ "update:visible": [value: boolean] }>();
 
 const store = useDoubaoMediaStore();
 const saving = ref(false);
+const previewingType = ref<DoubaoAlertType | null>(null);
 
 const draft = reactive({
   gatewayPort: 8787,
   cdpPort: 9226,
   stopOnExit: true,
+  alertSoundEnabled: true,
   browserBin: "",
   nodeBin: "",
   pythonBin: "",
@@ -46,11 +58,19 @@ const browserOptions = computed(() => [
 watch(
   () => props.visible,
   (open) => {
-    if (!open || !store.state) return;
+    if (!open) {
+      if (previewingType.value) {
+        previewingType.value = null;
+        void store.stopAlertSound().catch(() => {});
+      }
+      return;
+    }
+    if (!store.state) return;
     const c = store.state.config;
     draft.gatewayPort = c.gatewayPort;
     draft.cdpPort = c.cdpPort;
     draft.stopOnExit = c.stopOnExit;
+    draft.alertSoundEnabled = c.alertSoundEnabled !== false;
     draft.browserBin = c.browserBin;
     draft.nodeBin = c.nodeBin;
     draft.pythonBin = c.pythonBin;
@@ -58,6 +78,22 @@ watch(
     draft.defaultProjectRoot = c.defaultProjectRoot;
   },
 );
+
+async function handlePreviewSound(type: DoubaoAlertType): Promise<void> {
+  try {
+    previewingType.value = type;
+    const label = await store.previewAlertSound(type);
+    Message.info(`试听：${label}`);
+  } catch (cause) {
+    previewingType.value = null;
+    Message.error(extractErrorMessage(cause));
+  }
+}
+
+async function handleStopSound(): Promise<void> {
+  previewingType.value = null;
+  await store.stopAlertSound().catch(() => {});
+}
 
 async function pickProjectDir(): Promise<void> {
   try {
@@ -75,6 +111,7 @@ async function handleSave(): Promise<void> {
       gatewayPort: draft.gatewayPort,
       cdpPort: draft.cdpPort,
       stopOnExit: draft.stopOnExit,
+      alertSoundEnabled: draft.alertSoundEnabled,
       browserBin: draft.browserBin,
       nodeBin: draft.nodeBin,
       pythonBin: draft.pythonBin,
@@ -151,6 +188,43 @@ async function handleSave(): Promise<void> {
             clearable
           />
         </FormItem>
+
+        <div class="dm-kv-row">
+          <div style="flex: 1; padding-right: 12px;">
+            <div style="font-size: 13px; color: var(--app-text);">异常警告提示音（按类型区分）</div>
+            <div class="dm-hint">
+              二次验证、登录失效、额度耗尽、限流或离线时循环播报对应 MCP 音效；仅保留最后一条提示音，打开随心百宝窗口或异常自动恢复后自动关闭。
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;">
+              <Button
+                v-for="item in ALERT_SOUND_ITEMS"
+                :key="item.type"
+                size="small"
+                variant="soft"
+                tone="neutral"
+                @click="handlePreviewSound(item.type)"
+              >
+                <template #icon-before>
+                  <Volume2 :size="12" aria-hidden="true" />
+                </template>
+                {{ item.label }}
+              </Button>
+              <Button
+                v-if="previewingType"
+                size="small"
+                variant="soft"
+                tone="neutral"
+                @click="handleStopSound"
+              >
+                <template #icon-before>
+                  <VolumeX :size="12" aria-hidden="true" />
+                </template>
+                停止
+              </Button>
+            </div>
+          </div>
+          <Switch v-model:checked="draft.alertSoundEnabled" aria-label="开启异常警告提示音" />
+        </div>
 
         <div class="dm-kv-row" style="border-bottom: 0;">
           <div>

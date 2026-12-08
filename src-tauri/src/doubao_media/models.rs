@@ -42,6 +42,9 @@ pub(crate) struct DoubaoMediaConfig {
     pub ark_image_model: String,
     /// 是否显式允许火山方舟云端生图（默认 false，强制走免费隔离豆包工位）。
     pub ark_image_enabled: bool,
+    /// 异常告警时是否循环播报 MCP 警告提示音（默认 true）。
+    #[serde(default = "default_true")]
+    pub alert_sound_enabled: bool,
 }
 
 impl Default for DoubaoMediaConfig {
@@ -60,6 +63,7 @@ impl Default for DoubaoMediaConfig {
             ark_audio_model: "doubao-seed-audio-1-5-261128".to_string(),
             ark_image_model: "doubao-seedream-5-5-261028".to_string(),
             ark_image_enabled: false,
+            alert_sound_enabled: true,
         }
     }
 }
@@ -132,6 +136,8 @@ pub(crate) struct WorkerStatus {
 pub(crate) struct GatewayStats {
     pub started_at: String,
     pub images_ok: u64,
+    #[serde(default)]
+    pub videos_ok: u64,
     pub audio_ok: u64,
     pub speech_ok: u64,
     pub errors: u64,
@@ -155,15 +161,21 @@ pub(crate) struct GatewayStatus {
     pub stats: GatewayStats,
 }
 
-/// 单条脱敏火山方舟密钥。
+/// 单条脱敏火山方舟密钥（绝不包含明文 API Key / SK）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArkKeyEntry {
     pub id: String,
     pub label: String,
     pub masked_key: String,
+    pub has_billing_creds: bool,
+    pub masked_access_key: String,
+    pub volc_region: String,
     pub enabled: bool,
+    pub auto_paused: bool,
+    pub auto_pause_reason: String,
     pub status: String,
+    pub healthy_now: bool,
     pub cooldown_remaining_sec: u64,
     pub success_count: u64,
     pub fail_count: u64,
@@ -171,6 +183,9 @@ pub(crate) struct ArkKeyEntry {
     pub last_used_at: String,
     pub last_error: String,
     pub last_http_status: u64,
+    pub manual_limits: Value,
+    pub model_quotas: Value,
+    pub quota_snapshot: Value,
     pub created_at: String,
 }
 
@@ -180,6 +195,8 @@ pub(crate) struct ArkKeyEntry {
 pub(crate) struct ArkPoolSummary {
     pub total: usize,
     pub enabled: usize,
+    pub manual_disabled: usize,
+    pub auto_paused: usize,
     pub healthy: usize,
     pub cooling_down: usize,
     pub exhausted: usize,
@@ -191,6 +208,8 @@ pub(crate) struct ArkPoolSummary {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ArkPoolState {
     pub strategy: String,
+    pub auto_refresh_interval_sec: u64,
+    pub last_quota_refresh_at: String,
     pub summary: ArkPoolSummary,
     pub keys: Vec<ArkKeyEntry>,
 }
@@ -255,10 +274,22 @@ pub(crate) struct DoubaoAccountRecord {
     pub profile_dir_name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub auto_paused: bool,
+    #[serde(default)]
+    pub auto_pause_reason: String,
     #[serde(default = "default_healthy")]
     pub status: String,
     #[serde(default)]
     pub cooldown_until: i64,
+    #[serde(default)]
+    pub daily_quota_limit: Option<u64>,
+    #[serde(default)]
+    pub daily_used_today: u64,
+    #[serde(default)]
+    pub daily_used_date: String,
+    #[serde(default)]
+    pub last_quota_checked_at: String,
     #[serde(default)]
     pub success_count: u64,
     #[serde(default)]
@@ -293,6 +324,10 @@ fn default_account_strategy() -> String {
     "round-robin".to_string()
 }
 
+fn default_refresh_interval_sec() -> u64 {
+    600
+}
+
 /// `doubao_accounts.json` 持久化根结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -307,8 +342,22 @@ pub(crate) struct DoubaoAccountPoolFile {
     pub last_rr_account_id: String,
     #[serde(default)]
     pub last_account_id: String,
+    #[serde(default = "default_refresh_interval_sec")]
+    pub auto_refresh_interval_sec: u64,
+    #[serde(default)]
+    pub last_quota_refresh_at: String,
     #[serde(default)]
     pub accounts: Vec<DoubaoAccountRecord>,
+}
+
+/// 豆包单账号每日参考生图额度快照。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoubaoDailyQuota {
+    pub limit: Option<u64>,
+    pub used_today: u64,
+    pub remaining: Option<u64>,
+    pub date: String,
 }
 
 /// 暴露给前端的单条豆包账号实时状态快照。
@@ -323,10 +372,14 @@ pub(crate) struct DoubaoAccountEntry {
     pub profile_dir: String,
     pub is_default: bool,
     pub enabled: bool,
+    pub auto_paused: bool,
+    pub auto_pause_reason: String,
     /// `healthy` | `rate_limited` | `exhausted` | `needs_verify` | `login_required` | `offline` | `error` | `disabled`
     pub status: String,
     pub healthy_now: bool,
     pub cooldown_remaining_sec: u64,
+    pub daily_quota: DoubaoDailyQuota,
+    pub last_quota_checked_at: String,
     pub running: bool,
     pub cdp_alive: bool,
     pub logged_in: Option<bool>,
@@ -354,6 +407,8 @@ pub(crate) struct DoubaoAccountEntry {
 pub(crate) struct DoubaoAccountPoolSummary {
     pub total: usize,
     pub enabled: usize,
+    pub manual_disabled: usize,
+    pub auto_paused: usize,
     pub online: usize,
     pub logged_in: usize,
     pub healthy: usize,
@@ -370,6 +425,8 @@ pub(crate) struct DoubaoAccountPoolSummary {
 pub(crate) struct DoubaoAccountPoolState {
     pub strategy: String,
     pub last_account_id: String,
+    pub auto_refresh_interval_sec: u64,
+    pub last_quota_refresh_at: String,
     pub summary: DoubaoAccountPoolSummary,
     pub accounts: Vec<DoubaoAccountEntry>,
 }
@@ -411,6 +468,7 @@ pub(crate) struct UpdateConfigInput {
     pub ark_audio_model: Option<String>,
     pub ark_image_model: Option<String>,
     pub ark_image_enabled: Option<bool>,
+    pub alert_sound_enabled: Option<bool>,
 }
 
 /// 更新语音控制台凭据请求（`None` 保持原值，空字符串清除）。

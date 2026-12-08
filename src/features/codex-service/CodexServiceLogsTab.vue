@@ -89,9 +89,11 @@ const statusOptions = [
 const protocolOptions = [
   { value: "all", label: "全部协议" },
   { value: "responses", label: "Responses" },
+  { value: "responses_compact", label: "Responses Compact" },
   { value: "chat_completions", label: "Chat Completions" },
   { value: "anthropic_messages", label: "Anthropic Messages" },
   { value: "image_generation", label: "图片生成" },
+  { value: "image_edit", label: "图片编辑" },
 ];
 
 const keyOptions = computed(() => [
@@ -112,7 +114,26 @@ function resolveRangeBounds(key: RangeKey): { startAt: number; endAt: number } {
   return { startAt: 0, endAt: now + 60_000 };
 }
 
+let statsSeq = 0;
+let refreshSeq = 0;
+let detailSeq = 0;
+
+/** 用户停留在历史页（page > 1）时仅静默刷新统计窗口，避免重查列表引起 offset 翻页漂移。 */
+async function refreshStatsOnly(): Promise<void> {
+  const seq = ++statsSeq;
+  try {
+    const { startAt, endAt } = resolveRangeBounds(rangeKey.value);
+    const stats = await store.queryStats(startAt, endAt);
+    if (seq !== statsSeq) return;
+    statsWindow.value = stats;
+  } catch {
+    // 后台自动刷新统计失败时静默忽略，避免打断历史页浏览
+  }
+}
+
 async function refreshAll(): Promise<void> {
+  const currentStatsSeq = ++statsSeq;
+  const currentRefreshSeq = ++refreshSeq;
   loading.value = true;
   try {
     const { startAt, endAt } = resolveRangeBounds(rangeKey.value);
@@ -129,25 +150,40 @@ async function refreshAll(): Promise<void> {
         apiKeyId: filters.apiKeyId === "all" ? null : filters.apiKeyId,
       }),
     ]);
-    statsWindow.value = stats;
-    logPage.value = logs;
+    if (currentStatsSeq === statsSeq) {
+      statsWindow.value = stats;
+    }
+    if (currentRefreshSeq === refreshSeq) {
+      logPage.value = logs;
+    }
   } catch (cause) {
-    Message.error(extractErrorMessage(cause));
+    if (currentRefreshSeq === refreshSeq) {
+      Message.error(extractErrorMessage(cause));
+    }
   } finally {
-    loading.value = false;
+    if (currentRefreshSeq === refreshSeq) {
+      loading.value = false;
+    }
   }
 }
 
 async function openDetail(row: ServiceRequestLog): Promise<void> {
+  const seq = ++detailSeq;
   detailVisible.value = true;
   detailLoading.value = true;
   activeDetail.value = null;
   try {
-    activeDetail.value = await store.getLogDetail(row.requestId);
+    const detail = await store.getLogDetail(row.id);
+    if (seq !== detailSeq || !detailVisible.value) return;
+    activeDetail.value = detail;
   } catch (cause) {
-    Message.error(extractErrorMessage(cause));
+    if (seq === detailSeq && detailVisible.value) {
+      Message.error(extractErrorMessage(cause));
+    }
   } finally {
-    detailLoading.value = false;
+    if (seq === detailSeq) {
+      detailLoading.value = false;
+    }
   }
 }
 
@@ -219,7 +255,9 @@ function shortProtocolLabel(proto: string): string {
   if (proto === "chat_completions") return "Chat";
   if (proto === "anthropic_messages") return "Anthropic";
   if (proto === "responses") return "Responses";
+  if (proto === "responses_compact") return "Compact";
   if (proto === "image_generation") return "Image";
+  if (proto === "image_edit") return "ImgEdit";
   return protocolLabel(proto);
 }
 
@@ -413,6 +451,10 @@ watch(rangeKey, () => {
 watch(
   () => store.state?.dailyStats.updatedAt,
   () => {
+    if (filters.page > 1) {
+      void refreshStatsOnly();
+      return;
+    }
     void refreshAll();
   },
 );
@@ -508,7 +550,7 @@ onMounted(() => {
         <div class="cs-log-filters">
           <Input
             v-model:value="filters.search"
-            placeholder="搜索请求 ID、账号、模型或错误信息"
+            placeholder="搜索请求 ID、会话/线程 ID、账号、模型或错误信息"
             clearable
             @keyup.enter="filters.page = 1; refreshAll()"
           >
@@ -522,7 +564,7 @@ onMounted(() => {
 
         <Empty v-if="!logPage.items.length" description="暂无匹配的请求日志" />
         <template v-else>
-          <Table :data="logPage.items" :pagination="false">
+          <Table :data="logPage.items" row-key="id" :pagination="false">
             <TableColumn title="时间" data-index="timestamp" :width="84">
               <template #cell="{ record }">
                 <div class="cs-cell-stack cs-cell-time" :title="formatDateTimeMs(Number(record.timestamp))">
@@ -652,7 +694,7 @@ onMounted(() => {
       <!-- 子页签 2：按账号统计 -->
       <template v-else-if="subTab === 'accounts'">
         <Empty v-if="!(statsWindow?.accounts.length)" description="该时间范围内暂无账号调用统计" />
-        <Table v-else :data="statsWindow?.accounts ?? []" :pagination="false">
+        <Table v-else :data="statsWindow?.accounts ?? []" row-key="accountId" :pagination="false">
           <TableColumn title="账号" data-index="alias">
             <template #cell="{ record }">
               <strong>{{ record.alias || record.email }}</strong>
@@ -685,7 +727,7 @@ onMounted(() => {
       <!-- 子页签 3：按模型统计 -->
       <template v-else-if="subTab === 'models'">
         <Empty v-if="!(statsWindow?.models.length)" description="该时间范围内暂无模型调用统计" />
-        <Table v-else :data="statsWindow?.models ?? []" :pagination="false">
+        <Table v-else :data="statsWindow?.models ?? []" row-key="modelId" :pagination="false">
           <TableColumn title="模型" data-index="modelId">
             <template #cell="{ record }"><code>{{ record.modelId }}</code></template>
           </TableColumn>
@@ -707,7 +749,7 @@ onMounted(() => {
       <!-- 子页签 4：按 Key 统计 -->
       <template v-else>
         <Empty v-if="!(statsWindow?.apiKeys.length)" description="该时间范围内暂无 Key 调用统计" />
-        <Table v-else :data="statsWindow?.apiKeys ?? []" :pagination="false">
+        <Table v-else :data="statsWindow?.apiKeys ?? []" row-key="apiKeyId" :pagination="false">
           <TableColumn title="客户端 Key" data-index="label">
             <template #cell="{ record }"><strong>{{ record.label }}</strong></template>
           </TableColumn>
@@ -758,12 +800,17 @@ onMounted(() => {
         </div>
 
         <div class="cs-kv-list">
-          <div class="cs-kv-row"><span>请求 ID</span><code>{{ activeDetail.log.requestId }}</code></div>
+          <div class="cs-kv-row"><span>记录 ID</span><code>#{{ activeDetail.log.id }}</code></div>
+          <div class="cs-kv-row"><span>请求 ID</span><code style="word-break: break-all;">{{ activeDetail.log.requestId }}</code></div>
+          <div v-if="activeDetail.log.clientRequestId" class="cs-kv-row"><span>客户端请求 ID</span><code style="word-break: break-all;">{{ activeDetail.log.clientRequestId }}</code></div>
+          <div v-if="activeDetail.log.sessionId" class="cs-kv-row"><span>会话 ID</span><code style="word-break: break-all;">{{ activeDetail.log.sessionId }}</code></div>
+          <div v-if="activeDetail.log.threadId" class="cs-kv-row"><span>线程 ID</span><code style="word-break: break-all;">{{ activeDetail.log.threadId }}</code></div>
           <div class="cs-kv-row"><span>时间</span><span>{{ formatDateTimeMs(activeDetail.log.timestamp) }}</span></div>
           <div class="cs-kv-row"><span>命中账号</span><span>{{ activeDetail.log.accountAlias }}（{{ activeDetail.log.accountEmail }}）</span></div>
           <div class="cs-kv-row"><span>客户端 Key</span><span>{{ activeDetail.log.apiKeyLabel }}</span></div>
           <div class="cs-kv-row"><span>模型路由</span><span>{{ activeDetail.log.requestedModel }} → {{ activeDetail.log.upstreamModel }}</span></div>
           <div class="cs-kv-row"><span>协议转换</span><span>{{ protocolLabel(activeDetail.log.clientProtocol) }} → {{ activeDetail.log.upstreamProtocol }}</span></div>
+          <div v-if="activeDetail.log.fallbackNote" class="cs-kv-row"><span>调度说明</span><span>{{ activeDetail.log.fallbackNote }}</span></div>
           <div v-if="activeDetail.log.errorMessage" class="cs-kv-row"><span>错误信息</span><span style="color: var(--app-danger);">{{ activeDetail.log.errorMessage }}</span></div>
         </div>
 
@@ -780,6 +827,7 @@ onMounted(() => {
           <pre class="cs-pre">{{ activeDetail.responsePayload }}</pre>
         </template>
       </div>
+      <div v-else class="cs-hint">未找到对应的请求日志记录</div>
     </Drawer>
   </div>
 </template>

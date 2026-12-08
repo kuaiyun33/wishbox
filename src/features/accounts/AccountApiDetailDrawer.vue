@@ -365,7 +365,11 @@ function goToCodexService(): void {
         {{ detail.paused ? "恢复 API 调度" : "暂停 API 调度" }}
       </Button>
       <Button
-        v-if="(detail?.health?.consecutiveFailures ?? 0) > 0 || (detail?.health?.cooldownRemainingMs ?? 0) > 0"
+        v-if="
+          (detail?.health?.consecutiveFailures ?? 0) > 0 ||
+          detail?.health?.schedulerReason === 'cooling' ||
+          detail?.health?.schedulerReason === 'account_cooling'
+        "
         :loading="saving"
         @click="recoverAccount"
       >

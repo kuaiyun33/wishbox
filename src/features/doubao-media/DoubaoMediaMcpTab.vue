@@ -36,6 +36,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Video,
   WandSparkles,
   Wrench,
 } from "@lucide/vue";
@@ -264,6 +265,7 @@ const toolCounts = computed(() => {
   const counts: Record<ToolFilter, number> = {
     all: MCP_TOOLS_CATALOG.length,
     image: 0,
+    video: 0,
     audio: 0,
     voice: 0,
     ops: 0,
@@ -294,6 +296,7 @@ function openToolDetail(tool: McpToolDoc): void {
 
 function toolIcon(category: McpToolCategory) {
   if (category === "image") return ImageIcon;
+  if (category === "video") return Video;
   if (category === "audio") return AudioLines;
   if (category === "voice") return Mic;
   return Wrench;
@@ -1010,6 +1013,14 @@ const smokeCommand = computed(() => buildMcpSmokeCommand(runtimePaths.value));
             <button
               type="button"
               class="dm-pill"
+              :class="{ 'is-active': toolCategory === 'video' }"
+              @click="toolCategory = 'video'"
+            >
+              视频生成 <span>{{ toolCounts.video }}</span>
+            </button>
+            <button
+              type="button"
+              class="dm-pill"
               :class="{ 'is-active': toolCategory === 'audio' }"
               @click="toolCategory = 'audio'"
             >
@@ -1123,7 +1134,7 @@ const smokeCommand = computed(() => buildMcpSmokeCommand(runtimePaths.value));
         <div v-else class="dm-empty-card">
           <span class="dm-empty-card__icon"><Search :size="18" /></span>
           <strong class="dm-empty-card__title">未找到匹配的 MCP 工具</strong>
-          <p class="dm-empty-card__desc">试试搜索 image、transparent、conversation、bgm、sfx、voice 或 health。</p>
+          <p class="dm-empty-card__desc">试试搜索 image、video、transparent、conversation、bgm、sfx、voice 或 health。</p>
           <div class="dm-empty-card__actions">
             <Button size="small" variant="soft" tone="neutral" @click="toolQuery = ''; toolCategory = 'all'">
               重置筛选
@@ -1136,7 +1147,7 @@ const smokeCommand = computed(() => buildMcpSmokeCommand(runtimePaths.value));
       <template v-else-if="subTab === 'tutorials'">
         <div class="dm-toolbar">
           <p class="dm-hint" style="margin: 0; flex: 1 1 260px;">
-            以下 6 套工作流覆盖从首次验活、透明底生图、多轮续接修图到循环 BGM、离线 SFX 与角色配音的完整生产链路，提示词框右上角可直接一键复制。
+            以下 {{ MCP_TUTORIALS.length }} 套工作流覆盖从首次验活、透明底生图、多轮续接修图、Seedance 原生视频生成到循环 BGM、离线 SFX 与角色配音的完整生产链路，提示词框右上角可直接一键复制。
           </p>
           <div class="dm-toolbar__group dm-toolbar__group--tight">
             <Button size="small" variant="soft" tone="neutral" @click="emit('openSessions')">
@@ -1192,7 +1203,7 @@ const smokeCommand = computed(() => buildMcpSmokeCommand(runtimePaths.value));
               <li v-for="tip in item.tips" :key="tip">{{ tip }}</li>
             </ul>
 
-            <div class="dm-tutorial-card__foot">
+            <div class="dm-tutorial-card__foot" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
               <button
                 type="button"
                 class="dm-collapse-trigger"
@@ -1202,6 +1213,32 @@ const smokeCommand = computed(() => buildMcpSmokeCommand(runtimePaths.value));
                 <ChevronRight v-else :size="13" />
                 <span>查看底层工具调用 JSON（<code>{{ item.toolName }}</code>）</span>
               </button>
+              <Button
+                v-if="['doubao_generate_image', 'doubao_generate_video', 'doubao_continue_conversation', 'doubao_generate_bgm', 'doubao_generate_sfx', 'doubao_generate_voice'].includes(item.toolName)"
+                size="small"
+                variant="soft"
+                tone="neutral"
+                @click="
+                  emit('openStudio', {
+                    mode:
+                      item.toolName === 'doubao_generate_video'
+                        ? 'video'
+                        : item.toolName === 'doubao_generate_bgm'
+                          ? 'audio'
+                          : item.toolName === 'doubao_generate_sfx'
+                            ? 'sfx'
+                            : item.toolName === 'doubao_generate_voice'
+                              ? 'voice'
+                              : 'image',
+                  })
+                "
+              >
+                <template #icon-before>
+                  <Video v-if="item.toolName === 'doubao_generate_video'" :size="12" />
+                  <WandSparkles v-else :size="12" />
+                </template>
+                在测试台体验
+              </Button>
             </div>
 
             <div v-if="expandedTutorialId === item.id" class="dm-code-wrap">
@@ -1240,7 +1277,7 @@ const smokeCommand = computed(() => buildMcpSmokeCommand(runtimePaths.value));
             <h3><Terminal :size="14" /> 终端 Stdio MCP 握手冒烟测试</h3>
           </div>
           <p class="dm-hint" style="margin: 0;">
-            无需启动客户端即可在 macOS 终端验证 MCP 是否正常工作：正常应返回 2 行 JSON-RPC 2.0 响应（<code>initialize</code> 与包含 10 个工具的 <code>tools/list</code>）。
+            无需启动客户端即可在 macOS 终端验证 MCP 是否正常工作：正常应返回 2 行 JSON-RPC 2.0 响应（<code>initialize</code> 与包含 {{ MCP_SERVER_META.toolCount }} 个工具的 <code>tools/list</code>）。
           </p>
           <div class="dm-code-wrap">
             <div class="dm-code-wrap__bar">
@@ -1362,7 +1399,7 @@ const smokeCommand = computed(() => buildMcpSmokeCommand(runtimePaths.value));
         <!-- 结构化错误码 -->
         <div class="dm-mcp-section">
           <div class="dm-mcp-section__head">
-            <h3><ShieldAlert :size="14" /> 生图结构化错误码与自愈策略</h3>
+            <h3><ShieldAlert :size="14" /> 生图 / 视频结构化错误码与自愈策略</h3>
             <span class="dm-hint">HTTP 网关返回 422，MCP 返回 <code>isError: true</code> 及完整 <code>conversationId</code></span>
           </div>
           <div class="dm-ref-list">

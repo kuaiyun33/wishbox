@@ -29,6 +29,7 @@ export const useModelPricingStore = defineStore("modelPricing", () => {
   const error = ref("");
 
   let listening = false;
+  let listenGeneration = 0;
   let unlistenUpdated: UnlistenFn | null = null;
   let inFlightLoad: Promise<ModelPricingListResult | null> | null = null;
 
@@ -37,12 +38,20 @@ export const useModelPricingStore = defineStore("modelPricing", () => {
   async function ensureEventListening(): Promise<void> {
     if (listening || !("__TAURI_INTERNALS__" in window)) return;
     listening = true;
+    const gen = ++listenGeneration;
     try {
-      unlistenUpdated = await listen("model-pricing://updated", () => {
+      const off = await listen("model-pricing://updated", () => {
         void load(true);
       });
+      if (!listening || gen !== listenGeneration) {
+        off();
+        return;
+      }
+      unlistenUpdated = off;
     } catch {
-      listening = false;
+      if (gen === listenGeneration) {
+        listening = false;
+      }
     }
   }
 
@@ -142,6 +151,7 @@ export const useModelPricingStore = defineStore("modelPricing", () => {
   }
 
   function disposeListener(): void {
+    listenGeneration += 1;
     if (unlistenUpdated) {
       unlistenUpdated();
       unlistenUpdated = null;

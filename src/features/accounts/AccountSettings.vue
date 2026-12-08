@@ -12,7 +12,7 @@ const settings = props.controller.store?.settings;
 /** 独立设置草稿，后台读回不覆盖未保存内容 */
 const draft = reactive({ codexHome: settings?.codexHome || "", enabled: settings?.probeProxy?.enabled || false, url: settings?.probeProxy?.url || "",
   backgroundTokenRefreshEnabled: settings?.backgroundTokenRefreshEnabled || false, backgroundTokenRefreshIntervalSecs: settings?.backgroundTokenRefreshIntervalSecs || 3600,
-  tokenRefreshThresholdSecs: settings?.tokenRefreshThresholdSecs || 0, autoProbeEnabled: settings?.autoProbeEnabled ?? true, autoProbeIntervalSecs: settings?.autoProbeIntervalSecs || 60 });
+  tokenRefreshThresholdSecs: settings?.tokenRefreshThresholdSecs || 0, autoProbeEnabled: settings?.autoProbeEnabled ?? true, autoProbeIntervalSecs: settings?.autoProbeIntervalSecs || 300 });
 
 async function scan(): Promise<void> {
   await props.controller.execute(async () => {

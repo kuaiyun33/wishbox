@@ -458,6 +458,8 @@ pub(crate) struct ServiceRequestLog {
     pub(crate) id: i64,
     pub(crate) timestamp: i64,
     pub(crate) request_id: String,
+    /// 客户端原始 `x-client-request-id` 请求头（仅作排障关联；部分客户端会在整个会话内复用同一值）。
+    pub(crate) client_request_id: Option<String>,
     pub(crate) account_id: String,
     pub(crate) account_alias: String,
     pub(crate) account_email: String,

@@ -552,6 +552,8 @@ pub fn run() {
                 doubao_media::commands::doubao_media_accounts_delete,
                 doubao_media::commands::doubao_media_accounts_strategy,
                 doubao_media::commands::doubao_media_accounts_reset,
+                doubao_media::commands::doubao_media_accounts_refresh,
+                doubao_media::commands::doubao_media_accounts_set_refresh,
                 doubao_media::commands::doubao_media_start_gateway,
                 doubao_media::commands::doubao_media_stop_gateway,
                 doubao_media::commands::doubao_media_restart_gateway,
@@ -569,11 +571,14 @@ pub fn run() {
                 doubao_media::commands::doubao_media_ark_keys_strategy,
                 doubao_media::commands::doubao_media_ark_keys_reset,
                 doubao_media::commands::doubao_media_ark_keys_test,
+                doubao_media::commands::doubao_media_ark_keys_query_quota,
+                doubao_media::commands::doubao_media_ark_keys_set_refresh,
                 doubao_media::commands::doubao_media_list_conversations,
                 doubao_media::commands::doubao_media_read_conversation,
                 doubao_media::commands::doubao_media_list_voices,
                 doubao_media::commands::doubao_media_list_sfx_presets,
                 doubao_media::commands::doubao_media_generate_image,
+                doubao_media::commands::doubao_media_generate_video,
                 doubao_media::commands::doubao_media_continue_conversation,
                 doubao_media::commands::doubao_media_generate_audio,
                 doubao_media::commands::doubao_media_generate_voice,
@@ -583,6 +588,10 @@ pub fn run() {
                 doubao_media::commands::doubao_media_install_mcp,
                 doubao_media::commands::doubao_media_uninstall_mcp,
                 doubao_media::commands::doubao_media_open_target,
+                doubao_media::commands::doubao_media_get_alert,
+                doubao_media::commands::doubao_media_dismiss_alert,
+                doubao_media::commands::doubao_media_preview_alert_sound,
+                doubao_media::commands::doubao_media_stop_alert_sound,
                 embedded_browser::commands::embedded_browser_list,
                 embedded_browser::commands::embedded_browser_open,
                 embedded_browser::commands::embedded_browser_show,
@@ -652,6 +661,7 @@ pub fn run() {
                 ..
             } = event
             {
+                doubao_media::alerts::on_app_opened(handle, "dock_reopen");
                 settings::on_reopen(handle, has_visible_windows);
             }
             #[cfg(not(target_os = "macos"))]

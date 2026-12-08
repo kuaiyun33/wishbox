@@ -4,7 +4,11 @@ use super::cdp_ws::{is_safe_loopback_cdp_ws, websocket_accept_key};
 use super::desktop_capsule::{build_cleanup_script, build_injection_script};
 use super::models::*;
 use super::protocol::*;
-use super::routing::compute_pool_quota_overview;
+use super::routing::{
+    FailureCooldownOptions, build_account_health_list, build_account_health_list_at,
+    clear_cooldown_after_quota_refresh, compute_pool_quota_overview, mark_account_failure_at,
+    recover_accounts, select_upstream_account_at,
+};
 use super::store::*;
 use crate::accounts::{
     AccountProfile, ApiProviderConfig, AuthSummary, DetectedLimit, QuotaRule, RouteHealth,
@@ -141,6 +145,7 @@ fn sqlite_logs_stats_and_capsule_live_metrics_work() {
             thread_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
             peer_ip: "127.0.0.1".to_string(),
             fallback_note: None,
+            client_request_id: Some("client_req_test_1".to_string()),
             request_payload: None,
             response_payload: None,
             attempts_json: None,
@@ -149,7 +154,15 @@ fn sqlite_logs_stats_and_capsule_live_metrics_work() {
     )
     .expect("insert log");
 
-    let page = query_request_logs_in_dir(dir.path(), &RequestLogQuery::default()).expect("query");
+    let page = query_request_logs_in_dir(
+        dir.path(),
+        &RequestLogQuery {
+            page: 1,
+            page_size: 20,
+            ..Default::default()
+        },
+    )
+    .expect("query");
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].request_id, "req_test_1");
 
@@ -887,4 +900,858 @@ fn upstream_client_pool_reuses_and_falls_back_to_http1_after_repeated_h2_failure
     let (_, key_after_2) = get_or_build_upstream_client(&acct, None, 10_000, 60_000).expect("c5");
     assert_ne!(key_after_2, key1);
     invalidate_upstream_client(&key_after_2, false);
+}
+
+#[test]
+fn network_and_request_scoped_errors_do_not_cool_account() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load collection");
+    let id = "cool-test-net-only";
+    col.account_ids = vec![id.to_string()];
+    let profiles = vec![mock_quota_profile(id, "plus", Some(80), Some(80), false)];
+    let t0 = 1_900_000_000_000_i64;
+
+    // 共享网络错误、流中断、400/404/422 请求级错误均不写入冷却
+    assert!(!mark_account_failure_at(
+        id,
+        None,
+        "network_error",
+        "connection reset",
+        false,
+        FailureCooldownOptions::default(),
+        t0,
+    ));
+    assert!(!mark_account_failure_at(
+        id,
+        Some(400),
+        "upstream_http_error",
+        "model is not supported",
+        false,
+        FailureCooldownOptions::default(),
+        t0,
+    ));
+    assert!(!mark_account_failure_at(
+        id,
+        Some(404),
+        "upstream_http_error",
+        "not found",
+        false,
+        FailureCooldownOptions::default(),
+        t0,
+    ));
+    assert!(!mark_account_failure_at(
+        id,
+        Some(422),
+        "upstream_http_error",
+        "invalid payload",
+        false,
+        FailureCooldownOptions::default(),
+        t0,
+    ));
+
+    let list = build_account_health_list_at(&col, &profiles, t0 + 100);
+    assert_eq!(list.len(), 1);
+    assert!(list[0].available);
+    assert_eq!(list[0].consecutive_failures, 0);
+    assert_eq!(list[0].cooldown_remaining_ms, 0);
+    assert_eq!(list[0].last_failure_status, None);
+}
+
+#[test]
+fn soft_cooldown_auto_expires_and_allows_soft_fallback_when_pool_has_no_healthy_account() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load collection");
+    let a = "cool-test-soft-a";
+    let b = "cool-test-soft-b";
+    let exhausted = "cool-test-soft-exhausted";
+    col.account_ids = vec![a.to_string(), b.to_string(), exhausted.to_string()];
+    let api_key = col.api_keys[0].clone();
+    let profiles = vec![
+        mock_quota_profile(a, "plus", None, Some(60), false),
+        mock_quota_profile(b, "plus", None, Some(50), false),
+        mock_quota_profile(exhausted, "plus", None, Some(0), false),
+    ];
+    let t0 = 1_900_001_000_000_i64;
+
+    // a 收到一次 502 -> 3s 软冷却；有健康号 b 时优先切到 b
+    assert!(mark_account_failure_at(
+        a,
+        Some(502),
+        "upstream_overloaded",
+        "bad gateway",
+        false,
+        FailureCooldownOptions::default(),
+        t0,
+    ));
+    let picked = select_upstream_account_at(
+        &col,
+        &api_key,
+        &profiles,
+        "gpt-6.2-sol",
+        None,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+        t0 + 1_000,
+    )
+    .expect("should pick healthy account b");
+    assert_eq!(picked.id, b);
+
+    // b 收到一次 401 -> 60s 软冷却；池中无健康号时 soft_fallback 应优先放行剩余冷却更短的 a（而不是返回 503）
+    assert!(mark_account_failure_at(
+        b,
+        Some(401),
+        "auth_error",
+        "unauthorized",
+        false,
+        FailureCooldownOptions::default(),
+        t0,
+    ));
+    let fallback = select_upstream_account_at(
+        &col,
+        &api_key,
+        &profiles,
+        "gpt-6.2-sol",
+        None,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+        t0 + 1_000,
+    )
+    .expect("soft_fallback should bypass soft cooldown");
+    assert_eq!(fallback.id, a);
+
+    // a 的 3s 冷却自然到期后，build_account_health_list_at 自动清理残留失败字段（含 last_failure_status）
+    let after_a_expiry = build_account_health_list_at(&col, &profiles, t0 + 3_500);
+    let ha = after_a_expiry.iter().find(|h| h.account_id == a).expect("ha");
+    assert!(ha.available);
+    assert_eq!(ha.consecutive_failures, 0);
+    assert_eq!(ha.cooldown_remaining_ms, 0);
+    assert_eq!(ha.last_failure_status, None);
+    assert_eq!(ha.last_failure_category, None);
+    assert_eq!(ha.last_failure_message, None);
+
+    // b 收到成功或 recover 后，last_failure_status 必须清空
+    recover_accounts(&[b.to_string()]);
+    let after_b_recover = build_account_health_list_at(&col, &profiles, t0 + 4_000);
+    let hb = after_b_recover.iter().find(|h| h.account_id == b).expect("hb");
+    assert!(hb.available);
+    assert_eq!(hb.last_failure_status, None);
+    assert_eq!(hb.consecutive_failures, 0);
+}
+
+#[test]
+fn confirmed_quota_cooldown_blocks_even_when_cooling_disabled_and_clears_after_fresh_probe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load collection");
+    let id = "cool-test-confirmed-quota";
+    col.account_ids = vec![id.to_string()];
+    col.disable_cooling = true;
+    let api_key = col.api_keys[0].clone();
+    let profiles = vec![mock_quota_profile(id, "plus", None, Some(40), false)];
+    let t0 = 1_900_002_000_000_i64;
+
+    assert!(mark_account_failure_at(
+        id,
+        Some(429),
+        "quota_exhausted",
+        "usage limit reached",
+        true,
+        FailureCooldownOptions {
+            retry_after_ms: Some(120_000),
+            confirmed_quota: true,
+            transient_rate_limit: false,
+        },
+        t0,
+    ));
+
+    // disable_cooling = true 也不能绕过确认额度耗尽的硬冷却
+    let err = select_upstream_account_at(
+        &col,
+        &api_key,
+        &profiles,
+        "gpt-6.2-sol",
+        None,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+        t0 + 5_000,
+    )
+    .expect_err("confirmed quota must block dispatch");
+    assert!(err.contains("quota_exhausted"), "unexpected error: {err}");
+
+    // 早于冷却写入时刻发起的旧探测快照不得误清新的 429 冷却
+    assert!(!clear_cooldown_after_quota_refresh(id, t0 - 100, true));
+    assert!(!clear_cooldown_after_quota_refresh(id, t0, true));
+
+    // 晚于冷却写入时刻发起的新探测确认有额度 -> 立即解除冷却
+    assert!(clear_cooldown_after_quota_refresh(id, t0 + 1_000, true));
+    let selected = select_upstream_account_at(
+        &col,
+        &api_key,
+        &profiles,
+        "gpt-6.2-sol",
+        None,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+        t0 + 5_000,
+    )
+    .expect("fresh probe should unlock confirmed quota cooldown");
+    assert_eq!(selected.id, id);
+}
+
+#[test]
+fn quota_window_auto_recovers_after_reset_at_and_ignores_additional_limits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load collection");
+    let reset_done = "cool-test-reset-done";
+    let reset_future = "cool-test-reset-future";
+    col.account_ids = vec![reset_done.to_string(), reset_future.to_string()];
+
+    let mut p_done = mock_quota_profile(reset_done, "plus", None, Some(0), false);
+    p_done.usage.detected_limits = vec![
+        DetectedLimit {
+            window: "1周".to_string(),
+            label: Some("1周".to_string()),
+            remaining_percent: Some(0),
+            reset_at: Some("2026-12-01T00:00:00+00:00".to_string()),
+            ..Default::default()
+        },
+        // 附加限额窗口（GPT reserve 0% 且未来重置）不得误伤主窗口判断
+        DetectedLimit {
+            window: "1周".to_string(),
+            label: Some("GPT reserve Weekly".to_string()),
+            remaining_percent: Some(0),
+            reset_at: Some("2099-01-01T00:00:00+00:00".to_string()),
+            ..Default::default()
+        },
+    ];
+
+    let mut p_future = mock_quota_profile(reset_future, "plus", None, Some(0), false);
+    p_future.usage.detected_limits = vec![DetectedLimit {
+        window: "1周".to_string(),
+        label: Some("1周".to_string()),
+        remaining_percent: Some(0),
+        reset_at: Some("2099-01-01T00:00:00+00:00".to_string()),
+        ..Default::default()
+    }];
+
+    let profiles = vec![p_done, p_future];
+    let overview = compute_pool_quota_overview(&col, &profiles);
+    assert_eq!(overview.total_accounts, 2);
+    assert_eq!(overview.available_accounts, 1);
+    // 未来重置的 0% 账号归入 cooling_accounts，不误计入 abnormal_accounts
+    assert_eq!(overview.cooling_accounts, 1);
+    assert_eq!(overview.abnormal_accounts, 0);
+
+    let health = build_account_health_list(&col, &profiles);
+    let h_done = health.iter().find(|h| h.account_id == reset_done).expect("h_done");
+    assert!(h_done.available);
+    let h_future = health.iter().find(|h| h.account_id == reset_future).expect("h_future");
+    assert!(!h_future.available);
+    assert_eq!(h_future.scheduler_reason.as_deref(), Some("quota_exhausted"));
+    assert!(h_future.cooldown_until.is_some());
+    assert!(h_future.cooldown_remaining_ms > 0);
+}
+
+#[test]
+fn classify_upstream_429_distinguishes_confirmed_quota_and_transient_rate_limit() {
+    use super::gateway::classify_upstream_failure_cooldown;
+
+    let now = 1_900_003_000_000_i64;
+    let quota_body = br#"{"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"You have hit your usage limit","resets_in_seconds":3600}}"#;
+    let quota_opts = classify_upstream_failure_cooldown(429, None, quota_body, now);
+    assert!(quota_opts.confirmed_quota);
+    assert!(!quota_opts.transient_rate_limit);
+    assert_eq!(quota_opts.retry_after_ms, Some(3_600_000));
+
+    let transient_body = br#"{"error":{"type":"rate_limit_exceeded","message":"Too many requests, try again in a moment"}}"#;
+    let transient_opts = classify_upstream_failure_cooldown(429, Some("2"), transient_body, now);
+    assert!(!transient_opts.confirmed_quota);
+    assert!(transient_opts.transient_rate_limit);
+    assert_eq!(transient_opts.retry_after_ms, Some(2_000));
+
+    let reset_at_sec = (now / 1000) + 90;
+    let reset_body = format!(r#"{{"error":{{"code":"insufficient_quota","resets_at":{reset_at_sec}}}}}"#);
+    let reset_opts = classify_upstream_failure_cooldown(429, None, reset_body.as_bytes(), now);
+    assert!(reset_opts.confirmed_quota);
+    assert_eq!(reset_opts.retry_after_ms, Some(90_000));
+}
+
+fn mock_log_record(
+    timestamp: i64,
+    request_id: &str,
+    client_request_id: Option<&str>,
+    success: bool,
+    http_status: Option<u16>,
+    error_category: &str,
+    error_message: &str,
+    fallback_note: Option<&str>,
+    response_payload: Option<&str>,
+) -> NewRequestLogRecord {
+    NewRequestLogRecord {
+        timestamp,
+        request_id: request_id.to_string(),
+        account_id: "acc_dup".to_string(),
+        account_alias: "测试号".to_string(),
+        account_email: "dup@example.com".to_string(),
+        api_key_id: "primary".to_string(),
+        api_key_label: "默认密钥".to_string(),
+        client_protocol: "responses".to_string(),
+        upstream_protocol: "codex_oauth_responses".to_string(),
+        model_id: "gpt-5.4".to_string(),
+        requested_model: "gpt-5.4".to_string(),
+        upstream_model: "gpt-5.4".to_string(),
+        request_kind: RequestKind::Text,
+        reasoning_effort: None,
+        success,
+        http_status,
+        error_category: error_category.to_string(),
+        error_message: error_message.to_string(),
+        latency_ms: 320,
+        first_response_ms: Some(80),
+        output_generation_ms: Some(240),
+        input_tokens: 100,
+        output_tokens: 20,
+        total_tokens: 120,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        estimated_cost_usd: 0.001,
+        session_id: Some("sess_search_alpha".to_string()),
+        thread_id: Some("thread_search_beta".to_string()),
+        peer_ip: "127.0.0.1".to_string(),
+        fallback_note: fallback_note.map(ToString::to_string),
+        client_request_id: client_request_id.map(ToString::to_string),
+        request_payload: Some("{\"input\":\"hi\"}".to_string()),
+        response_payload: response_payload.map(ToString::to_string),
+        attempts_json: None,
+    }
+}
+
+#[test]
+fn duplicate_request_id_details_are_isolated_by_primary_key_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = now_ms();
+    let shared_req_id = "legacy-shared-client-req-uuid";
+
+    // 模拟历史遗留库中多条请求共用同一个 request_id（早期失败行 + 中间故障转移行 + 最新成功行）
+    insert_request_log_in_dir(
+        dir.path(),
+        mock_log_record(
+            now - 3_000,
+            shared_req_id,
+            Some("cli_trace_gamma"),
+            false,
+            Some(502),
+            "http_502",
+            "upstream bad gateway",
+            None,
+            Some("{\"error\":\"bad gateway\"}"),
+        ),
+        30,
+    )
+    .expect("insert failed row");
+    insert_request_log_in_dir(
+        dir.path(),
+        mock_log_record(
+            now - 2_000,
+            shared_req_id,
+            Some("cli_trace_gamma"),
+            true,
+            Some(200),
+            "",
+            "",
+            Some("故障转移（第 2 次尝试）"),
+            Some("{\"ok\":\"failover\"}"),
+        ),
+        30,
+    )
+    .expect("insert failover row");
+    insert_request_log_in_dir(
+        dir.path(),
+        mock_log_record(
+            now - 1_000,
+            shared_req_id,
+            Some("cli_trace_gamma"),
+            true,
+            Some(200),
+            "",
+            "",
+            None,
+            Some("{\"ok\":\"latest\"}"),
+        ),
+        30,
+    )
+    .expect("insert latest row");
+
+    let page = query_request_logs_in_dir(
+        dir.path(),
+        &RequestLogQuery {
+            page: 1,
+            page_size: 20,
+            ..Default::default()
+        },
+    )
+    .expect("query");
+    assert_eq!(page.total, 3);
+    // 倒序返回：[0] 最新成功、[1] 故障转移、[2] 早期失败
+    let latest_row = &page.items[0];
+    let failover_row = &page.items[1];
+    let failed_row = &page.items[2];
+    assert_ne!(failed_row.id, latest_row.id);
+
+    let failed_detail = get_request_detail_by_id_in_dir(dir.path(), failed_row.id)
+        .expect("detail failed")
+        .expect("some failed");
+    assert_eq!(failed_detail.log.id, failed_row.id);
+    assert!(!failed_detail.log.success);
+    assert_eq!(failed_detail.log.error_category, "http_502");
+    assert_eq!(failed_detail.log.error_message, "upstream bad gateway");
+    assert_eq!(
+        failed_detail.response_payload.as_deref(),
+        Some("{\"error\":\"bad gateway\"}")
+    );
+    assert_eq!(
+        failed_detail.log.client_request_id.as_deref(),
+        Some("cli_trace_gamma")
+    );
+
+    let failover_detail = get_request_detail_by_id_in_dir(dir.path(), failover_row.id)
+        .expect("detail failover")
+        .expect("some failover");
+    assert_eq!(
+        failover_detail.log.fallback_note.as_deref(),
+        Some("故障转移（第 2 次尝试）")
+    );
+    assert_eq!(
+        failover_detail.response_payload.as_deref(),
+        Some("{\"ok\":\"failover\"}")
+    );
+
+    let latest_detail = get_request_detail_by_id_in_dir(dir.path(), latest_row.id)
+        .expect("detail latest")
+        .expect("some latest");
+    assert!(latest_detail.log.success);
+    assert_eq!(
+        latest_detail.response_payload.as_deref(),
+        Some("{\"ok\":\"latest\"}")
+    );
+
+    // 兜底按 request_id 查询保持向后兼容（返回最新一条）
+    let fallback_by_req_id = get_request_detail_in_dir(dir.path(), shared_req_id)
+        .expect("detail by req id")
+        .expect("some by req id");
+    assert_eq!(fallback_by_req_id.log.id, latest_row.id);
+
+    // 关键词搜索支持 session_id、thread_id、client_request_id
+    for keyword in ["sess_search_alpha", "thread_search_beta", "cli_trace_gamma"] {
+        let found = query_request_logs_in_dir(
+            dir.path(),
+            &RequestLogQuery {
+                search: Some(keyword.to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("search query");
+        assert_eq!(found.total, 3, "keyword {keyword} should match all 3 logs");
+    }
+}
+
+#[test]
+fn legacy_request_logs_table_migrates_client_request_id_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("codex_service_logs.sqlite");
+    let now = now_ms();
+
+    // 手动创建不含 client_request_id 列的旧版 request_logs 表并写入一条历史数据
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open legacy db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                request_id TEXT NOT NULL,
+                account_id TEXT NOT NULL DEFAULT '',
+                account_alias TEXT NOT NULL DEFAULT '',
+                account_email TEXT NOT NULL DEFAULT '',
+                api_key_id TEXT NOT NULL DEFAULT '',
+                api_key_label TEXT NOT NULL DEFAULT '',
+                client_protocol TEXT NOT NULL DEFAULT 'responses',
+                upstream_protocol TEXT NOT NULL DEFAULT 'responses',
+                model_id TEXT NOT NULL DEFAULT '',
+                requested_model TEXT NOT NULL DEFAULT '',
+                upstream_model TEXT NOT NULL DEFAULT '',
+                request_kind TEXT NOT NULL DEFAULT 'text',
+                reasoning_effort TEXT,
+                success INTEGER NOT NULL DEFAULT 0,
+                http_status INTEGER,
+                error_category TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                first_response_ms INTEGER,
+                output_generation_ms INTEGER,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                session_id TEXT,
+                thread_id TEXT,
+                peer_ip TEXT NOT NULL DEFAULT '127.0.0.1',
+                fallback_note TEXT,
+                request_payload TEXT,
+                response_payload TEXT,
+                attempts_json TEXT
+            );
+            "#,
+        )
+        .expect("create legacy table");
+        conn.execute(
+            "INSERT INTO request_logs (timestamp, request_id, success, http_status, error_message) VALUES (?1, ?2, 1, 200, '')",
+            rusqlite::params![now - 5_000, "legacy_req_001"],
+        )
+        .expect("insert legacy row");
+    }
+
+    // 首次查询应自动补齐 client_request_id 列且无损读取旧行
+    let page = query_request_logs_in_dir(dir.path(), &RequestLogQuery::default())
+        .expect("query after migrate");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].request_id, "legacy_req_001");
+    assert_eq!(page.items[0].client_request_id, None);
+
+    // 迁移后可正常写入并检索 client_request_id
+    insert_request_log_in_dir(
+        dir.path(),
+        mock_log_record(
+            now,
+            "req_new_unique_002",
+            Some("client_hdr_migrated"),
+            true,
+            Some(200),
+            "",
+            "",
+            None,
+            None,
+        ),
+        30,
+    )
+    .expect("insert migrated row");
+    let matched = query_request_logs_in_dir(
+        dir.path(),
+        &RequestLogQuery {
+            search: Some("client_hdr_migrated".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("search migrated row");
+    assert_eq!(matched.total, 1);
+    assert_eq!(matched.items[0].request_id, "req_new_unique_002");
+    assert_eq!(
+        matched.items[0].client_request_id.as_deref(),
+        Some("client_hdr_migrated")
+    );
+
+    // 校验物理表结构确实包含 client_request_id 列
+    let conn = rusqlite::Connection::open(&db_path).expect("reopen db");
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(request_logs)")
+        .expect("pragma");
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query cols")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(cols.iter().any(|c| c == "client_request_id"));
+}
+
+#[test]
+fn observed_response_reader_distinguishes_client_abort_from_completed_stream() {
+    use super::gateway::{ClientProtocol, ObservedResponseReader};
+    use super::routing::acquire_connection;
+    use std::io::Read;
+
+    /// 每次 read 仅吐出预置切片中的一块，便于模拟在到达 EOF 前客户端提前 drop。
+    struct ChunkedReader {
+        chunks: Vec<Vec<u8>>,
+        index: usize,
+    }
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.index >= self.chunks.len() {
+                return Ok(0);
+            }
+            let data = &self.chunks[self.index];
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            if n == data.len() {
+                self.index += 1;
+            } else {
+                self.chunks[self.index].drain(..n);
+            }
+            Ok(n)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load col");
+    let api_key = col.api_keys[0].clone();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+
+    let acc_abort = format!("obs_abort_{suffix}");
+    let acc_done_usage = format!("obs_done_usage_{suffix}");
+    let acc_done_marker = format!("obs_done_marker_{suffix}");
+    let acc_eof = format!("obs_eof_{suffix}");
+    let acc_http_err = format!("obs_http_err_{suffix}");
+    col.account_ids = vec![
+        acc_abort.clone(),
+        acc_done_usage.clone(),
+        acc_done_marker.clone(),
+        acc_eof.clone(),
+        acc_http_err.clone(),
+    ];
+    let profiles = vec![
+        mock_quota_profile(&acc_abort, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_done_usage, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_done_marker, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_eof, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_http_err, "plus", Some(90), Some(90), false),
+    ];
+
+    // 1. 仅读取部分 delta、未达 EOF 且无完成事件/token 即被 drop -> client_aborted，既不记成功也不冷却账号
+    {
+        let mut reader = ObservedResponseReader::new_for_test(
+            Box::new(ChunkedReader {
+                chunks: vec![
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\n".to_vec(),
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n".to_vec(),
+                ],
+                index: 0,
+            }),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key.clone(),
+            profiles[0].clone(),
+            acquire_connection(&acc_abort, false),
+            ClientProtocol::Responses,
+            "req_case_abort".to_string(),
+            Some("cli_abort_hdr".to_string()),
+            200,
+            None,
+        );
+        let mut buf = [0u8; 4096];
+        let n = reader.read(&mut buf).expect("read first chunk");
+        assert!(n > 0);
+        // 故意不继续读到 Ok(0)，模拟客户端提前断开连接
+    }
+
+    // 2. 未达 EOF，但已观测到 response.completed 与有效 token 用量后被 drop -> 判为正常成功
+    {
+        let mut reader = ObservedResponseReader::new_for_test(
+            Box::new(ChunkedReader {
+                chunks: vec![
+                    b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120}}}\n\n".to_vec(),
+                    b": trailing keepalive\n\n".to_vec(),
+                ],
+                index: 0,
+            }),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key.clone(),
+            profiles[1].clone(),
+            acquire_connection(&acc_done_usage, false),
+            ClientProtocol::Responses,
+            "req_case_completed_usage".to_string(),
+            None,
+            200,
+            None,
+        );
+        let mut buf = [0u8; 4096];
+        let _ = reader.read(&mut buf).expect("read completed chunk");
+    }
+
+    // 3. 未达 EOF、无 token，但已观测到 data: [DONE] 后被 drop -> 判为正常成功
+    {
+        let mut reader = ObservedResponseReader::new_for_test(
+            Box::new(ChunkedReader {
+                chunks: vec![b"data: [DONE]\n\n".to_vec(), b"\n".to_vec()],
+                index: 0,
+            }),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key.clone(),
+            profiles[2].clone(),
+            acquire_connection(&acc_done_marker, false),
+            ClientProtocol::ChatCompletions,
+            "req_case_done_marker".to_string(),
+            None,
+            200,
+            None,
+        );
+        let mut buf = [0u8; 4096];
+        let _ = reader.read(&mut buf).expect("read done marker");
+    }
+
+    // 4. 正常读到 Ok(0) EOF（即使无 usage/完成事件）-> 判为正常成功
+    {
+        let mut reader = ObservedResponseReader::new_for_test(
+            Box::new(ChunkedReader {
+                chunks: vec![
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n".to_vec(),
+                ],
+                index: 0,
+            }),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key.clone(),
+            profiles[3].clone(),
+            acquire_connection(&acc_eof, false),
+            ClientProtocol::Responses,
+            "req_case_eof".to_string(),
+            None,
+            200,
+            None,
+        );
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("read to eof");
+    }
+
+    // 5. HTTP 502 错误响应未读到 EOF 就被 drop -> 保持 http_502，不被 client_aborted 覆盖
+    {
+        let _reader = ObservedResponseReader::new_for_test(
+            Box::new(ChunkedReader {
+                chunks: vec![b"{\"error\":\"bad gateway\"}".to_vec()],
+                index: 0,
+            }),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key,
+            profiles[4].clone(),
+            acquire_connection(&acc_http_err, false),
+            ClientProtocol::Responses,
+            "req_case_http_502".to_string(),
+            None,
+            502,
+            Some("上游返回 502".to_string()),
+        );
+    }
+
+    let abort_log = get_request_detail_in_dir(dir.path(), "req_case_abort")
+        .expect("query abort")
+        .expect("abort row")
+        .log;
+    assert!(!abort_log.success);
+    assert_eq!(abort_log.error_category, "client_aborted");
+    assert_eq!(abort_log.error_message, "客户端提前断开连接，响应流未完成");
+    assert_eq!(abort_log.client_request_id.as_deref(), Some("cli_abort_hdr"));
+
+    let done_usage_log = get_request_detail_in_dir(dir.path(), "req_case_completed_usage")
+        .expect("query done usage")
+        .expect("done usage row")
+        .log;
+    assert!(done_usage_log.success);
+    assert!(done_usage_log.error_category.is_empty());
+    assert_eq!(done_usage_log.total_tokens, 120);
+
+    let done_marker_log = get_request_detail_in_dir(dir.path(), "req_case_done_marker")
+        .expect("query done marker")
+        .expect("done marker row")
+        .log;
+    assert!(done_marker_log.success);
+    assert!(done_marker_log.error_category.is_empty());
+
+    let eof_log = get_request_detail_in_dir(dir.path(), "req_case_eof")
+        .expect("query eof")
+        .expect("eof row")
+        .log;
+    assert!(eof_log.success);
+    assert!(eof_log.error_category.is_empty());
+
+    let http_err_log = get_request_detail_in_dir(dir.path(), "req_case_http_502")
+        .expect("query 502")
+        .expect("502 row")
+        .log;
+    assert!(!http_err_log.success);
+    assert_eq!(http_err_log.error_category, "http_502");
+    assert_eq!(http_err_log.error_message, "上游返回 502");
+
+    // 校验账号健康状态：client_aborted 既不 mark_account_success，也不冷却/惩罚账号
+    let health = build_account_health_list(&col, &profiles);
+    let h_abort = health
+        .iter()
+        .find(|h| h.account_id == acc_abort)
+        .expect("abort health");
+    assert!(h_abort.available);
+    assert_eq!(h_abort.last_success_at, None);
+    assert_eq!(h_abort.consecutive_failures, 0);
+    assert_eq!(h_abort.cooldown_remaining_ms, 0);
+
+    let h_done = health
+        .iter()
+        .find(|h| h.account_id == acc_done_usage)
+        .expect("done health");
+    assert!(h_done.last_success_at.is_some());
+}
+
+#[test]
+fn proxy_failure_respects_request_payload_logging_flag() {
+    use super::gateway::{ClientProtocol, ProxyFailure, build_proxy_failure_log_record};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let col = load_collection_in_dir(dir.path()).expect("load col");
+    let api_key = &col.api_keys[0];
+    let raw_body = br#"{"model":"gpt-5.4","input":"sensitive prompt"}"#;
+    let make_failure = || ProxyFailure {
+        status: 503,
+        category: "no_available_account".to_string(),
+        message: "没有可用的上游账号".to_string(),
+        account_id: String::new(),
+        account_alias: String::new(),
+        account_email: String::new(),
+        requested_model: "gpt-5.4".to_string(),
+        upstream_model: "gpt-5.4".to_string(),
+        session_id: Some("sess_fail".to_string()),
+        thread_id: Some("thread_fail".to_string()),
+        attempts_json: None,
+    };
+
+    let disabled = build_proxy_failure_log_record(
+        now_ms(),
+        "req_fail_off".to_string(),
+        Some("cli_fail_hdr".to_string()),
+        api_key,
+        ClientProtocol::Responses,
+        "127.0.0.1".to_string(),
+        12,
+        false,
+        raw_body,
+        make_failure(),
+    );
+    assert!(!disabled.success);
+    assert_eq!(disabled.error_message, "没有可用的上游账号");
+    assert_eq!(disabled.client_request_id.as_deref(), Some("cli_fail_hdr"));
+    assert_eq!(disabled.request_payload, None);
+    assert_eq!(disabled.response_payload, None);
+
+    let enabled = build_proxy_failure_log_record(
+        now_ms(),
+        "req_fail_on".to_string(),
+        Some("cli_fail_hdr".to_string()),
+        api_key,
+        ClientProtocol::Responses,
+        "127.0.0.1".to_string(),
+        12,
+        true,
+        raw_body,
+        make_failure(),
+    );
+    assert_eq!(enabled.error_message, "没有可用的上游账号");
+    assert_eq!(
+        enabled.request_payload.as_deref(),
+        Some("{\"model\":\"gpt-5.4\",\"input\":\"sensitive prompt\"}")
+    );
+    assert_eq!(enabled.response_payload.as_deref(), Some("没有可用的上游账号"));
 }

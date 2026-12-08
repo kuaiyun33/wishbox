@@ -32,7 +32,7 @@ import { codexServicePath } from "../registry";
 import { useCodexServiceStore } from "../../stores/codexService";
 import type { AccountSpeedTier } from "../../types/codexService";
 import type { AccountsController } from "./useAccounts";
-import { isCooling, profileNeedsReauthorization } from "./profile-format";
+import { profileNeedsReauthorization } from "./profile-format";
 import { extractErrorMessage, maskSecretKey } from "../codex-service/format";
 import {
   apiServiceStatusLabel,
@@ -139,18 +139,19 @@ const quotaHiddenCount = computed(() =>
 );
 
 const healthSummary = computed(() => {
-  void props.controller.now;
   return summarizeApiServicePoolHealth(
     allProfiles.value,
     memberIds.value,
     state.value?.accountHealth ?? [],
     pausedIds.value,
+    props.controller.now,
   );
 });
 
 const healthTooltip = computed(() => {
   const s = healthSummary.value;
-  return `可用 ${s.available}/${s.total}，异常 ${s.abnormal}，冷却 ${s.cooldown}，已暂停 ${s.paused}，缺失 ${s.missing}，鉴权 ${s.authError}，额度 ${s.quotaLimited}`;
+  const quotaNote = s.quotaLimited > 0 ? `（含额度冷却 ${s.quotaLimited}）` : "";
+  return `可用 ${s.available}/${s.total}，异常 ${s.abnormal}，冷却 ${s.cooldown}${quotaNote}，已暂停 ${s.paused}，缺失 ${s.missing}，鉴权 ${s.authError}`;
 });
 
 const lastErrorSummary = computed(() => {
@@ -236,7 +237,8 @@ async function handleRefreshPoolQuota(): Promise<void> {
   const targets = memberIds.value
     .map((id) => profileMap.get(id))
     .filter((p): p is NonNullable<typeof p> =>
-      Boolean(p && p.enabled && !p.apiConfig && !isCooling(p) && !profileNeedsReauthorization(p)),
+      // 手动刷新配额不跳过冷却中的账号，探测确认有额度后后端会自动解除冷却
+      Boolean(p && p.enabled && !p.apiConfig && !profileNeedsReauthorization(p)),
     );
 
   if (!targets.length) {

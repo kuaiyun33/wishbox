@@ -1,6 +1,6 @@
-/** 豆包媒体网关 MCP 协议元数据、11 个标准工具完整文档、实战教程与多客户端配置片段生成器。 */
+/** 豆包媒体网关 MCP 协议元数据、12 个标准工具完整文档、实战教程与多客户端配置片段生成器。 */
 
-export type McpToolCategory = "image" | "audio" | "voice" | "ops";
+export type McpToolCategory = "image" | "video" | "audio" | "voice" | "ops";
 export type McpTone = "blue" | "teal" | "purple" | "rose" | "amber" | "green";
 export type McpSnippetFormat = "json" | "toml" | "vscode" | "claude-cli";
 export type AgentInstallTarget =
@@ -110,13 +110,13 @@ export interface FaqItemDoc {
 /** 与 `src-tauri/resources/doubao-media/mcp_server.mjs` 对齐的服务端协议信息。 */
 export const MCP_SERVER_META = {
   name: "doubao-media-gateway",
-  version: "2.3.0",
+  version: "2.4.0",
   transport: "stdio",
   protocol: "JSON-RPC 2.0",
   defaultProtocolVersion: "2025-03-26",
   defaultGatewayPort: 27613,
   defaultCdpPort: 9226,
-  toolCount: 11,
+  toolCount: 12,
   backupSuffix: ".wishbox.backup",
 } as const;
 
@@ -144,7 +144,7 @@ export const MCP_CLIENT_GUIDES: Record<string, McpClientGuideMeta> = {
     format: "json",
     formatLabel: "JSON · mcpServers",
     reloadHint: "使用 ⌘Q 完全退出 Claude Desktop 后重新打开",
-    note: "安装后在输入框工具菜单中可看到 11 个 doubao_* 工具。",
+    note: "安装后在输入框工具菜单中可看到 12 个 doubao_* 工具。",
   },
   cursor: {
     format: "json",
@@ -278,12 +278,17 @@ curl -X POST ${p.baseUrl}/v1/images/generations \\
   -H "Content-Type: application/json" \\
   -d '{"prompt":"可爱微缩盲盒公仔，纯透明背景","ratio":"3:4","transparent":true}'
 
-# 2. 本地零依赖 SFX 音效
+# 2. 免费无水印视频生成（Seedance 2.0 Mini / Fast）
+curl -X POST ${p.baseUrl}/v1/videos/generations \\
+  -H "Content-Type: application/json" \\
+  -d '{"prompt":"秋叶在微风中缓缓飘落平静水面，激起柔和涟漪，电影质感","model":"seedance-2.0-mini","ratio":"16:9","duration_seconds":5}'
+
+# 3. 本地零依赖 SFX 音效
 curl -X POST ${p.baseUrl}/v1/audio/generations \\
   -H "Content-Type: application/json" \\
   -d '{"provider":"local-sfx","preset":"box_open_pop","output_format":"wav"}'
 
-# 3. 角色语音合成（优先 TTS 2.0/3.0，自动回退方舟 speaker://）
+# 4. 角色语音合成（优先 TTS 2.0/3.0，自动回退方舟 speaker://）
 curl -X POST ${p.baseUrl}/v1/audio/speech \\
   -H "Content-Type: application/json" \\
   -d '{"input":"欢迎来到随心百宝！","voice":"atelier_host","output_format":"wav"}'`;
@@ -298,6 +303,7 @@ export function buildCliSnippet(input: McpRuntimePaths = {}): string {
   return `export DOUBAO_MEDIA_DATA_DIR="${dataDir}"
 "${node}" "${cli}" health
 "${node}" "${cli}" image --prompt "一只可颂柴犬盲盒，透明背景" --ratio 1:1 --transparent
+"${node}" "${cli}" video --prompt "秋叶缓缓飘落水面激起涟漪，电影质感" --model seedance-2.0-mini --ratio 16:9 --duration 5 --out /tmp/leaf.mp4
 "${node}" "${cli}" sfx --preset rarity_secret --provider local-sfx --out /tmp/ssr.wav
 "${node}" "${cli}" voices`;
 }
@@ -467,7 +473,7 @@ export function buildAgentAutoInstallPrompt(
 
   lines.push(
     "5. **校验写入结果与语法合法性**：重新解析目标配置文件，确认 `command`、`args[0]` 与 `env.DOUBAO_MEDIA_DATA_DIR` 完全匹配且无语法错误。",
-    "6. **执行 Stdio MCP 握手冒烟测试**（零扣费，验证服务能正常启动并返回全部 11 个 `doubao_*` 工具）：",
+    "6. **执行 Stdio MCP 握手冒烟测试**（零扣费，验证服务能正常启动并返回全部 12 个 `doubao_*` 工具）：",
     "```bash",
     smokeCmd,
     "```",
@@ -498,14 +504,15 @@ export function buildAgentAutoInstallPrompt(
 /** 可直接粘贴到 CLAUDE.md / AGENTS.md / Cursor Rules 的 Agent 协作规范片段。 */
 export const AGENT_RULES_SNIPPET = `## 豆包媒体 MCP 使用规范（doubao-media）
 - 首次生成素材前先调用 \`doubao_media_health\` 检查工位登录态与密钥池；若服务离线，调用 \`doubao_service_control\`（\`action: "start-all"\`）静默拉起。
-- 调用生图、BGM、SFX、配音工具时，**始终传入绝对 \`output_path\`**（或 \`workspace_root\` + 相对 \`output_path\`），确保产物直接落盘到当前项目目录。
+- 调用生图、视频、BGM、SFX、配音工具时，**始终传入绝对 \`output_path\`**（或 \`workspace_root\` + 相对 \`output_path\`），确保产物直接落盘到当前项目目录。
 - 生成图标、贴图、立绘、Logo 等需要抠图的素材时，显式传入 \`transparent: true\`（或 \`background: "transparent"\`）。
-- 每次调用 \`doubao_generate_image\` 后记录返回的 \`conversationId\`；后续改色、微调细节或延展同系列画风时，优先使用 \`doubao_continue_conversation\` 续接同一会话（多账号池会自动强绑定路由回原创建账号，不跨号串话）。
+- 生成视频时调用 \`doubao_generate_video\`：免费账号优先选 \`seedance-2.0-mini\`（日常）或 \`seedance-2.0-fast\`（快速），支持 \`4–15\` 秒时长与参考图垫图；默认 \`auto_confirm: true\` 自动确认豆包参数确认步并优先下载无水印 MP4。
+- 每次调用 \`doubao_generate_image\` 或 \`doubao_generate_video\` 后记录返回的 \`conversationId\`；后续改色、微调细节、延展画风或视频续接（\`expect_video: true\`）时，优先使用 \`doubao_continue_conversation\` 续接同一会话（多账号池会自动强绑定路由回原创建账号，不跨号串话）。
 - 若返回 \`VERIFICATION_REQUIRED\`，请停止重试并提示用户在随心百宝对应账号的前台窗口手动完成人机验证后再继续（切勿绕过验证）。
 - 短促清脆的 UI/按钮/反馈音效优先使用 \`doubao_generate_sfx\` 的 \`provider: "local-sfx"\`（离线毫秒级零成本）；拟真 Foley 音效与循环 BGM 走方舟 \`ark\` 通道。
 - 配音前先调用 \`doubao_list_voices\` 挑选合适的 14 套官方角色预设，并配合 \`emotion\` 参数描述表演语气。`;
 
-/** 11 个标准 MCP Tools 完整中文文档（与 `mcp_server.mjs` TOOLS 列表保持 1:1 对齐）。 */
+/** 12 个标准 MCP Tools 完整中文文档（与 `mcp_server.mjs` TOOLS 列表保持 1:1 对齐）。 */
 export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
   {
     name: "doubao_media_health",
@@ -643,6 +650,126 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
     ],
   },
   {
+    name: "doubao_generate_video",
+    title: "Seedance 视频生成",
+    category: "video",
+    categoryLabel: "视频生成",
+    tone: "teal",
+    channelLabel: "隔离工位 CDP",
+    costLabel: "免费额度 · 无水印 MP4",
+    summary: "调用豆包原生「视频生成」技能（Seedance 系列）生成 4–15 秒高清 MP4，支持图生视频与自动参数确认。",
+    details:
+      "自动切换至豆包「视频生成」技能，支持选择模型、画幅比例与 4–15s 时长滑块。免费账号默认支持 seedance-2.0-mini 与 seedance-2.0-fast；若请求带「升级」标记的模型会只读拦截返回 MODEL_UPGRADE_REQUIRED（多号池下可自动切往已升级账号）。默认 auto_confirm=true 自动回复豆包参数确认步，完成后优先提取无水印 MP4（removeAiWatermarkVideoUrl）直下并解析真实分辨率与时长。",
+    params: [
+      {
+        name: "prompt",
+        type: "string",
+        description: "中英文视频提示词，建议描述主体、动作、镜头运动、光影风格及声音氛围（download_existing=true 时可省略，其余情况必填）。",
+      },
+      {
+        name: "output_path",
+        type: "string",
+        defaultValue: "<dataDir>/mcp_out/vid_*.mp4",
+        description: "目标 MP4 路径，强烈建议传绝对路径，或与 workspace_root 搭配使用相对路径。",
+      },
+      {
+        name: "workspace_root",
+        type: "string",
+        description: "可选绝对工作区目录，用于解析相对路径形式的 output_path 与 refs。",
+      },
+      {
+        name: "model",
+        type: "string",
+        defaultValue: "auto",
+        enumValues: ["auto", "seedance-2.0-mini", "seedance-2.0-fast", "seedance-2.0", "seedance-2.5-flash", "seedance-2.5"],
+        description: "Seedance 视频模型；免费账号可用 seedance-2.0-mini（日常）和 seedance-2.0-fast（快速）。",
+      },
+      {
+        name: "ratio",
+        type: "string",
+        defaultValue: "auto",
+        enumValues: ["auto", "3:4", "4:3", "9:16", "16:9", "1:1", "21:9"],
+        description: "目标视频画幅比例。",
+      },
+      {
+        name: "duration_seconds",
+        type: "number",
+        defaultValue: "按 UI 默认（通常 10s）",
+        description: "目标视频时长（秒），支持 4–15 整数。",
+      },
+      {
+        name: "refs",
+        type: "string[]",
+        description: "可选参考图 / 首尾帧图片路径数组（用于图生视频，小于 64px 自动等比放大防拒收）。",
+      },
+      {
+        name: "auto_confirm",
+        type: "boolean",
+        defaultValue: "true",
+        description: "豆包返回「视频生成参数确认」时是否自动回复确认并启动渲染；false 时停在确认步返回会话 ID。",
+      },
+      {
+        name: "prefer_unwatermarked",
+        type: "boolean",
+        defaultValue: "true",
+        description: "优先下载无 AI 水印的原片 MP4（removeAiWatermarkVideoUrl），不可用时自动降级。",
+      },
+      {
+        name: "download_existing",
+        type: "boolean",
+        defaultValue: "false",
+        description: "零扣费回捞模式：为 true 时仅需传入 conversation_id（无需 prompt），绝不发送新消息；直接下载该会话最新成品，若仍在云端渲染则安静等待推送后下载。",
+      },
+      {
+        name: "same_chat",
+        type: "boolean",
+        defaultValue: "false",
+        description: "是否复用上一条豆包会话；默认 false（开启干净新对话）。",
+      },
+      {
+        name: "conversation_id",
+        type: "string",
+        description: "可选已有会话 ID，直接在该绑定账号的会话内继续生成视频并继承上次参数。",
+      },
+      {
+        name: "account_id",
+        type: "string",
+        description: "可选：为新视频对话指定隔离豆包账号 ID；省略则按账号池策略自动轮询调度。",
+      },
+      {
+        name: "auto_retry_ref_drop",
+        type: "boolean",
+        defaultValue: "true",
+        description: "携带参考图且豆包回复未收到图片时，自动在同一会话重传并重试一次。",
+      },
+      {
+        name: "timeout_ms",
+        type: "number",
+        defaultValue: "360000",
+        description: "含云端异步渲染在内的总超时时间（毫秒，默认 6 分钟）。",
+      },
+    ],
+    exampleArgs: {
+      prompt: "一片金黄色秋叶在微风中缓慢飘落到平静水面上，激起轻柔涟漪，柔和自然光，电影质感",
+      output_path: "/Users/you/project/assets/video/autumn_leaf.mp4",
+      model: "seedance-2.0-mini",
+      ratio: "16:9",
+      duration_seconds: 5,
+      auto_confirm: true,
+    },
+    promptExample:
+      "用 doubao_generate_video（model: \"seedance-2.0-mini\", ratio: \"16:9\", duration_seconds: 5）生成一段秋叶飘落水面的电影感短视频，保存到当前项目的 assets/video/autumn_leaf.mp4。",
+    returns: [
+      { field: "absFile", description: "最终落盘的绝对 MP4 文件路径（auto_confirm=false 待确认时为空）" },
+      { field: "width / height / durationSec / bytes", description: "MP4 容器解析出的真实分辨率、时长（秒）与文件字节数" },
+      { field: "unwatermarked / model / modelLabel", description: "是否为无水印原片以及实际生效的 Seedance 模型" },
+      { field: "coverUrl / videoId", description: "视频高清封面图链接与豆包 video_id" },
+      { field: "conversationId / autoConfirmed", description: "强绑定所属账号的会话 ID 与是否执行了自动参数确认" },
+      { field: "fetchedExisting / waitedForRender", description: "是否为 download_existing 零扣费回捞以及是否等待了后台渲染" },
+      { field: "accountId / accountLabel / cdpPort / seconds", description: "承接本次生成的隔离账号信息与总耗时（秒）" },
+    ],
+  },
+  {
     name: "doubao_continue_conversation",
     title: "多轮会话续接",
     category: "image",
@@ -650,15 +777,15 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
     tone: "blue",
     channelLabel: "隔离工位 CDP",
     costLabel: "免费 · 上下文锁定",
-    summary: "按 conversation_id 在已有豆包会话内继续修图、回答 1/2 追问建议或进行纯文字确认。",
+    summary: "按 conversation_id 在已有豆包会话内继续修图、视频确认/续生成（expect_video=true）或纯文字追问。",
     details:
-      "自动继承该会话上一轮的 ratio 与 transparent 背景设置（除非本次显式覆盖）。既适合保持角色画风一致的多轮迭代，也适合在遇到 NEEDS_CLARIFICATION 反问或 REF_IMAGE_NOT_RECEIVED 报错后精准恢复。",
+      "自动继承该会话上一轮的参数设置（除非本次显式覆盖）。既适合保持角色画风一致的多轮修图迭代，也适合视频参数确认与再次生成（expect_video: true），或在遇到 NEEDS_CLARIFICATION / REF_IMAGE_NOT_RECEIVED 后精准恢复。",
     params: [
       {
         name: "conversation_id",
         type: "string",
         required: true,
-        description: "目标会话 ID（来自 doubao_generate_image、结构化报错或 doubao_list_conversations，自动路由回原绑定账号）。",
+        description: "目标会话 ID（来自 doubao_generate_image / doubao_generate_video 或 doubao_list_conversations，自动路由回原绑定账号）。",
       },
       {
         name: "account_id",
@@ -669,19 +796,25 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         name: "prompt",
         type: "string",
         required: true,
-        description: "续接指令、局部修改要求、编号回复（如 \"1\"）或纯文字追问。",
+        description: "续接指令、局部修改要求、视频参数确认语（如 \"确认开始生成\"）、编号回复（如 \"1\"）或纯文字追问。",
       },
       {
         name: "expect_image",
         type: "boolean",
         defaultValue: "true",
-        description: "true 表示等待新图落盘；false 表示仅进行纯文字多轮问答。",
+        description: "true 表示等待新图落盘；false 表示仅进行纯文字多轮问答（当 expect_video=true 时自动忽略）。",
+      },
+      {
+        name: "expect_video",
+        type: "boolean",
+        defaultValue: "false",
+        description: "true 表示在该会话内确认/继续 Seedance 视频生成并等待 MP4 落盘（优先于 expect_image）。",
       },
       {
         name: "output_path",
         type: "string",
-        defaultValue: "<dataDir>/mcp_out/cont_*.png",
-        description: "当 expect_image=true 时的目标 PNG 输出路径。",
+        defaultValue: "<dataDir>/mcp_out/cont_*.png 或 cont_vid_*.mp4",
+        description: "目标 PNG（图片）或 MP4（视频）输出路径。",
       },
       {
         name: "workspace_root",
@@ -689,29 +822,48 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         description: "可选绝对工作区目录，用于解析相对路径。",
       },
       {
+        name: "model",
+        type: "string",
+        defaultValue: "继承原会话 / auto",
+        enumValues: ["auto", "seedance-2.0-mini", "seedance-2.0-fast", "seedance-2.0", "seedance-2.5-flash", "seedance-2.5"],
+        description: "当 expect_video=true 时可选覆盖 Seedance 视频模型。",
+      },
+      {
         name: "ratio",
         type: "string",
         defaultValue: "继承原会话",
-        enumValues: ["1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2"],
+        enumValues: ["auto", "1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "21:9"],
         description: "可选宽高比覆盖。",
+      },
+      {
+        name: "duration_seconds",
+        type: "number",
+        defaultValue: "继承原会话",
+        description: "当 expect_video=true 时可选覆盖视频时长（4–15 秒）。",
+      },
+      {
+        name: "auto_confirm",
+        type: "boolean",
+        defaultValue: "true",
+        description: "当 expect_video=true 时，若豆包再次回复参数确认是否自动确认启动生成。",
       },
       {
         name: "size",
         type: "string",
-        description: "可选输出像素尺寸 WxH。",
+        description: "可选输出像素尺寸 WxH（生图模式）。",
       },
       {
         name: "transparent",
         type: "boolean",
         defaultValue: "继承原会话",
-        description: "可选透明背景开关覆盖。",
+        description: "可选透明背景开关覆盖（生图模式）。",
       },
       {
         name: "background",
         type: "string",
         defaultValue: "继承原会话",
         enumValues: ["transparent", "keep", "auto"],
-        description: "可选背景模式覆盖。",
+        description: "可选背景模式覆盖（生图模式）。",
       },
       {
         name: "refs",
@@ -728,12 +880,12 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         name: "urhox_srgb",
         type: "boolean",
         defaultValue: "false",
-        description: "是否输出配套 UrhoX sRGB .xml 文件。",
+        description: "是否输出配套 UrhoX sRGB .xml 文件（生图模式）。",
       },
       {
         name: "timeout_ms",
         type: "number",
-        defaultValue: "180000",
+        defaultValue: "180000（视频 360000）",
         description: "超时时间（毫秒）。",
       },
     ],
@@ -745,8 +897,8 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
     promptExample:
       "基于刚才的 conversationId，调用 doubao_continue_conversation 把配色改成冰蓝星光款，保持透明底，另存为 assets/croissant_shiba_ice.png。",
     returns: [
-      { field: "kind", description: "结果类型：image 或 text" },
-      { field: "absFile", description: "expect_image=true 时的新图绝对路径" },
+      { field: "kind", description: "结果类型：image、video 或 text" },
+      { field: "absFile", description: "新图 PNG 或视频 MP4 绝对路径" },
       { field: "assistantReply / followUp", description: "本轮助手文字回复与后续建议" },
       { field: "accountId / accountLabel / cdpPort", description: "命中的绑定豆包账号信息" },
       { field: "turnCount / canContinue", description: "累计轮次与是否可继续续接" },
@@ -1093,8 +1245,8 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         name: "action",
         type: "string",
         defaultValue: "list",
-        enumValues: ["list", "strategy", "reset", "test"],
-        description: "list 查看状态；strategy 切换策略；reset 清除冷却；test 零扣费测活。",
+        enumValues: ["list", "strategy", "reset", "test", "quota"],
+        description: "list 查看状态；strategy 切换策略；reset 清除冷却；test 零扣费测活；quota 查询余额与各模型额度并自动恢复有额度密钥（不启手动关闭项）。",
       },
       {
         name: "strategy",
@@ -1133,8 +1285,8 @@ export const MCP_TOOLS_CATALOG: readonly McpToolDoc[] = [
         name: "action",
         type: "string",
         defaultValue: "list",
-        enumValues: ["list", "strategy", "reset"],
-        description: "list 查看账号池实时状态；strategy 切换轮询策略；reset 清除冷却或待验证标记。",
+        enumValues: ["list", "strategy", "reset", "refresh"],
+        description: "list 查看账号池实时状态；strategy 切换轮询策略；reset 清除冷却或待验证标记；refresh 主动探活并恢复已到期/跨天额度账号（不启手动关闭项）。",
       },
       {
         name: "strategy",
@@ -1318,17 +1470,44 @@ export const MCP_TUTORIALS: readonly McpTutorialStep[] = [
       "自动熔断规则：402 冷却 6h · 401/403 冷却 24h · 404 冷却 1h · 429 冷却 60~180s · 5xx 冷却 20s。",
     ],
   },
+  {
+    id: "video-gen",
+    badge: "视频 · 7",
+    tone: "teal",
+    title: "Seedance 原生视频生成（文生视频 / 图生视频）",
+    scenario: "为游戏技能动画参考、过场短片、角色待机/巡逻动态或宣传素材一键生成 4–15 秒无水印 MP4。",
+    flow: ["doubao_generate_video", "自动确认参数", "等待异步渲染", "直下无水印 MP4"],
+    promptTemplate:
+      "请调用 doubao_generate_video，使用 seedance-2.0-fast、16:9、duration_seconds: 5，基于参考图 refs: [\"assets/image/hero_idle.png\"] 生成一段角色披风随风飘动、手持武器微光蓄力的循环氛围短片，保存到 assets/video/hero_preview.mp4。",
+    toolName: "doubao_generate_video",
+    toolArgs: {
+      prompt: "角色站在暗金古刹石阶上，披风在微风中缓慢飘动，金箍棒泛起柔和金色流光，固定机位，电影质感",
+      output_path: "/Users/you/project/assets/video/hero_preview.mp4",
+      model: "seedance-2.0-fast",
+      ratio: "16:9",
+      duration_seconds: 5,
+      auto_confirm: true,
+      prefer_unwatermarked: true,
+    },
+    tips: [
+      "免费体验账号可用 seedance-2.0-mini（日常）和 seedance-2.0-fast（快速）；若请求需升级模型会安全返回 MODEL_UPGRADE_REQUIRED，不冷却账号。",
+      "豆包生成视频默认先回参数确认，auto_confirm=true 会自动确认并持续等待 1–4 分钟异步渲染推送。",
+      "若超时提示仍在云端渲染（stillRendering=true），直接传入 conversation_id 与 download_existing: true 即可零扣费回捞成品，绝不重复扣额。",
+    ],
+  },
 ];
 
 /** OpenAI 兼容本地 HTTP 网关核心路由速查（与 `media_api_server.mjs` 一致）。 */
 export const HTTP_ROUTES_DOC: readonly HttpRouteDoc[] = [
   { method: "GET", path: "/", summary: "内置网页状态面板", note: "浏览器直接打开查看实时健康 JSON" },
   { method: "GET", path: "/v1/health", summary: "全通道健康状态", note: "别名 /health，返回工位、方舟池、队列与计数" },
-  { method: "GET", path: "/v1/models", summary: "OpenAI 兼容模型清单", note: "列出 Seedream / Seed-Audio / TTS / local-sfx" },
+  { method: "GET", path: "/v1/models", summary: "OpenAI 兼容模型清单", note: "列出 Seedream / Seedance / Seed-Audio / TTS / local-sfx" },
   { method: "GET", path: "/v1/audio/voices", summary: "角色声优预设清单", note: "14 套官方 *_uranus_bigtts 预设" },
   { method: "GET", path: "/v1/sfx/presets", summary: "本地 SFX 预设清单", note: "15 套离线物理建模拟音配方" },
   { method: "POST", path: "/v1/images/generations", summary: "Seedream 5.5 生图", note: "串行排队，支持 transparent / ratio / size / refs" },
-  { method: "POST", path: "/v1/doubao/continue", summary: "多轮会话续接", note: "按 conversation_id 续接修图或纯文字追问" },
+  { method: "POST", path: "/v1/videos/generations", summary: "Seedance 视频生成", note: "支持 model / ratio / duration_seconds(4-15) / refs / auto_confirm / download_existing，无水印 MP4 直下" },
+  { method: "POST", path: "/v1/videos/fetch", summary: "视频零扣费回捞", note: "仅传 conversation_id 拉取已渲染成品（渲染中则安静等待），绝不发送新消息扣额" },
+  { method: "POST", path: "/v1/doubao/continue", summary: "多轮会话续接", note: "按 conversation_id 续接修图、视频确认/续生成(expect_video)或纯文字追问" },
   { method: "GET", path: "/v1/doubao/conversations", summary: "近期会话列表", note: "支持 ?limit=30&live=1&account_id=... 合并多账号实时侧栏" },
   { method: "GET", path: "/v1/doubao/conversation", summary: "读取单会话历史", note: "参数 ?id=<conversationId>&turns=8（自动路由原绑定账号）" },
   { method: "GET", path: "/v1/doubao/accounts", summary: "多账号池状态与管理", note: "配套 POST /v1/doubao/accounts 及 /update /delete /strategy /reset" },
@@ -1438,10 +1617,22 @@ export const ERROR_CODES_DOC: readonly ErrorCodeDoc[] = [
     action: "在「账号池」重新启用并启动对应账号工位后再续接（不会跨号串话）。",
   },
   {
+    code: "MODEL_UPGRADE_REQUIRED",
+    retryable: false,
+    meaning: "所选 Seedance 视频模型（如 2.5 / 2.5 Flash / 2.0）在当前账号带有「升级」会员限制。",
+    action: "改用免费可用的 seedance-2.0-mini 或 seedance-2.0-fast，或在账号池中启用已开通会员的豆包账号（不会冷却账号）。",
+  },
+  {
+    code: "NEEDS_CONFIRMATION",
+    retryable: false,
+    meaning: "豆包返回了「视频生成参数确认」清单，等待确认后开始云端渲染。",
+    action: "默认 auto_confirm=true 会自动确认；若显式设了 false，调用 doubao_continue_conversation（expect_video=true）回复确认即可。",
+  },
+  {
     code: "TOAST_ERROR / TIMEOUT",
     retryable: true,
-    meaning: "页面提示异常或超过 timeout_ms（默认 180s）未出图。",
-    action: "检查网络与工位状态，必要时重启无头工位或调大 timeout_ms。",
+    meaning: "页面提示异常或超过 timeout_ms（生图默认 180s / 视频默认 360s）未返回产物。",
+    action: "检查网络与工位状态；若视频仍在后台渲染（stillRendering=true）不会跨号重复扣额，可传 conversation_id + download_existing=true（或 POST /v1/videos/fetch）零扣费继续等待/回捞成品。",
   },
 ];
 

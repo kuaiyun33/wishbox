@@ -6,7 +6,7 @@ pub(crate) fn set_codex_home(app: AppHandle, codex_home: String) -> Result<Codex
     let scan = scan_codex_home_path(&path)?;
     let mut store = load_store(&app)?;
     store.settings.codex_home = Some(path.to_string_lossy().to_string());
-    save_store(&app, &store)?;
+    save_store_with_trigger(&app, &store, "set_codex_home", None)?;
     Ok(scan)
 }
 
@@ -36,7 +36,7 @@ pub(crate) fn save_proxy_settings(
             "已关闭代理并同步 Codex .env"
         },
     );
-    save_store(&app, &store)?;
+    save_store_with_trigger(&app, &store, "save_proxy_settings", None)?;
     Ok(store_view(store))
 }
 
@@ -76,7 +76,7 @@ pub(crate) fn save_auto_settings(
     store.settings.auto_probe_enabled = auto_probe_enabled;
     store.settings.auto_probe_interval_secs = clamp_interval(auto_probe_interval_secs);
     push_event(&mut store, "info", "已保存自动刷新设置");
-    save_store(&app, &store)?;
+    save_store_with_trigger(&app, &store, "save_auto_settings", None)?;
     Ok(store_view(store))
 }
 

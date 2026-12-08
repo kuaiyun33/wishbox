@@ -30,6 +30,7 @@ const testDrawerVisible = ref(false);
 const timeoutsDrawerVisible = ref(false);
 const accountsTabRef = ref<InstanceType<typeof CodexServiceAccountsTab> | null>(null);
 let copiedResetTimer: ReturnType<typeof setTimeout> | null = null;
+let memberDrawerTimer: ReturnType<typeof setTimeout> | null = null;
 
 const state = computed(() => serviceStore.state);
 const col = computed(() => state.value?.collection ?? null);
@@ -66,6 +67,7 @@ async function copyBaseUrl(): Promise<void> {
   if (!url) return;
   try {
     await navigator.clipboard.writeText(url);
+    if (disposed) return;
     copiedBaseUrl.value = true;
     if (copiedResetTimer) clearTimeout(copiedResetTimer);
     copiedResetTimer = setTimeout(() => {
@@ -204,8 +206,12 @@ async function handleRandomPort(): Promise<void> {
 
 function handleManageMembers(): void {
   serviceStore.activeTab = "accounts";
-  setTimeout(() => {
-    accountsTabRef.value?.openMemberDrawer();
+  if (memberDrawerTimer) clearTimeout(memberDrawerTimer);
+  memberDrawerTimer = setTimeout(() => {
+    memberDrawerTimer = null;
+    if (!disposed) {
+      accountsTabRef.value?.openMemberDrawer();
+    }
   }, 60);
 }
 
@@ -216,21 +222,29 @@ let disposed = false;
 
 onMounted(async () => {
   await Promise.all([serviceStore.reload(), accountsStore.reload()]);
+  if (disposed) return;
   try {
     const off = await listen("codex-service://updated", () => {
       if (!disposed) void serviceStore.reload(true);
     });
-    if (disposed) off();
-    else unlisten = off;
+    if (disposed) {
+      off();
+      return;
+    }
+    unlisten = off;
 
     const offPricing = await listen("model-pricing://updated", () => {
       if (!disposed) void serviceStore.reload(true);
     });
-    if (disposed) offPricing();
-    else unlistenPricing = offPricing;
+    if (disposed) {
+      offPricing();
+      return;
+    }
+    unlistenPricing = offPricing;
   } catch {
     // 非桌面预览环境静默跳过
   }
+  if (disposed) return;
   timer = setInterval(() => {
     if (!disposed && !busy.value) {
       void serviceStore.reload(true);
@@ -241,9 +255,21 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true;
   unlisten?.();
+  unlisten = null;
   unlistenPricing?.();
-  if (timer) clearInterval(timer);
-  if (copiedResetTimer) clearTimeout(copiedResetTimer);
+  unlistenPricing = null;
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+  if (copiedResetTimer) {
+    clearTimeout(copiedResetTimer);
+    copiedResetTimer = null;
+  }
+  if (memberDrawerTimer) {
+    clearTimeout(memberDrawerTimer);
+    memberDrawerTimer = null;
+  }
 });
 </script>
 

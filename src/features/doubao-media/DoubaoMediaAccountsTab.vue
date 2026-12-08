@@ -17,12 +17,18 @@ import {
   type TypographyEllipsis,
 } from "vueui";
 import { Doption, Dropdown, Message, Table, TableColumn } from "../shared/account-controls";
-import { Info, Play, Plus, RotateCcw, Users } from "@lucide/vue";
+import { Clock, Info, Plus, RefreshCw, Users } from "@lucide/vue";
 import { computed, reactive, ref } from "vue";
 import { confirmAction } from "../../components/app-dialog-state";
 import { useDoubaoMediaStore } from "../../stores/doubaoMedia";
 import type { DoubaoAccountEntry, DoubaoAccountStrategy } from "../../types/doubaoMedia";
-import { doubaoAccountBadge, extractErrorMessage, formatShortTime } from "./format";
+import {
+  AUTO_REFRESH_INTERVAL_OPTIONS,
+  doubaoAccountBadge,
+  extractErrorMessage,
+  formatRefreshInterval,
+  formatShortTime,
+} from "./format";
 
 const store = useDoubaoMediaStore();
 const busy = ref(false);
@@ -42,11 +48,14 @@ const editDraft = reactive({
   id: "",
   label: "",
   cdpPort: 9226,
+  dailyQuotaLimit: undefined as number | undefined,
+  resetDailyUsed: false,
 });
 
 const pool = computed(() => store.state?.accountPool ?? null);
 const accounts = computed(() => pool.value?.accounts ?? []);
 const isEmbedded = computed(() => store.state?.env.browserIsEmbedded !== false);
+const currentRefreshSec = computed(() => pool.value?.autoRefreshIntervalSec ?? 600);
 
 const strategies: ReadonlyArray<{ value: DoubaoAccountStrategy; shortLabel: string; label: string }> = [
   { value: "round-robin", shortLabel: "轮询", label: "顺序轮询（推荐）" },
@@ -115,6 +124,8 @@ function openEditModal(row: DoubaoAccountEntry): void {
   editDraft.id = row.id;
   editDraft.label = row.label;
   editDraft.cdpPort = row.cdpPort;
+  editDraft.dailyQuotaLimit = row.dailyQuota?.limit ?? undefined;
+  editDraft.resetDailyUsed = false;
   editModalOpen.value = true;
 }
 
@@ -123,13 +134,96 @@ async function handleEditSave(): Promise<void> {
     Message.warning("请输入账号备注名称");
     return;
   }
+  const lim =
+    editDraft.dailyQuotaLimit !== undefined && Number(editDraft.dailyQuotaLimit) > 0
+      ? Math.floor(Number(editDraft.dailyQuotaLimit))
+      : null;
   await runPoolAction(async () => {
     await store.updateDoubaoAccount(editDraft.id, {
       label: editDraft.label.trim(),
       cdpPort: Number(editDraft.cdpPort),
+      dailyQuotaLimit: lim,
+      resetDailyUsed: editDraft.resetDailyUsed,
     });
     editModalOpen.value = false;
-  }, "账号备注与端口已保存");
+  }, "账号配置与每日额度上限已保存");
+}
+
+async function handleAutoRefreshSelect(raw: string): Promise<void> {
+  const sec = Number(raw);
+  if (busy.value || !Number.isFinite(sec) || sec === currentRefreshSec.value) return;
+  await runPoolAction(
+    () => store.setDoubaoAccountsAutoRefresh(sec),
+    sec === 0
+      ? "已关闭豆包账号池自动刷新（仅手动）"
+      : `已设为每 ${formatRefreshInterval(sec)} 自动刷新已启用账号状态与每日额度（不启手动关闭项）`,
+  );
+}
+
+async function handleRefreshAccounts(id?: string): Promise<void> {
+  await runPoolAction(async () => {
+    const res = await store.refreshDoubaoAccounts(id);
+    const recovered = Number(res.recoveredCount ?? 0);
+    const paused = Number(res.autoPausedCount ?? 0);
+    const extra: string[] = [];
+    if (recovered > 0) extra.push(`自动恢复 ${recovered} 个`);
+    if (paused > 0) extra.push(`自动暂停 ${paused} 个`);
+    Message.success(
+      `状态与额度已刷新${extra.length ? `（${extra.join("，")}）` : ""}`,
+    );
+  }, undefined, id);
+}
+
+function accountStatusDisplay(row: DoubaoAccountEntry): {
+  type: "default" | "info" | "success" | "warning" | "error";
+  text: string;
+  tooltip: string;
+} {
+  if (!row.enabled) {
+    return {
+      type: "default",
+      text: "手动停用",
+      tooltip: "已手动关闭，定时刷新绝不会自动启用此账号",
+    };
+  }
+  const badge = doubaoAccountBadge(row);
+  if (row.autoPaused && row.status === "exhausted") {
+    return {
+      type: "error",
+      text: "自动暂停",
+      tooltip: row.autoPauseReason || `${badge.text}（冷却到期或次日将自动恢复）`,
+    };
+  }
+  return {
+    type: badge.type,
+    text: badge.text,
+    tooltip: row.autoPauseReason || row.lastError || badge.text,
+  };
+}
+
+function dailyQuotaPercent(row: DoubaoAccountEntry): number | null {
+  const dq = row.dailyQuota;
+  if (!dq || !dq.limit || dq.limit <= 0) return null;
+  const rem = dq.remaining ?? Math.max(0, dq.limit - dq.usedToday);
+  return Math.max(0, Math.min(100, Math.round((rem / dq.limit) * 100)));
+}
+
+function dailyQuotaTone(row: DoubaoAccountEntry): "ok" | "warn" | "err" | "muted" {
+  const dq = row.dailyQuota;
+  if (row.status === "exhausted") return "err";
+  if (!dq || !dq.limit || dq.limit <= 0) return "muted";
+  const pct = dailyQuotaPercent(row) ?? 100;
+  if (pct <= 0) return "err";
+  if (pct <= 20) return "warn";
+  return "ok";
+}
+
+function handleToolbarMore(action: string): void {
+  if (action === "start-all") {
+    void runPoolAction(() => store.startWorker(), "已静默拉起全部已启用豆包账号工位");
+  } else if (action === "reset-all") {
+    void runPoolAction(() => store.resetDoubaoAccounts(), "已重置全部账号状态为可用（手动停用开关不变）");
+  }
 }
 
 async function handleToggleEnabled(row: DoubaoAccountEntry, next: boolean): Promise<void> {
@@ -211,6 +305,8 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
       `已停止「${row.label}」(CDP ${row.cdpPort})`,
       row.id,
     );
+  } else if (action === "refresh") {
+    void handleRefreshAccounts(row.id);
   } else if (action === "reset") {
     void runPoolAction(
       () => store.resetDoubaoAccounts(row.id),
@@ -246,31 +342,52 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
         </div>
 
         <div class="dm-toolbar__group dm-toolbar__group--tight">
-          <Tooltip content="纯后台静默拉起全部已启用账号的隔离工位">
+          <Dropdown @select="handleAutoRefreshSelect">
+            <Tooltip content="定时自动刷新已启用账号状态与跨天额度，冷却到期自动恢复（绝不自动启用手动关闭账号或绕过人机验证）">
+              <Button size="small" variant="soft" tone="neutral" :disabled="busy">
+                <template #icon-before><Clock :size="12" /></template>
+                {{ currentRefreshSec > 0 ? `自动 ${formatRefreshInterval(currentRefreshSec)}` : "自动关" }}
+              </Button>
+            </Tooltip>
+            <template #content>
+              <Doption
+                v-for="opt in AUTO_REFRESH_INTERVAL_OPTIONS"
+                :key="opt.value"
+                :value="String(opt.value)"
+                :label="`${opt.label}${currentRefreshSec === opt.value ? ' ✓' : ''}`"
+              />
+            </template>
+          </Dropdown>
+
+          <Tooltip content="立即刷新全部已启用账号的在线状态、冷却与每日额度">
             <Button
               size="small"
               variant="soft"
               tone="neutral"
               :loading="busy && activeRowId === '__all__'"
               :disabled="busy || !accounts.length"
-              @click="runPoolAction(() => store.startWorker(), '已静默拉起全部已启用豆包账号工位')"
+              @click="handleRefreshAccounts()"
             >
-              <template #icon-before><Play :size="12" /></template>
-              全部启动
+              <template #icon-before><RefreshCw :size="12" /></template>
+              刷新
             </Button>
           </Tooltip>
-          <Tooltip content="清除全部账号的冷却与验证暂停标记（请先手动完成前台验证）">
+
+          <Dropdown @select="handleToolbarMore">
             <Button
               size="small"
               variant="soft"
               tone="neutral"
+              icon="v-ellipsis"
               :disabled="busy || !accounts.length"
-              @click="runPoolAction(() => store.resetDoubaoAccounts(), '已重置全部账号状态为可用')"
-            >
-              <template #icon-before><RotateCcw :size="12" /></template>
-              恢复全部
-            </Button>
-          </Tooltip>
+              aria-label="更多账号池操作"
+            />
+            <template #content>
+              <Doption value="start-all" label="静默启动全部已启用账号" icon="v-play" />
+              <Doption value="reset-all" label="恢复全部可用（清冷却/待验证）" icon="v-rotate-ccw" />
+            </template>
+          </Dropdown>
+
           <Button
             size="small"
             type="primary"
@@ -285,8 +402,8 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
       </div>
 
       <div v-if="accounts.length" class="dm-table-wrap">
-        <Table :data="accounts" :pagination="false">
-          <TableColumn title="账号 / 隔离端口" data-index="label">
+        <Table :data="accounts" :pagination="false" table-layout="fixed">
+          <TableColumn title="账号 / 隔离端口" data-index="label" :width="196">
             <template #cell="{ record }">
               <div class="dm-key-cell">
                 <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
@@ -312,55 +429,97 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
             </template>
           </TableColumn>
 
-          <TableColumn title="状态" data-index="status" :width="118">
+          <TableColumn title="状态" data-index="status" :width="112">
             <template #cell="{ record }">
-              <Status
-                style="white-space: nowrap;"
-                size="small"
-                icon
-                :type="doubaoAccountBadge(record as DoubaoAccountEntry).type"
-                :text="doubaoAccountBadge(record as DoubaoAccountEntry).text"
-              />
+              <Tooltip :content="accountStatusDisplay(record as DoubaoAccountEntry).tooltip">
+                <Status
+                  style="white-space: nowrap;"
+                  size="small"
+                  icon
+                  :type="accountStatusDisplay(record as DoubaoAccountEntry).type"
+                  :text="accountStatusDisplay(record as DoubaoAccountEntry).text"
+                />
+              </Tooltip>
             </template>
           </TableColumn>
 
-          <TableColumn title="绑定会话" data-index="sessionCount" :width="84">
+          <TableColumn title="额度 / 会话" data-index="sessionCount" :width="126">
             <template #cell="{ record }">
-              <span class="dm-mono">
-                {{ (record as DoubaoAccountEntry).sessionCount }}
-                <span v-if="(record as DoubaoAccountEntry).pending > 0" class="dm-hint">
-                  (队{{ (record as DoubaoAccountEntry).pending }})
+              <Tooltip
+                :content="
+                  (record as DoubaoAccountEntry).dailyQuota?.limit
+                    ? `今日生图 ${(record as DoubaoAccountEntry).dailyQuota?.usedToday ?? 0} / ${(record as DoubaoAccountEntry).dailyQuota?.limit} 张（次日自动清零恢复）\n已强绑定 ${(record as DoubaoAccountEntry).sessionCount} 条会话${(record as DoubaoAccountEntry).pending > 0 ? ` · 排队 ${(record as DoubaoAccountEntry).pending}` : ''}`
+                    : `今日生图 ${(record as DoubaoAccountEntry).dailyQuota?.usedToday ?? 0} 张（未设上限，可在「... → 修改配置」设置每日参考上限）\n已强绑定 ${(record as DoubaoAccountEntry).sessionCount} 条会话${(record as DoubaoAccountEntry).pending > 0 ? ` · 排队 ${(record as DoubaoAccountEntry).pending}` : ''}`
+                "
+              >
+                <div class="dm-quota-stack">
+                  <div class="dm-quota-line">
+                    <div class="dm-quota-line__top">
+                      <span class="dm-quota-line__name">今日</span>
+                      <span
+                        class="dm-quota-line__val"
+                        :class="`is-${dailyQuotaTone(record as DoubaoAccountEntry)}`"
+                      >
+                        {{
+                          (record as DoubaoAccountEntry).dailyQuota?.limit
+                            ? `${(record as DoubaoAccountEntry).dailyQuota?.remaining ?? 0}/${(record as DoubaoAccountEntry).dailyQuota?.limit}张`
+                            : `${(record as DoubaoAccountEntry).dailyQuota?.usedToday ?? 0}张`
+                        }}
+                      </span>
+                    </div>
+                    <div
+                      v-if="dailyQuotaPercent(record as DoubaoAccountEntry) !== null"
+                      class="dm-quota-bar"
+                    >
+                      <span
+                        class="dm-quota-bar__fill"
+                        :class="`is-${dailyQuotaTone(record as DoubaoAccountEntry)}`"
+                        :style="{ width: `${dailyQuotaPercent(record as DoubaoAccountEntry)}%` }"
+                      />
+                    </div>
+                  </div>
+                  <span class="dm-quota-sub">
+                    会话 {{ (record as DoubaoAccountEntry).sessionCount }}
+                    <template v-if="(record as DoubaoAccountEntry).pending > 0">
+                      · 队{{ (record as DoubaoAccountEntry).pending }}
+                    </template>
+                  </span>
+                </div>
+              </Tooltip>
+            </template>
+          </TableColumn>
+
+          <TableColumn title="成 / 败" data-index="successCount" :width="92">
+            <template #cell="{ record }">
+              <div class="dm-key-cell" style="gap: 1px;">
+                <span class="dm-mono" style="white-space: nowrap;">
+                  {{ (record as DoubaoAccountEntry).successCount }} / {{ (record as DoubaoAccountEntry).failCount }}
                 </span>
-              </span>
+                <span
+                  v-if="(record as DoubaoAccountEntry).lastUsedAt"
+                  class="dm-hint dm-mono"
+                  style="font-size: 11px; white-space: nowrap;"
+                >
+                  {{ formatShortTime((record as DoubaoAccountEntry).lastUsedAt) }}
+                </span>
+              </div>
             </template>
           </TableColumn>
 
-          <TableColumn title="成 / 败" data-index="successCount" :width="68">
+          <TableColumn title="启用" data-index="enabled" :width="64">
             <template #cell="{ record }">
-              <span class="dm-mono">
-                {{ (record as DoubaoAccountEntry).successCount }} / {{ (record as DoubaoAccountEntry).failCount }}
-              </span>
+              <Tooltip content="手动开关：手动关闭后绝不会自动启用；无额度/待验证自动暂停不会改动此开关">
+                <Switch
+                  :checked="(record as DoubaoAccountEntry).enabled"
+                  :disabled="busy"
+                  :aria-label="`切换 ${(record as DoubaoAccountEntry).label} 轮询启用状态`"
+                  @change="(v: boolean) => handleToggleEnabled(record as DoubaoAccountEntry, v)"
+                />
+              </Tooltip>
             </template>
           </TableColumn>
 
-          <TableColumn title="最近调用" data-index="lastUsedAt" :width="78">
-            <template #cell="{ record }">
-              <span class="dm-hint dm-mono">{{ formatShortTime((record as DoubaoAccountEntry).lastUsedAt) }}</span>
-            </template>
-          </TableColumn>
-
-          <TableColumn title="启用" data-index="enabled" :width="54">
-            <template #cell="{ record }">
-              <Switch
-                :checked="(record as DoubaoAccountEntry).enabled"
-                :disabled="busy"
-                :aria-label="`切换 ${(record as DoubaoAccountEntry).label} 轮询启用状态`"
-                @change="(v: boolean) => handleToggleEnabled(record as DoubaoAccountEntry, v)"
-              />
-            </template>
-          </TableColumn>
-
-          <TableColumn title="操作" data-index="id" :width="96">
+          <TableColumn title="操作" data-index="id" :width="104" fixed="right" align="right">
             <template #cell="{ record }">
               <div class="dm-panel__actions">
                 <Button
@@ -383,13 +542,14 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
                     aria-label="更多账号操作"
                   />
                   <template #content>
+                    <Doption value="refresh" label="刷新状态与额度" icon="v-refresh-cw" />
                     <Doption value="login" label="扫码登录 / 切号" icon="v-shield-check" />
                     <Doption value="show" label="前台窗口（验证 / 签到）" icon="v-eye" />
                     <Doption value="hide" label="切回后台静默" icon="v-rotate-ccw" />
                     <Doption value="reset" label="恢复可用（清除状态）" icon="v-refresh-cw" />
                     <Doption value="restart" label="重启该账号工位" icon="v-refresh-cw" />
                     <Doption value="stop" label="停止该账号工位" icon="v-rotate-ccw" />
-                    <Doption value="edit" label="修改备注 / CDP 端口" icon="v-settings-2" />
+                    <Doption value="edit" label="备注 / 端口 / 每日额度" icon="v-settings-2" />
                     <Doption v-if="!isEmbedded" value="profile" label="在 Finder 打开 Profile" icon="v-sliders-horizontal" />
                     <Doption
                       v-if="!(record as DoubaoAccountEntry).isDefault"
@@ -421,6 +581,18 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
           <span>
             在线 <strong>{{ pool.summary.online }}</strong>
           </span>
+          <template v-if="(pool.summary.autoPaused ?? 0) > 0">
+            <span class="dm-table-foot__sep">·</span>
+            <span class="is-err">
+              自动暂停 <strong>{{ pool.summary.autoPaused }}</strong>
+            </span>
+          </template>
+          <template v-if="(pool.summary.manualDisabled ?? 0) > 0">
+            <span class="dm-table-foot__sep">·</span>
+            <span>
+              手动停用 <strong>{{ pool.summary.manualDisabled }}</strong>
+            </span>
+          </template>
           <template v-if="pool.summary.needsVerify > 0">
             <span class="dm-table-foot__sep">·</span>
             <span class="is-err">
@@ -433,12 +605,16 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
               冷却 <strong>{{ pool.summary.coolingDown }}</strong>
             </span>
           </template>
+          <template v-if="pool.lastQuotaRefreshAt">
+            <span class="dm-table-foot__sep">·</span>
+            <span>刷新 {{ formatShortTime(pool.lastQuotaRefreshAt) }}</span>
+          </template>
         </div>
 
         <Tooltip :content="ruleTooltip">
           <span class="dm-table-foot__rule">
             <Info :size="12" />
-            多号独立分舱 · 会话强绑定 · 热生效
+            会话强绑定 · 手动停用不自启
           </span>
         </Tooltip>
       </div>
@@ -507,6 +683,16 @@ function handleRowAction(row: DoubaoAccountEntry, action: string): void {
           <FormItem label="独立 CDP 端口（修改后若工位在运行将自动重启切换）">
             <InputNumber v-model:value="editDraft.cdpPort" :min="1024" :max="65535" :step="1" />
           </FormItem>
+          <FormItem label="每日参考生图上限（张，留空或 0 不限；达上限自动临时暂停，次日恢复）">
+            <InputNumber v-model:value="editDraft.dailyQuotaLimit" :min="0" :max="100000" :step="5" placeholder="留空表示不限" />
+          </FormItem>
+          <div class="dm-form-switch-row">
+            <div class="dm-form-switch-row__text">
+              <strong>重置今日已用生图计数</strong>
+              <span class="dm-hint">将今日计数归零并解除每日上限暂停（不会改手动启用开关）。</span>
+            </div>
+            <Switch v-model:checked="editDraft.resetDailyUsed" aria-label="重置今日已用计数" />
+          </div>
         </Form>
       </ModalBody>
       <ModalFooter

@@ -422,6 +422,44 @@ pub(crate) async fn codex_service_recover_accounts(
 ) -> Result<CodexServiceState, String> {
     blocking(move || {
         routing::recover_accounts(&account_ids);
+        // 同步清除 store.json 中的持久化冷却（profile.cooldown_until / route_health），
+        // 避免仅清内存冷却后账号仍被 `account_cooling` 拦截。
+        let target_set: HashSet<String> = account_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let pool_ids: HashSet<String> = if target_set.is_empty() {
+            store::load_collection(&app)
+                .map(|c| c.account_ids.into_iter().collect())
+                .unwrap_or_default()
+        } else {
+            target_set
+        };
+        let cleared_persisted = crate::accounts::mutate_store(&app, |s| {
+            let mut changed = false;
+            for p in &mut s.profiles {
+                if !pool_ids.is_empty() && !pool_ids.contains(&p.id) {
+                    continue;
+                }
+                if p.cooldown_until.is_some()
+                    || p.route_health.cooldown_reason.is_some()
+                    || p.route_health.consecutive_failures > 0
+                    || p.route_health.last_error.is_some()
+                {
+                    p.cooldown_until = None;
+                    p.route_health.cooldown_reason = None;
+                    p.route_health.consecutive_failures = 0;
+                    p.route_health.last_error = None;
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })
+        .unwrap_or(false);
+        if cleared_persisted {
+            let _ = app.emit("accounts-updated", ());
+        }
         let _ = app.emit("codex-service://updated", ());
         build_state(&app)
     })
@@ -618,6 +656,9 @@ pub(crate) async fn codex_service_update_routing(
             col.log_retention_days = input.log_retention_days;
             Ok(())
         })?;
+        if input.disable_cooling {
+            routing::clear_soft_cooldowns_on_disable_cooling();
+        }
         let _ = app.emit("codex-service://updated", ());
         build_state(&app)
     })
@@ -967,9 +1008,25 @@ pub(crate) async fn codex_service_query_logs(
 #[tauri::command]
 pub(crate) async fn codex_service_get_log_detail(
     app: AppHandle,
-    request_id: String,
+    id: Option<i64>,
+    request_id: Option<String>,
 ) -> Result<Option<ServiceRequestDetail>, String> {
-    blocking(move || store::get_request_detail(&app, &request_id)).await
+    blocking(move || {
+        // 优先按自增主键 id 精确查询，避免历史数据中重复 request_id 互相遮蔽；
+        // 未提供 id 时保留按 request_id 查询以向后兼容旧调用方。
+        if let Some(row_id) = id {
+            return store::get_request_detail_by_id(&app, row_id);
+        }
+        if let Some(req_id) = request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return store::get_request_detail(&app, req_id);
+        }
+        Ok(None)
+    })
+    .await
 }
 
 #[tauri::command]

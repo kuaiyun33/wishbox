@@ -319,6 +319,7 @@ fn open_logs_db(dir: &Path) -> Result<Connection, String> {
             thread_id TEXT,
             peer_ip TEXT NOT NULL DEFAULT '127.0.0.1',
             fallback_note TEXT,
+            client_request_id TEXT,
             request_payload TEXT,
             response_payload TEXT,
             attempts_json TEXT
@@ -337,7 +338,40 @@ fn open_logs_db(dir: &Path) -> Result<Connection, String> {
         "#,
     )
     .map_err(|e| format!("初始化请求日志表失败：{e}"))?;
+    ensure_request_logs_column(&conn, "client_request_id", "TEXT")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_req_client_request_id ON request_logs(client_request_id)",
+        [],
+    )
+    .map_err(|e| format!("创建 client_request_id 索引失败：{e}"))?;
     Ok(conn)
+}
+
+/// 向后兼容迁移 `request_logs` 表字段：若旧库缺少目标列则安全执行 `ALTER TABLE ADD COLUMN`。
+fn ensure_request_logs_column(
+    conn: &Connection,
+    column_name: &str,
+    column_def: &str,
+) -> Result<(), String> {
+    let exists = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(request_logs)")
+            .map_err(|e| format!("检查请求日志表结构失败：{e}"))?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("读取请求日志表字段失败：{e}"))?
+            .filter_map(Result::ok)
+            .collect();
+        cols.iter().any(|name| name.eq_ignore_ascii_case(column_name))
+    };
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE request_logs ADD COLUMN {column_name} {column_def}"),
+            [],
+        )
+        .map_err(|e| format!("迁移请求日志表字段 {column_name} 失败：{e}"))?;
+    }
+    Ok(())
 }
 
 /// 持久化会话亲和绑定，确保应用重启后活跃会话仍路由到原账号以保留上游 KV 缓存。
@@ -451,6 +485,7 @@ pub(crate) struct NewRequestLogRecord {
     pub(crate) thread_id: Option<String>,
     pub(crate) peer_ip: String,
     pub(crate) fallback_note: Option<String>,
+    pub(crate) client_request_id: Option<String>,
     pub(crate) request_payload: Option<String>,
     pub(crate) response_payload: Option<String>,
     pub(crate) attempts_json: Option<String>,
@@ -498,7 +533,7 @@ pub(crate) fn insert_request_log_in_dir(
             latency_ms, first_response_ms, output_generation_ms,
             input_tokens, output_tokens, total_tokens, cached_tokens, reasoning_tokens,
             estimated_cost_usd, session_id, thread_id, peer_ip, fallback_note,
-            request_payload, response_payload, attempts_json
+            client_request_id, request_payload, response_payload, attempts_json
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9,
@@ -507,7 +542,7 @@ pub(crate) fn insert_request_log_in_dir(
             ?19, ?20, ?21,
             ?22, ?23, ?24, ?25, ?26,
             ?27, ?28, ?29, ?30, ?31,
-            ?32, ?33, ?34
+            ?32, ?33, ?34, ?35
         )
         "#,
         params![
@@ -542,6 +577,7 @@ pub(crate) fn insert_request_log_in_dir(
             record.thread_id,
             record.peer_ip,
             record.fallback_note,
+            record.client_request_id,
             req_payload,
             resp_payload,
             record.attempts_json,
@@ -591,6 +627,7 @@ fn row_to_request_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceReques
         thread_id: row.get(29)?,
         peer_ip: row.get(30)?,
         fallback_note: row.get(31)?,
+        client_request_id: row.get(32)?,
     })
 }
 
@@ -600,7 +637,7 @@ const LOG_SELECT_COLUMNS: &str = "id, timestamp, request_id, account_id, account
     success, http_status, error_category, error_message, \
     latency_ms, first_response_ms, output_generation_ms, \
     input_tokens, output_tokens, total_tokens, cached_tokens, reasoning_tokens, \
-    estimated_cost_usd, session_id, thread_id, peer_ip, fallback_note";
+    estimated_cost_usd, session_id, thread_id, peer_ip, fallback_note, client_request_id";
 
 pub(crate) fn query_request_logs(
     app: &AppHandle,
@@ -659,7 +696,7 @@ pub(crate) fn query_request_logs_in_dir(
         let pattern = format!("%{}%", search.to_ascii_lowercase());
         let p = push_param(rusqlite::types::Value::Text(pattern));
         clauses.push(format!(
-            "(LOWER(request_id) LIKE {p} OR LOWER(account_alias) LIKE {p} OR LOWER(account_email) LIKE {p} OR LOWER(api_key_label) LIKE {p} OR LOWER(requested_model) LIKE {p} OR LOWER(error_message) LIKE {p})"
+            "(LOWER(request_id) LIKE {p} OR LOWER(COALESCE(client_request_id, '')) LIKE {p} OR LOWER(COALESCE(session_id, '')) LIKE {p} OR LOWER(COALESCE(thread_id, '')) LIKE {p} OR LOWER(account_alias) LIKE {p} OR LOWER(account_email) LIKE {p} OR LOWER(api_key_label) LIKE {p} OR LOWER(requested_model) LIKE {p} OR LOWER(error_message) LIKE {p})"
         ));
     }
 
@@ -714,29 +751,60 @@ pub(crate) fn query_request_logs_in_dir(
     })
 }
 
+fn row_to_request_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceRequestDetail> {
+    let log = row_to_request_log(row)?;
+    Ok(ServiceRequestDetail {
+        log,
+        request_payload: row.get(33)?,
+        response_payload: row.get(34)?,
+        attempts_json: row.get(35)?,
+    })
+}
+
+/// 按自增主键 `id` 精确读取请求详情，避免历史重复 `request_id` 互相遮蔽。
+pub(crate) fn get_request_detail_by_id(
+    app: &AppHandle,
+    id: i64,
+) -> Result<Option<ServiceRequestDetail>, String> {
+    let dir = service_data_dir(app)?;
+    get_request_detail_by_id_in_dir(&dir, id)
+}
+
+pub(crate) fn get_request_detail_by_id_in_dir(
+    dir: &Path,
+    id: i64,
+) -> Result<Option<ServiceRequestDetail>, String> {
+    let _guard = db_lock().lock().map_err(|e| e.to_string())?;
+    let conn = open_logs_db(dir)?;
+    let sql = format!(
+        "SELECT {LOG_SELECT_COLUMNS}, request_payload, response_payload, attempts_json FROM request_logs WHERE id = ?1 LIMIT 1"
+    );
+    conn.query_row(&sql, params![id], row_to_request_detail)
+        .optional()
+        .map_err(|e| format!("读取请求详情失败：{e}"))
+}
+
+/// 按 `request_id` 读取最新一条请求详情（仅用于兼容未传 `id` 的旧调用方）。
 pub(crate) fn get_request_detail(
     app: &AppHandle,
     request_id: &str,
 ) -> Result<Option<ServiceRequestDetail>, String> {
     let dir = service_data_dir(app)?;
+    get_request_detail_in_dir(&dir, request_id)
+}
+
+pub(crate) fn get_request_detail_in_dir(
+    dir: &Path,
+    request_id: &str,
+) -> Result<Option<ServiceRequestDetail>, String> {
     let _guard = db_lock().lock().map_err(|e| e.to_string())?;
-    let conn = open_logs_db(&dir)?;
+    let conn = open_logs_db(dir)?;
     let sql = format!(
         "SELECT {LOG_SELECT_COLUMNS}, request_payload, response_payload, attempts_json FROM request_logs WHERE request_id = ?1 ORDER BY id DESC LIMIT 1"
     );
-    let result = conn
-        .query_row(&sql, params![request_id], |row| {
-            let log = row_to_request_log(row)?;
-            Ok(ServiceRequestDetail {
-                log,
-                request_payload: row.get(32)?,
-                response_payload: row.get(33)?,
-                attempts_json: row.get(34)?,
-            })
-        })
+    conn.query_row(&sql, params![request_id], row_to_request_detail)
         .optional()
-        .map_err(|e| format!("读取请求详情失败：{e}"))?;
-    Ok(result)
+        .map_err(|e| format!("读取请求详情失败：{e}"))
 }
 
 pub(crate) fn today_start_ms() -> i64 {

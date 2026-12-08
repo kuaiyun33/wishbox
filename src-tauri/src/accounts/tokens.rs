@@ -37,6 +37,7 @@ pub(crate) fn refresh_profile_tokens_from_codex_home(
             .ok_or_else(|| "没有找到与当前 auth.json 匹配的账号 profile".to_string())?
     };
 
+    let synced_id = store.profiles[idx].id.clone();
     store.profiles[idx].summary = summary;
     store.profiles[idx].encrypted_auth_json = encrypt_secret(auth_json.as_bytes(), &key)?;
     store.profiles[idx].updated_at = now_string();
@@ -46,6 +47,9 @@ pub(crate) fn refresh_profile_tokens_from_codex_home(
         "已同步当前 auth.json token 到账号 profile",
     );
     save_store(&app, &store)?;
+    if crate::codex_service::routing::clear_auth_cooldown(&synced_id) {
+        let _ = app.emit("codex-service://updated", ());
+    }
     Ok(store_view(store))
 }
 
@@ -229,6 +233,7 @@ pub(crate) async fn refresh_all_profile_tokens(
 
         match refresh_auth_json_with_client(&client, &auth_json).await {
             Ok(updated_auth_json) => {
+                let refreshed_id = store.profiles[idx].id.clone();
                 store.profiles[idx].summary = summarize_auth(&updated_auth_json)?;
                 store.profiles[idx].encrypted_auth_json =
                     encrypt_secret(updated_auth_json.as_bytes(), &key)?;
@@ -236,6 +241,7 @@ pub(crate) async fn refresh_all_profile_tokens(
                 store.profiles[idx].usage.last_token_refresh_status = Some("ok".to_string());
                 store.profiles[idx].usage.last_token_refresh_error = None;
                 store.profiles[idx].updated_at = now_string();
+                crate::codex_service::routing::clear_auth_cooldown(&refreshed_id);
                 refreshed += 1;
             }
             Err(err) => {
@@ -263,6 +269,9 @@ pub(crate) async fn refresh_all_profile_tokens(
         ),
     );
     save_store(&app, &store)?;
+    if refreshed > 0 {
+        let _ = app.emit("codex-service://updated", ());
+    }
     Ok(TokenRefreshBatchResult {
         refreshed,
         skipped,

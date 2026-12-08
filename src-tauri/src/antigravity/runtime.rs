@@ -90,27 +90,39 @@ pub fn start(app: AppHandle) {
             last_run = Instant::now();
             NEXT_AUTO_REFRESH_AT.store(0, Ordering::Release);
 
-            match quota::refresh_all_accounts().await {
-                Ok(stats) => {
+            match quota::refresh_all_accounts_background().await {
+                Ok(outcome) => {
                     let now_ts = Utc::now().timestamp();
                     LAST_AUTO_REFRESH_AT.store(now_ts, Ordering::Release);
-                    let level = if stats.failed == 0 {
-                        "success"
-                    } else {
-                        "warning"
-                    };
-                    let summary = if stats.failed == 0 {
-                        format!("后台自动刷新完成：成功更新 {} 个账号配额", stats.success)
-                    } else {
-                        format!(
-                            "后台自动刷新完成：成功 {} 个，失败 {} 个",
-                            stats.success, stats.failed
-                        )
-                    };
-                    let _ = tokio::task::spawn_blocking(move || {
-                        store::append_event("自动刷新", summary, level);
-                    })
-                    .await;
+                    let stats = outcome.stats;
+                    // 仅在存在失败或至少 1 个账号发生实质配额/状态变化时写入操作记录，避免刷空历史手动记录
+                    if stats.failed > 0 || outcome.changed > 0 {
+                        let level = if stats.failed == 0 {
+                            "success"
+                        } else {
+                            "warning"
+                        };
+                        let summary = if stats.failed == 0 {
+                            format!(
+                                "后台自动刷新完成：检测 {} 个账号，{} 个配额/状态有更新",
+                                stats.success, outcome.changed
+                            )
+                        } else if outcome.changed > 0 {
+                            format!(
+                                "后台自动刷新完成：成功 {} 个（{} 个有更新），失败 {} 个",
+                                stats.success, outcome.changed, stats.failed
+                            )
+                        } else {
+                            format!(
+                                "后台自动刷新完成：成功 {} 个，失败 {} 个",
+                                stats.success, stats.failed
+                            )
+                        };
+                        let _ = tokio::task::spawn_blocking(move || {
+                            store::append_event("自动刷新", summary, level);
+                        })
+                        .await;
+                    }
                 }
                 Err(err) => {
                     let _ = tokio::task::spawn_blocking(move || {

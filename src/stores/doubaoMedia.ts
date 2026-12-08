@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { defineStore } from "pinia";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { acceptHMRUpdate, defineStore } from "pinia";
 import { ref } from "vue";
 import type {
   AddArkKeyItem,
@@ -7,6 +8,8 @@ import type {
   ConversationDetail,
   ConversationItem,
   DoubaoAccountStrategy,
+  DoubaoAlertState,
+  DoubaoAlertType,
   DoubaoLogsResponse,
   DoubaoMediaState,
   IsolationReport,
@@ -17,6 +20,18 @@ import type {
   UpdateCredentialsInput,
   VoicePresetItem,
 } from "../types/doubaoMedia";
+
+function createEmptyAlertState(): DoubaoAlertState {
+  return {
+    active: null,
+    soundEnabled: true,
+    totalAnomalyCount: 0,
+    highestSeverity: null,
+    summaryText: "",
+    lastDismissReason: null,
+    updatedAt: "",
+  };
+}
 
 export type DoubaoMediaTab = "overview" | "accounts" | "keys" | "sessions" | "logs" | "mcp";
 
@@ -93,8 +108,12 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
   const conversations = ref<ConversationItem[]>([]);
   const conversationsNote = ref<string>("");
   const logs = ref<DoubaoLogsResponse>({ activity: [], requests: [], boot: [] });
+  const alertState = ref<DoubaoAlertState>(createEmptyAlertState());
 
   let inflight: Promise<DoubaoMediaState | null> | null = null;
+  let alertUnlisten: UnlistenFn | null = null;
+  let alertListening = false;
+  let lastLogLimit = 150;
 
   async function reload(silent = false): Promise<DoubaoMediaState | null> {
     if (inflight) return inflight;
@@ -169,13 +188,26 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
 
   async function updateDoubaoAccount(
     id: string,
-    patch: { label?: string; enabled?: boolean; cdpPort?: number | null },
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      cdpPort?: number | null;
+      dailyQuotaLimit?: number | null;
+      resetDailyUsed?: boolean;
+    },
   ): Promise<DoubaoMediaState> {
     return await applyStateCommand("doubao_media_accounts_update", {
       id,
       label: patch.label ?? null,
       enabled: patch.enabled ?? null,
       cdpPort: patch.cdpPort ?? null,
+      dailyQuotaLimit:
+        patch.dailyQuotaLimit === undefined
+          ? null
+          : patch.dailyQuotaLimit === null
+            ? -1
+            : patch.dailyQuotaLimit,
+      resetDailyUsed: patch.resetDailyUsed ?? null,
     });
   }
 
@@ -189,6 +221,16 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
 
   async function resetDoubaoAccounts(id?: string): Promise<DoubaoMediaState> {
     return await applyStateCommand("doubao_media_accounts_reset", { id: id ?? null });
+  }
+
+  async function refreshDoubaoAccounts(id?: string): Promise<Record<string, unknown>> {
+    const res = await invoke<Record<string, unknown>>("doubao_media_accounts_refresh", { id: id ?? null });
+    await reload(true);
+    return res;
+  }
+
+  async function setDoubaoAccountsAutoRefresh(intervalSec: number): Promise<DoubaoMediaState> {
+    return await applyStateCommand("doubao_media_accounts_set_refresh", { intervalSec });
   }
 
   async function startGateway(): Promise<DoubaoMediaState> {
@@ -245,11 +287,29 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     return res;
   }
 
-  async function updateArkKey(id: string, patch: { label?: string; enabled?: boolean }): Promise<Record<string, unknown>> {
+  async function updateArkKey(
+    id: string,
+    patch: {
+      label?: string;
+      enabled?: boolean;
+      volcAccessKey?: string;
+      volcSecretKey?: string;
+      volcRegion?: string;
+      clearBillingCreds?: boolean;
+      manualLimits?: Record<string, { total: number; unit: string } | null>;
+      resetLocalUsage?: boolean;
+    },
+  ): Promise<Record<string, unknown>> {
     const res = await invoke<Record<string, unknown>>("doubao_media_ark_keys_update", {
       id,
       label: patch.label ?? null,
       enabled: patch.enabled ?? null,
+      volcAccessKey: patch.volcAccessKey ?? null,
+      volcSecretKey: patch.volcSecretKey ?? null,
+      volcRegion: patch.volcRegion ?? null,
+      clearBillingCreds: patch.clearBillingCreds ?? null,
+      manualLimits: patch.manualLimits ?? null,
+      resetLocalUsage: patch.resetLocalUsage ?? null,
     });
     await reload(true);
     return res;
@@ -275,6 +335,18 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
 
   async function testArkKeys(id?: string): Promise<Record<string, unknown>> {
     const res = await invoke<Record<string, unknown>>("doubao_media_ark_keys_test", { id: id ?? null });
+    await reload(true);
+    return res;
+  }
+
+  async function queryArkKeysQuota(id?: string): Promise<Record<string, unknown>> {
+    const res = await invoke<Record<string, unknown>>("doubao_media_ark_keys_query_quota", { id: id ?? null });
+    await reload(true);
+    return res;
+  }
+
+  async function setArkAutoRefresh(intervalSec: number): Promise<Record<string, unknown>> {
+    const res = await invoke<Record<string, unknown>>("doubao_media_ark_keys_set_refresh", { intervalSec });
     await reload(true);
     return res;
   }
@@ -313,6 +385,12 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     return res;
   }
 
+  async function generateVideo(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const res = await invoke<Record<string, unknown>>("doubao_media_generate_video", { payload });
+    void reload(true);
+    return res;
+  }
+
   async function continueConversation(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const res = await invoke<Record<string, unknown>>("doubao_media_continue_conversation", { payload });
     void reload(true);
@@ -335,7 +413,8 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     return await invoke<PreviewFileResponse>("doubao_media_read_preview_file", { filePath });
   }
 
-  async function loadLogs(limit = 120): Promise<DoubaoLogsResponse> {
+  async function loadLogs(limit = 150): Promise<DoubaoLogsResponse> {
+    lastLogLimit = limit;
     const res = await invoke<DoubaoLogsResponse>("doubao_media_read_logs", { limit });
     logs.value = res;
     return res;
@@ -343,7 +422,7 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
 
   async function clearLogs(scope: "activity" | "requests" | "boot" | "all"): Promise<void> {
     await invoke<void>("doubao_media_clear_logs", { scope });
-    await loadLogs();
+    await loadLogs(lastLogLimit);
   }
 
   async function installMcp(clientId: string): Promise<DoubaoMediaState> {
@@ -358,6 +437,55 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     await invoke<void>("doubao_media_open_target", { kind, pathOverride: pathOverride ?? null });
   }
 
+  async function loadAlertState(): Promise<DoubaoAlertState> {
+    const next = await invoke<DoubaoAlertState>("doubao_media_get_alert");
+    alertState.value = next;
+    return next;
+  }
+
+  async function ensureAlertListening(): Promise<void> {
+    if (alertListening) {
+      await loadAlertState().catch(() => {});
+      return;
+    }
+    alertListening = true;
+    try {
+      const off = await listen<DoubaoAlertState>("doubao-media://alert", (event) => {
+        if (event.payload) {
+          alertState.value = event.payload;
+        }
+      });
+      if (!alertListening) {
+        off();
+        return;
+      }
+      alertUnlisten = off;
+      await loadAlertState().catch(() => {});
+    } catch {
+      alertListening = false;
+    }
+  }
+
+  function stopAlertListening(): void {
+    alertListening = false;
+    alertUnlisten?.();
+    alertUnlisten = null;
+  }
+
+  async function dismissAlert(reason = "manual"): Promise<DoubaoAlertState> {
+    const next = await invoke<DoubaoAlertState>("doubao_media_dismiss_alert", { reason });
+    alertState.value = next;
+    return next;
+  }
+
+  async function previewAlertSound(alertType: DoubaoAlertType | string): Promise<string> {
+    return await invoke<string>("doubao_media_preview_alert_sound", { alertType });
+  }
+
+  async function stopAlertSound(): Promise<void> {
+    await invoke<void>("doubao_media_stop_alert_sound");
+  }
+
   return {
     state,
     loaded,
@@ -369,6 +497,7 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     conversations,
     conversationsNote,
     logs,
+    alertState,
     reload,
     startAll,
     stopAll,
@@ -383,6 +512,8 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     deleteDoubaoAccount,
     setDoubaoAccountStrategy,
     resetDoubaoAccounts,
+    refreshDoubaoAccounts,
+    setDoubaoAccountsAutoRefresh,
     startGateway,
     stopGateway,
     restartGateway,
@@ -400,10 +531,13 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     setArkStrategy,
     resetArkKeys,
     testArkKeys,
+    queryArkKeysQuota,
+    setArkAutoRefresh,
     loadPresets,
     loadConversations,
     readConversation,
     generateImage,
+    generateVideo,
     continueConversation,
     generateAudio,
     generateVoice,
@@ -413,5 +547,15 @@ export const useDoubaoMediaStore = defineStore("doubaoMedia", () => {
     installMcp,
     uninstallMcp,
     openTarget,
+    loadAlertState,
+    ensureAlertListening,
+    stopAlertListening,
+    dismissAlert,
+    previewAlertSound,
+    stopAlertSound,
   };
 });
+
+if (import.meta.hot) {
+  import.meta.hot.accept(acceptHMRUpdate(useDoubaoMediaStore, import.meta.hot));
+}

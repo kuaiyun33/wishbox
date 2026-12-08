@@ -45,21 +45,55 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     return pausedIdSet.value.has(accountId);
   }
 
+  type ReloadOutcome =
+    | { ok: true; data: CodexServiceState }
+    | { ok: false; message: string };
+  let inflightReload: Promise<ReloadOutcome> | null = null;
+  let pendingVisibleReloads = 0;
+
   async function reload(silent = false): Promise<CodexServiceState | null> {
-    if (!silent) loading.value = true;
+    // 复用在飞状态拉取，同时通过计数器保持 silent=false 的 loading 与 error 语义
+    if (!silent) {
+      pendingVisibleReloads += 1;
+      loading.value = true;
+    }
+    let task = inflightReload;
+    if (!task) {
+      const nextTask: Promise<ReloadOutcome> = invoke<CodexServiceState>("codex_service_get_state")
+        .then((next): ReloadOutcome => {
+          state.value = next;
+          loaded.value = true;
+          error.value = "";
+          return { ok: true, data: next };
+        })
+        .catch((cause): ReloadOutcome => ({
+          ok: false,
+          message: cause instanceof Error ? cause.message : String(cause),
+        }))
+        .finally(() => {
+          if (inflightReload === nextTask) {
+            inflightReload = null;
+          }
+        });
+      inflightReload = nextTask;
+      task = nextTask;
+    }
     try {
-      const next = await invoke<CodexServiceState>("codex_service_get_state");
-      state.value = next;
-      loaded.value = true;
-      error.value = "";
-      return next;
-    } catch (cause) {
+      const result = await task;
+      if (result.ok) {
+        return result.data;
+      }
       if (!silent) {
-        error.value = cause instanceof Error ? cause.message : String(cause);
+        error.value = result.message;
       }
       return null;
     } finally {
-      if (!silent) loading.value = false;
+      if (!silent) {
+        pendingVisibleReloads = Math.max(0, pendingVisibleReloads - 1);
+        if (pendingVisibleReloads === 0) {
+          loading.value = false;
+        }
+      }
     }
   }
 
@@ -343,8 +377,17 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     return await invoke<RequestLogPage>("codex_service_query_logs", { query });
   }
 
-  async function getLogDetail(requestId: string): Promise<ServiceRequestDetail | null> {
-    return await invoke<ServiceRequestDetail | null>("codex_service_get_log_detail", { requestId });
+  async function getLogDetail(idOrRequestId: number | string): Promise<ServiceRequestDetail | null> {
+    if (typeof idOrRequestId === "number") {
+      return await invoke<ServiceRequestDetail | null>("codex_service_get_log_detail", {
+        id: idOrRequestId,
+        requestId: null,
+      });
+    }
+    return await invoke<ServiceRequestDetail | null>("codex_service_get_log_detail", {
+      id: null,
+      requestId: idOrRequestId,
+    });
   }
 
   async function clearStats(): Promise<CodexServiceState> {

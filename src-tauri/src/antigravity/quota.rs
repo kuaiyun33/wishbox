@@ -518,6 +518,8 @@ fn build_quota_data(
             }
         }
     }
+    // 消除 HashMap 遍历顺序随机导致的序列化抖动
+    quota.models.sort_by(|a, b| a.name.cmp(&b.name));
 
     if let Some(summary) = quota_summary {
         if let Some(groups) = summary.get("groups").and_then(Value::as_array) {
@@ -742,17 +744,20 @@ async fn fetch_quota_network(token: &AntigravityTokenData) -> Result<QuotaFetchO
     })
 }
 
-/// 刷新单个账号并写回本地账号库
-pub async fn refresh_single_account(
+/// 后台自动批量刷新结果（在 `AntigravityRefreshStats` 基础上补充实质变更账号数）
+pub struct BackgroundRefreshOutcome {
+    pub stats: AntigravityRefreshStats,
+    pub changed: usize,
+}
+
+async fn refresh_single_account_with_mode(
     account_id: &str,
     skip_cache: bool,
-) -> Result<AntigravityAccount, String> {
+    force_persist: bool,
+) -> Result<(AntigravityAccount, bool), String> {
     let account = super::store::get_account(account_id)?;
     match fetch_quota_for_account(&account, skip_cache).await {
         Ok((quota, quota_error, maybe_token)) => {
-            if let Some(new_token) = maybe_token {
-                let _ = super::store::update_account_token(account_id, new_token);
-            }
             let disabled_reason = quota_error.as_ref().and_then(|e| {
                 if e.reason.as_deref() == Some("VALIDATION_REQUIRED") || e.validation_url.is_some()
                 {
@@ -761,11 +766,13 @@ pub async fn refresh_single_account(
                     None
                 }
             });
-            super::store::update_account_quota_result(
+            super::store::apply_account_quota_refresh(
                 account_id,
+                maybe_token,
                 Some(quota),
                 quota_error,
                 disabled_reason,
+                force_persist,
             )
         }
         Err(err) => {
@@ -783,27 +790,43 @@ pub async fn refresh_single_account(
                 validation_url: None,
                 timestamp: Utc::now().timestamp(),
             };
-            let _ = super::store::update_account_quota_result(
+            let _ = super::store::apply_account_quota_refresh(
                 account_id,
+                None,
                 None,
                 Some(qerr),
                 disabled_reason,
+                force_persist,
             );
             Err(err)
         }
     }
 }
 
-/// 并发批量刷新全部账号配额（最多 4 路并发）
-pub async fn refresh_all_accounts() -> Result<AntigravityRefreshStats, String> {
+/// 刷新单个账号并写回本地账号库（手动刷新，始终落盘更新 `last_updated`）
+pub async fn refresh_single_account(
+    account_id: &str,
+    skip_cache: bool,
+) -> Result<AntigravityAccount, String> {
+    refresh_single_account_with_mode(account_id, skip_cache, true)
+        .await
+        .map(|(updated, _)| updated)
+}
+
+async fn refresh_all_accounts_with_mode(
+    force_persist: bool,
+) -> Result<BackgroundRefreshOutcome, String> {
     let (accounts, _) = super::store::list_accounts_and_current()?;
     let total = accounts.len();
     if total == 0 {
-        return Ok(AntigravityRefreshStats {
-            total: 0,
-            success: 0,
-            failed: 0,
-            details: Vec::new(),
+        return Ok(BackgroundRefreshOutcome {
+            stats: AntigravityRefreshStats {
+                total: 0,
+                success: 0,
+                failed: 0,
+                details: Vec::new(),
+            },
+            changed: 0,
         });
     }
 
@@ -815,24 +838,30 @@ pub async fn refresh_all_accounts() -> Result<AntigravityRefreshStats, String> {
         let email = acc.email.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
-            match refresh_single_account(&id, true).await {
-                Ok(_) => (true, None),
-                Err(err) => (false, Some(format!("{email}: {err}"))),
+            match refresh_single_account_with_mode(&id, true, force_persist).await {
+                Ok((_, changed)) => (true, changed, None),
+                Err(err) => (false, false, Some(format!("{email}: {err}"))),
             }
         }));
     }
 
     let mut success = 0usize;
+    let mut changed = 0usize;
     let mut failed = 0usize;
     let mut details = Vec::new();
     for handle in handles {
         match handle.await {
-            Ok((true, _)) => success += 1,
-            Ok((false, Some(msg))) => {
+            Ok((true, is_changed, _)) => {
+                success += 1;
+                if is_changed {
+                    changed += 1;
+                }
+            }
+            Ok((false, _, Some(msg))) => {
                 failed += 1;
                 details.push(msg);
             }
-            Ok((false, None)) => failed += 1,
+            Ok((false, _, None)) => failed += 1,
             Err(err) => {
                 failed += 1;
                 details.push(format!("后台刷新任务异常: {err}"));
@@ -840,10 +869,71 @@ pub async fn refresh_all_accounts() -> Result<AntigravityRefreshStats, String> {
         }
     }
 
-    Ok(AntigravityRefreshStats {
-        total,
-        success,
-        failed,
-        details,
+    Ok(BackgroundRefreshOutcome {
+        stats: AntigravityRefreshStats {
+            total,
+            success,
+            failed,
+            details,
+        },
+        changed,
     })
+}
+
+/// 并发批量刷新全部账号配额（最多 4 路并发；手动触发，始终更新时间戳并落盘）
+pub async fn refresh_all_accounts() -> Result<AntigravityRefreshStats, String> {
+    refresh_all_accounts_with_mode(true)
+        .await
+        .map(|outcome| outcome.stats)
+}
+
+/// 后台定时并发刷新全部账号配额（无实质变化时跳过 `accounts.json` / `.bak` 写盘）
+pub async fn refresh_all_accounts_background() -> Result<BackgroundRefreshOutcome, String> {
+    refresh_all_accounts_with_mode(false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_model(remaining_fraction: f64, reset_time: &str) -> RawModelInfo {
+        RawModelInfo {
+            display_name: None,
+            quota_info: Some(RawQuotaInfo {
+                remaining_fraction: Some(remaining_fraction),
+                reset_time: Some(reset_time.to_string()),
+            }),
+        }
+    }
+
+    #[test]
+    fn build_quota_data_sorts_models_deterministically_by_name() {
+        let mut models = HashMap::new();
+        models.insert("gpt-4o".to_string(), raw_model(0.5, "2026-12-08T05:00:00Z"));
+        models.insert("gemini-2.5-pro".to_string(), raw_model(1.0, "2026-12-08T05:00:00Z"));
+        models.insert("claude-sonnet-4".to_string(), raw_model(0.8, "2026-12-08T05:00:00Z"));
+        models.insert("argon-preview".to_string(), raw_model(1.0, "2026-12-08T05:00:00Z"));
+        models.insert("carbon-v1".to_string(), raw_model(0.9, "2026-12-08T05:00:00Z"));
+        models.insert("unrelated-model".to_string(), raw_model(1.0, "2026-12-08T05:00:00Z"));
+
+        let quota = build_quota_data(
+            QuotaModelsResponse { models },
+            Some("PRO".to_string()),
+            Vec::new(),
+            None,
+            Some("proj-1".to_string()),
+            Some(false),
+        );
+        let names: Vec<&str> = quota.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "argon-preview",
+                "carbon-v1",
+                "claude-sonnet-4",
+                "gemini-2.5-pro",
+                "gpt-4o",
+            ]
+        );
+    }
 }

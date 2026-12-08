@@ -37,8 +37,11 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
   const error = ref("");
   let stateUnlisten: UnlistenFn | null = null;
   let pendingUnlisten: UnlistenFn | null = null;
+  let pendingCallback: ((request: PendingEmailRequest) => void) | null = null;
   let listenersStarted = false;
+  let listenGeneration = 0;
   let lastSuccessCount = 0;
+  let lastFailedCount = 0;
 
   async function reload(silent = false): Promise<void> {
     if (!silent) loading.value = true;
@@ -51,6 +54,7 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
       state.value = nextState;
       saved.value = nextSaved;
       lastSuccessCount = nextState.jobs.filter((job) => job.status === "success").length;
+      lastFailedCount = nextState.jobs.filter((job) => job.status === "failed").length;
       loaded.value = true;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
@@ -152,33 +156,58 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
   async function ensureListening(
     onPending?: (request: PendingEmailRequest) => void,
   ): Promise<void> {
+    // 即使监听已启动，后续传入的新回调也必须更新，避免子页面先无参调用吞掉全局回调
+    if (onPending) {
+      pendingCallback = onPending;
+    }
     if (listenersStarted) return;
     listenersStarted = true;
+    const gen = ++listenGeneration;
     try {
-      stateUnlisten = await listen<AutoLoginState>("codex-auto-login://state", (event) => {
+      const offState = await listen<AutoLoginState>("codex-auto-login://state", (event) => {
         const next = event.payload;
         state.value = next;
         loaded.value = true;
         const successCount = next.jobs.filter((job) => job.status === "success").length;
         const failedCount = next.jobs.filter((job) => job.status === "failed").length;
-        if (successCount !== lastSuccessCount || failedCount > 0) {
+        if (successCount !== lastSuccessCount || failedCount !== lastFailedCount) {
           lastSuccessCount = successCount;
+          lastFailedCount = failedCount;
           void reloadSaved().catch(() => {});
         }
       });
-      pendingUnlisten = await listen<PendingEmailRequest>("codex-auto-login://pending", (event) => {
-        onPending?.(event.payload);
+      if (!listenersStarted || gen !== listenGeneration) {
+        offState();
+        return;
+      }
+      stateUnlisten = offState;
+
+      const offPending = await listen<PendingEmailRequest>("codex-auto-login://pending", (event) => {
+        pendingCallback?.(event.payload);
       });
+      if (!listenersStarted || gen !== listenGeneration) {
+        offPending();
+        return;
+      }
+      pendingUnlisten = offPending;
     } catch {
-      listenersStarted = false;
+      if (gen === listenGeneration) {
+        stateUnlisten?.();
+        pendingUnlisten?.();
+        stateUnlisten = null;
+        pendingUnlisten = null;
+        listenersStarted = false;
+      }
     }
   }
 
   function stopListening(): void {
+    listenGeneration += 1;
     stateUnlisten?.();
     pendingUnlisten?.();
     stateUnlisten = null;
     pendingUnlisten = null;
+    pendingCallback = null;
     listenersStarted = false;
   }
 

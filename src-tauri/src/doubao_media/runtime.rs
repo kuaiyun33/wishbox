@@ -111,7 +111,7 @@ fn finish_login_watcher(account_id: &str, watcher_gen: u64) {
     }
 }
 
-fn is_account_logging_in(account_id: &str) -> bool {
+pub(crate) fn is_account_logging_in(account_id: &str) -> bool {
     login_watchers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -224,12 +224,16 @@ pub(crate) fn invalidate_probe_cache() {
     }
 }
 
-fn no_proxy_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+fn no_proxy_client_duration(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(timeout_secs))
+        .timeout(timeout)
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))
+}
+
+fn no_proxy_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+    no_proxy_client_duration(Duration::from_secs(timeout_secs))
 }
 
 /// 查找内置豆包媒体引擎目录（打包 `.app` 内资源优先，开发模式自动定位仓库内 `src-tauri/resources/doubao-media`）。
@@ -835,10 +839,10 @@ pub(crate) fn probe_cdp_worker_detail(port: u16) -> CdpProbeDetail {
           if (isVis(el, 120, 80)) { hasVerification = true; break; }
         }
         if (!hasVerification) {
-          for (const el of document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i]')) {
+          for (const el of document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i]')) {
             if (!isVis(el, 180, 100)) continue;
             const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-            if (txt && txt.length < 600 && /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|验证你是真人/.test(txt)) {
+            if (txt && txt.length < 600 && /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|点击.*完成验证|验证你是真人|请选择所有符合.*描述的图片|并拖拽到下方|拖拽到这里/.test(txt)) {
               hasVerification = true;
               break;
             }
@@ -1052,27 +1056,30 @@ pub(crate) fn start_account_worker_record(
         opts.mute_when_hidden = true;
 
         let already = crate::embedded_browser::has_session(app, &rec.session_id);
+        let was_visible = already && crate::embedded_browser::is_session_visible(app, &rec.session_id);
         crate::embedded_browser::ensure_session(app, opts)?;
         crate::embedded_browser::cdp_bridge::ensure_bridge(app, &rec.session_id, rec.cdp_port)?;
         store::write_account_worker_mode_in(data_dir, &rec.id, desired_mode);
 
-        let msg = if already {
-            format!(
-                "内置豆包工位「{}」已切换为{}（WKWebView，CDP {}，免重启保留登录态）",
-                rec.label,
-                if visible { "前台窗口" } else { "后台静默隐藏" },
-                rec.cdp_port
-            )
-        } else {
-            format!(
+        if !already {
+            let msg = format!(
                 "内置豆包工位「{}」已启动（WKWebView，模式：{}，CDP {}，零 Dock 占用）",
                 rec.label,
                 if visible { "前台窗口" } else { "后台静默隐藏" },
                 rec.cdp_port
-            )
-        };
-        store::append_boot_log_in(data_dir, &msg);
-        push_activity("success", "worker", msg, None);
+            );
+            store::append_boot_log_in(data_dir, &msg);
+            push_activity("success", "worker", msg, None);
+        } else if was_visible != visible {
+            // 显隐切换仅记录活动日志，不再污染启动引导日志 media_boot.log；若已处于目标可见态仅置顶聚焦，不重复刷屏
+            let msg = format!(
+                "内置豆包工位「{}」已切换为{}（WKWebView，CDP {}，免重启保留登录态）",
+                rec.label,
+                if visible { "前台窗口" } else { "后台静默隐藏" },
+                rec.cdp_port
+            );
+            push_activity("success", "worker", msg, None);
+        }
         emit_updated(app);
         return Ok(());
     }
@@ -1486,15 +1493,66 @@ pub(crate) fn start_login_flow(app: &AppHandle) -> Result<(), String> {
     start_account_login_flow(app, None)
 }
 
-/// 探测本地 HTTP 网关 `/v1/health`。
+/// 轻量探测本地 HTTP 网关 `/v1/health?fast=1`（不连 CDP、不扫 `ps`，超时 2500ms；兼容未实现 `fast` 参数的旧版网关）。
+pub(crate) fn probe_gateway_health_fast(port: u16) -> Option<Value> {
+    let client = no_proxy_client_duration(Duration::from_millis(2500)).ok()?;
+    let url = format!("http://127.0.0.1:{port}/v1/health?fast=1");
+    let resp = client.get(&url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().ok()
+}
+
+/// 探测本地 HTTP 网关完整 `/v1/health`（超时 6s，配合网关 3s 内存缓存与并发合并）。
 pub(crate) fn probe_gateway_health(port: u16) -> Option<Value> {
-    let client = no_proxy_client(3).ok()?;
+    let client = no_proxy_client(6).ok()?;
     let url = format!("http://127.0.0.1:{port}/v1/health");
     let resp = client.get(&url).send().ok()?;
     if !resp.status().is_success() {
         return None;
     }
     resp.json::<Value>().ok()
+}
+
+/// 扫描进程表中非僵尸态 `media_api_server.mjs` 进程，返回 `(has_any, has_foreign)`。
+fn scan_gateway_processes(expected_script: &str) -> (bool, bool) {
+    Command::new("/bin/ps")
+        .args(["-ax", "-o", "stat=,command="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .map(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let gw_lines: Vec<&str> = text
+                .lines()
+                .filter_map(|l| {
+                    let trimmed = l.trim_start();
+                    let mut parts = trimmed.splitn(2, char::is_whitespace);
+                    let stat = parts.next()?;
+                    if stat.starts_with('Z') {
+                        return None;
+                    }
+                    let cmd = parts.next()?.trim();
+                    cmd.contains("media_api_server.mjs").then_some(cmd)
+                })
+                .collect();
+            let foreign = gw_lines.iter().any(|l| !l.contains(expected_script));
+            (!gw_lines.is_empty(), foreign)
+        })
+        .unwrap_or((false, false))
+}
+
+/// 校验 `/v1/health` 响应是否确实来自本次 `spawn` 的网关进程（旧版无 `pid` 字段时退回检查子进程仍存活）。
+pub(crate) fn gateway_health_matches_spawned_pid(
+    health: &Value,
+    spawned_pid: u32,
+    child_still_alive: bool,
+) -> bool {
+    match health.get("pid").and_then(Value::as_u64) {
+        Some(pid) => pid == u64::from(spawned_pid),
+        None => child_still_alive,
+    }
 }
 
 pub(crate) fn stop_gateway(app: &AppHandle) -> Result<usize, String> {
@@ -1536,23 +1594,9 @@ pub(crate) fn start_gateway(app: &AppHandle) -> Result<(), String> {
     let server_script = PathBuf::from(&env.engine_dir).join("media_api_server.mjs");
     let expected_script = server_script.display().to_string();
     // 无论 /v1/health 是否暂时超时，先核对进程表中的 media_api_server.mjs 是否来自当前脚本路径
-    let (has_any_gw_proc, has_foreign_gw_proc) = Command::new("/bin/ps")
-        .args(["-ax", "-o", "command="])
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .map(|out| {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let gw_lines: Vec<&str> = text
-                .lines()
-                .filter(|l| l.contains("media_api_server.mjs"))
-                .collect();
-            let foreign = gw_lines.iter().any(|l| !l.contains(&expected_script));
-            (!gw_lines.is_empty(), foreign)
-        })
-        .unwrap_or((false, false));
+    let (has_any_gw_proc, has_foreign_gw_proc) = scan_gateway_processes(&expected_script);
 
-    let health_now = probe_gateway_health(cfg.gateway_port);
+    let health_now = probe_gateway_health_fast(cfg.gateway_port);
     let supports_multi_account = health_now
         .as_ref()
         .and_then(|h| h.pointer("/providers/doubaoAccounts"))
@@ -1563,7 +1607,49 @@ pub(crate) fn start_gateway(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    if has_foreign_gw_proc || (health_now.is_some() && !supports_multi_account) {
+    let mut should_replace_existing =
+        has_foreign_gw_proc || (health_now.is_some() && !supports_multi_account);
+
+    if !should_replace_existing {
+        let port_busy = TcpListener::bind(("127.0.0.1", cfg.gateway_port)).is_err();
+        if has_any_gw_proc || port_busy {
+            // 同版本网关进程已存活或端口已被占用：绝不盲目 spawn 新进程，先循环短暂等待并重试轻量探活
+            let wait_deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < wait_deadline {
+                if let Some(h) = probe_gateway_health_fast(cfg.gateway_port) {
+                    if h.pointer("/providers/doubaoAccounts").is_some() {
+                        set_last_error(None);
+                        return Ok(());
+                    }
+                    should_replace_existing = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            if !should_replace_existing {
+                let (still_any_gw, still_foreign_gw) = scan_gateway_processes(&expected_script);
+                if still_foreign_gw {
+                    should_replace_existing = true;
+                } else if still_any_gw {
+                    let err = format!(
+                        "检测到同版本本地媒体网关进程仍在运行，但端口 {} 在 6 秒内探活无响应（已跳过重复拉起），请先停止或重启网关",
+                        cfg.gateway_port
+                    );
+                    set_last_error(Some(err.clone()));
+                    return Err(err);
+                } else if TcpListener::bind(("127.0.0.1", cfg.gateway_port)).is_err() {
+                    let err = format!(
+                        "端口 {} 已被其他进程占用且媒体网关健康检查无响应，请释放端口或切换随机端口",
+                        cfg.gateway_port
+                    );
+                    set_last_error(Some(err.clone()));
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    if should_replace_existing {
         // 检测到旧版或其他路径的本地媒体网关仍在运行，自动平滑替换为当前版本
         let _ = stop_gateway(app);
         let release_deadline = Instant::now() + Duration::from_secs(5);
@@ -1599,11 +1685,21 @@ pub(crate) fn start_gateway(app: &AppHandle) -> Result<(), String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动本地媒体网关进程失败：{e}"))?;
+    let spawned_pid = child.id();
 
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(300));
         if let Ok(Some(status)) = child.try_wait() {
+            // 若因并发竞态（EADDRINUSE -> exit 0）退出且端口已有健康多账号网关，直接复用且不写假启动日志
+            if status.success() {
+                if let Some(h) = probe_gateway_health_fast(cfg.gateway_port) {
+                    if h.pointer("/providers/doubaoAccounts").is_some() {
+                        set_last_error(None);
+                        return Ok(());
+                    }
+                }
+            }
             let err = format!(
                 "本地媒体网关进程提前退出（exit={status}），请检查端口 {} 是否被其他程序占用",
                 cfg.gateway_port
@@ -1611,18 +1707,36 @@ pub(crate) fn start_gateway(app: &AppHandle) -> Result<(), String> {
             set_last_error(Some(err.clone()));
             return Err(err);
         }
-        if let Some(h) = probe_gateway_health(cfg.gateway_port)
-            && h.pointer("/providers/doubaoAccounts").is_some()
-        {
-            set_last_error(None);
-            let msg = format!("本地媒体网关已启动（http://127.0.0.1:{}）", cfg.gateway_port);
-            store::append_boot_log_in(&data_dir, &msg);
-            push_activity("success", "gateway", msg, None);
-            emit_updated(app);
-            return Ok(());
+        if let Some(h) = probe_gateway_health_fast(cfg.gateway_port) {
+            if h.pointer("/providers/doubaoAccounts").is_some() {
+                let child_alive = if h.get("pid").and_then(Value::as_u64).is_some() {
+                    true
+                } else {
+                    matches!(child.try_wait(), Ok(None))
+                };
+                if gateway_health_matches_spawned_pid(&h, spawned_pid, child_alive) {
+                    // 启动轻量后台 reaper 线程回收子进程，彻底杜绝 <defunct> 僵尸进程
+                    let _ = std::thread::Builder::new()
+                        .name(format!("doubao-gw-reaper-{spawned_pid}"))
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    set_last_error(None);
+                    let msg = format!("本地媒体网关已启动（http://127.0.0.1:{}）", cfg.gateway_port);
+                    store::append_boot_log_in(&data_dir, &msg);
+                    push_activity("success", "gateway", msg, None);
+                    emit_updated(app);
+                    return Ok(());
+                }
+                // 命中旧/并发网关 PID：绝不误判为本次新进程启动成功，继续等待本进程退出或就绪
+            }
         }
     }
 
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
     let err = format!(
         "本地媒体网关未能在 12 秒内监听端口 {}，可能存在端口冲突",
         cfg.gateway_port
@@ -1780,19 +1894,94 @@ pub(crate) fn run_node_engine_json(
     Ok(json!({ "ok": true, "output": stdout }))
 }
 
-/// 纯 Rust 直接读取脱敏后的 `ark_keys.json` 快照（毫秒级，零子进程，用于 UI 频繁刷新）。
+pub(crate) fn run_node_engine_json_stdin(
+    app: &AppHandle,
+    script_name: &str,
+    args: &[String],
+    stdin_payload: &Value,
+) -> Result<Value, String> {
+    use std::io::Write;
+    let cfg = store::load_config(app)?;
+    let env = detect_runtime_env(app, &cfg)?;
+    if !env.node_ready {
+        return Err("未检测到 Node.js，无法执行引擎命令".to_string());
+    }
+    let script = PathBuf::from(&env.engine_dir).join(script_name);
+    let mut cmd = Command::new(&env.node_bin);
+    cmd.arg(&script)
+        .args(args)
+        .env("DOUBAO_MEDIA_DATA_DIR", &env.data_dir)
+        .env("DOUBAO_PROFILE_DIR", &env.profile_dir)
+        .env("MEDIA_API_PORT", cfg.gateway_port.to_string())
+        .env("DOUBAO_CDP_PORT", cfg.cdp_port.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !env.browser_bin.is_empty() {
+        cmd.env("DOUBAO_BROWSER_BIN", &env.browser_bin);
+    }
+    if !env.python_bin.is_empty() {
+        cmd.env("DOUBAO_PYTHON_BIN", &env.python_bin);
+    }
+    if !env.ffmpeg_bin.is_empty() {
+        cmd.env("FFMPEG_BIN", &env.ffmpeg_bin);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动引擎脚本失败（{script_name}）：{e}"))?;
+    if let Some(mut sin) = child.stdin.take() {
+        let bytes = serde_json::to_vec(stdin_payload)
+            .map_err(|e| format!("序列化参数失败：{e}"))?;
+        let _ = sin.write_all(&bytes);
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("等待引擎脚本输出失败（{script_name}）：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if let Ok(val) = serde_json::from_str::<Value>(&stdout) {
+        if !out.status.success() && val.get("ok") == Some(&Value::Bool(false)) {
+            if let Some(err) = val.get("error").and_then(Value::as_str) {
+                return Err(err.to_string());
+            }
+        }
+        return Ok(val);
+    }
+    if !out.status.success() {
+        return Err(if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("脚本 {script_name} 执行失败")
+        });
+    }
+    Ok(json!({ "ok": true, "output": stdout }))
+}
+
+/// 纯 Rust 直接读取脱敏后的 `ark_keys.json` 快照（毫秒级，零子进程，绝不泄露明文 API Key / SK）。
 pub(crate) fn read_ark_pool_state_fast(data_dir: &Path) -> ArkPoolState {
     let path = store::ark_keys_path_in(data_dir);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let raw_val: Value = fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({ "strategy": "random", "keys": [] }));
+        .unwrap_or_else(|| json!({ "strategy": "random", "autoRefreshIntervalSec": 600, "keys": [] }));
 
     let strategy = raw_val
         .get("strategy")
         .and_then(Value::as_str)
         .unwrap_or("random")
+        .to_string();
+    let auto_refresh_interval_sec = raw_val
+        .get("autoRefreshIntervalSec")
+        .and_then(Value::as_u64)
+        .map(store::clamp_refresh_interval_sec)
+        .unwrap_or(600);
+    let last_quota_refresh_at = raw_val
+        .get("lastQuotaRefreshAt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
         .to_string();
 
     let mut keys = Vec::new();
@@ -1804,40 +1993,131 @@ pub(crate) fn read_ark_pool_state_fast(data_dir: &Path) -> ArkPoolState {
             if api_key.trim().is_empty() {
                 continue;
             }
+            let volc_ak = item.get("volcAccessKey").and_then(Value::as_str).unwrap_or("").trim();
+            let volc_sk = item.get("volcSecretKey").and_then(Value::as_str).unwrap_or("").trim();
+            let has_billing_creds = !volc_ak.is_empty() && !volc_sk.is_empty();
+            let masked_access_key = if volc_ak.is_empty() {
+                String::new()
+            } else {
+                store::mask_secret(volc_ak)
+            };
+            let volc_region = item
+                .get("volcRegion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("cn-beijing")
+                .to_string();
+
             let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-            let status = item
+            let raw_status = item
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("healthy")
                 .to_string();
             let cooldown_until = item.get("cooldownUntil").and_then(Value::as_i64).unwrap_or(0);
             let rem_sec = if cooldown_until > now_ms {
-                ((cooldown_until - now_ms) / 1000) as u64
+                ((cooldown_until - now_ms + 999) / 1000) as u64
             } else {
                 0
             };
+            let cooling = rem_sec > 0;
+            let raw_auto_paused = item.get("autoPaused").and_then(Value::as_bool).unwrap_or(false);
+            let auto_paused = enabled && (raw_auto_paused || (raw_status == "exhausted" && cooling));
+            let auto_pause_reason = if auto_paused {
+                let r = item.get("autoPauseReason").and_then(Value::as_str).unwrap_or("");
+                if r.is_empty() {
+                    "余额或免费额度不足".to_string()
+                } else {
+                    r.to_string()
+                }
+            } else {
+                String::new()
+            };
+            let effective_status = if !enabled {
+                "disabled".to_string()
+            } else if raw_status == "invalid" {
+                "invalid".to_string()
+            } else if auto_paused {
+                "exhausted".to_string()
+            } else if cooling {
+                raw_status.clone()
+            } else {
+                "healthy".to_string()
+            };
+            let healthy_now = enabled && !auto_paused && !cooling && effective_status == "healthy";
 
             summary.total += 1;
             if enabled {
                 summary.enabled += 1;
-                if status == "invalid" {
+                if auto_paused {
+                    summary.auto_paused += 1;
+                }
+                if effective_status == "invalid" {
                     summary.invalid += 1;
-                } else if status == "exhausted" && rem_sec > 0 {
+                } else if effective_status == "exhausted" {
                     summary.exhausted += 1;
-                    summary.cooling_down += 1;
-                } else if rem_sec > 0 {
+                    if cooling {
+                        summary.cooling_down += 1;
+                    }
+                } else if cooling {
                     summary.cooling_down += 1;
                 } else {
                     summary.healthy += 1;
                 }
+            } else {
+                summary.manual_disabled += 1;
             }
+
+            let manual_limits = item
+                .get("manualLimits")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut model_quotas = item
+                .get("modelQuotas")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = model_quotas.as_object_mut() {
+                for mk in ["audio", "image", "tts"] {
+                    if let Some(mq) = obj.get_mut(mk).and_then(Value::as_object_mut) {
+                        let m_cd_until = mq.get("cooldownUntil").and_then(Value::as_i64).unwrap_or(0);
+                        let m_rem = if m_cd_until > now_ms {
+                            ((m_cd_until - now_ms + 999) / 1000) as u64
+                        } else {
+                            0
+                        };
+                        mq.insert("cooldownRemainingSec".to_string(), json!(m_rem));
+                    }
+                }
+            }
+            let quota_snapshot = item
+                .get("quotaSnapshot")
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "source": "none",
+                        "availableBalance": null,
+                        "cashBalance": null,
+                        "creditLimit": null,
+                        "arrearsBalance": null,
+                        "currency": "CNY",
+                        "packageSummary": [],
+                        "lastCheckedAt": "",
+                        "error": ""
+                    })
+                });
 
             keys.push(ArkKeyEntry {
                 id: item.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
                 label: item.get("label").and_then(Value::as_str).unwrap_or("").to_string(),
                 masked_key: store::mask_secret(api_key),
+                has_billing_creds,
+                masked_access_key,
+                volc_region,
                 enabled,
-                status,
+                auto_paused,
+                auto_pause_reason,
+                status: effective_status,
+                healthy_now,
                 cooldown_remaining_sec: rem_sec,
                 success_count: item.get("successCount").and_then(Value::as_u64).unwrap_or(0),
                 fail_count: item.get("failCount").and_then(Value::as_u64).unwrap_or(0),
@@ -1853,6 +2133,9 @@ pub(crate) fn read_ark_pool_state_fast(data_dir: &Path) -> ArkPoolState {
                     .unwrap_or("")
                     .to_string(),
                 last_http_status: item.get("lastHttpStatus").and_then(Value::as_u64).unwrap_or(0),
+                manual_limits,
+                model_quotas,
+                quota_snapshot,
                 created_at: item
                     .get("createdAt")
                     .and_then(Value::as_str)
@@ -1864,6 +2147,8 @@ pub(crate) fn read_ark_pool_state_fast(data_dir: &Path) -> ArkPoolState {
 
     ArkPoolState {
         strategy,
+        auto_refresh_interval_sec,
+        last_quota_refresh_at,
         summary,
         keys,
     }
@@ -2057,7 +2342,7 @@ pub(crate) fn check_isolation(app: &AppHandle) -> Result<IsolationReport, String
     } else {
         "headless".to_string()
     };
-    let gw_running = probe_gateway_health(cfg.gateway_port).is_some();
+    let gw_running = probe_gateway_health_fast(cfg.gateway_port).is_some();
     let engine_note = if embedded_alive_count > 0 {
         "内置 WKWebView（多账号独立持久化分舱，零 Dock 占用）"
     } else {
@@ -2099,25 +2384,29 @@ pub(crate) fn read_preview_file(app: &AppHandle, file_path: &str) -> Result<Prev
     if !allowed_in_data && !allowed_in_project {
         return Err("仅允许预览豆包媒体数据目录或已配置工作区内的媒体产物文件".to_string());
     }
-    let meta = fs::metadata(&canonical).map_err(|e| format!("读取文件属性失败：{e}"))?;
-    if meta.len() > 18 * 1024 * 1024 {
-        return Err("文件超过 18MB，请直接在 Finder 中打开查看".to_string());
-    }
     let ext = canonical
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "wav" => "audio/wav",
-        "mp3" => "audio/mpeg",
-        "ogg" => "audio/ogg",
-        "m4a" => "audio/mp4",
+    let (mime, max_bytes) = match ext.as_str() {
+        "png" => ("image/png", 18 * 1024 * 1024),
+        "jpg" | "jpeg" => ("image/jpeg", 18 * 1024 * 1024),
+        "webp" => ("image/webp", 18 * 1024 * 1024),
+        "mp4" => ("video/mp4", 32 * 1024 * 1024),
+        "webm" => ("video/webm", 32 * 1024 * 1024),
+        "mov" => ("video/quicktime", 32 * 1024 * 1024),
+        "wav" => ("audio/wav", 18 * 1024 * 1024),
+        "mp3" => ("audio/mpeg", 18 * 1024 * 1024),
+        "ogg" => ("audio/ogg", 18 * 1024 * 1024),
+        "m4a" => ("audio/mp4", 18 * 1024 * 1024),
         _ => return Err(format!("不支持内联预览的文件类型：.{ext}")),
     };
+    let meta = fs::metadata(&canonical).map_err(|e| format!("读取文件属性失败：{e}"))?;
+    if meta.len() > max_bytes {
+        let mb = max_bytes / (1024 * 1024);
+        return Err(format!("文件超过 {mb}MB，请直接在 Finder 中打开查看"));
+    }
     let bytes = fs::read(&canonical).map_err(|e| format!("读取文件内容失败：{e}"))?;
     let b64 = STANDARD.encode(&bytes);
     Ok(PreviewFileResponse {
@@ -2253,6 +2542,21 @@ pub(crate) fn inspect_live_statuses(
         };
         total_visible_windows += acc_visible_windows;
 
+        let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let used_today = if rec.daily_used_date == today_str {
+            rec.daily_used_today
+        } else {
+            0
+        };
+        let daily_limit = rec.daily_quota_limit.filter(|&l| l > 0);
+        let daily_exhausted = daily_limit.map(|l| used_today >= l).unwrap_or(false);
+        let daily_quota = super::models::DoubaoDailyQuota {
+            limit: daily_limit,
+            used_today,
+            remaining: daily_limit.map(|l| l.saturating_sub(used_today)),
+            date: today_str,
+        };
+
         let rem_sec = if rec.cooldown_until > now_ms {
             ((rec.cooldown_until - now_ms + 999) / 1000) as u64
         } else {
@@ -2265,6 +2569,8 @@ pub(crate) fn inspect_live_statuses(
             "needs_verify".to_string()
         } else if logged_in == Some(false) || (rec.status == "login_required" && logged_in != Some(true)) {
             "login_required".to_string()
+        } else if daily_exhausted {
+            "exhausted".to_string()
         } else if cooling {
             if rec.status.is_empty() {
                 "error".to_string()
@@ -2277,7 +2583,25 @@ pub(crate) fn inspect_live_statuses(
             "healthy".to_string()
         };
 
+        let auto_paused = rec.enabled
+            && (rec.auto_paused
+                || effective_status == "exhausted"
+                || effective_status == "needs_verify"
+                || daily_exhausted);
+        let auto_pause_reason = if !auto_paused {
+            String::new()
+        } else if !rec.auto_pause_reason.is_empty() {
+            rec.auto_pause_reason.clone()
+        } else if effective_status == "needs_verify" {
+            "触发人机验证，待手动前台完成".to_string()
+        } else if let Some(lim) = daily_limit.filter(|_| daily_exhausted) {
+            format!("已达今日参考上限（{used_today}/{lim}），次日自动恢复")
+        } else {
+            "生图额度已达上限，自动临时暂停".to_string()
+        };
+
         let healthy_now = rec.enabled
+            && !auto_paused
             && !cooling
             && effective_status == "healthy"
             && cdp_alive
@@ -2299,6 +2623,9 @@ pub(crate) fn inspect_live_statuses(
         summary.total_pending += pending;
         if rec.enabled {
             summary.enabled += 1;
+            if auto_paused {
+                summary.auto_paused += 1;
+            }
             if cdp_alive {
                 summary.online += 1;
                 if logged_in == Some(true) {
@@ -2318,6 +2645,8 @@ pub(crate) fn inspect_live_statuses(
             } else if effective_status == "login_required" {
                 summary.login_required += 1;
             }
+        } else {
+            summary.manual_disabled += 1;
         }
 
         let account_hint = if !live_hint.is_empty() {
@@ -2335,9 +2664,13 @@ pub(crate) fn inspect_live_statuses(
             profile_dir: pdir.display().to_string(),
             is_default: rec.id == DEFAULT_ACCOUNT_ID,
             enabled: rec.enabled,
+            auto_paused,
+            auto_pause_reason,
             status: effective_status,
             healthy_now,
             cooldown_remaining_sec: rem_sec,
+            daily_quota,
+            last_quota_checked_at: rec.last_quota_checked_at.clone(),
             running: cdp_alive || acc_proc_count > 0,
             cdp_alive,
             logged_in,
@@ -2453,6 +2786,7 @@ pub(crate) fn inspect_live_statuses(
                     .unwrap_or("")
                     .to_string(),
                 images_ok: s.and_then(|v| v.get("imagesOk")).and_then(Value::as_u64).unwrap_or(0),
+                videos_ok: s.and_then(|v| v.get("videosOk")).and_then(Value::as_u64).unwrap_or(0),
                 audio_ok: s.and_then(|v| v.get("audioOk")).and_then(Value::as_u64).unwrap_or(0),
                 speech_ok: s.and_then(|v| v.get("speechOk")).and_then(Value::as_u64).unwrap_or(0),
                 errors: s.and_then(|v| v.get("errors")).and_then(Value::as_u64).unwrap_or(0),
@@ -2496,6 +2830,8 @@ pub(crate) fn inspect_live_statuses(
     let account_pool = DoubaoAccountPoolState {
         strategy: pool_file.strategy,
         last_account_id: pool_file.last_account_id,
+        auto_refresh_interval_sec: store::clamp_refresh_interval_sec(pool_file.auto_refresh_interval_sec),
+        last_quota_refresh_at: pool_file.last_quota_refresh_at,
         summary,
         accounts: entries,
     };
