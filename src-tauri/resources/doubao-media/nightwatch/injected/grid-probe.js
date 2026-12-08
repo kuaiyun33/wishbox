@@ -1,0 +1,282 @@
+/**
+ * 九宫格元素探针：在每个 frame 的自身文档内读取布局、选中状态和提交点击回执。
+ * 跨域通信仅提供快照与受前置条件约束的提交，不接受任意脚本或任意元素点击。
+ */
+(() => {
+  if (window.__WISHBOX_GRID__) return
+  const channel = 'wishbox-grid-v1'
+  const localOrigin = (value) => {
+    try { const url = new URL(value); return url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname) }
+    catch { return false }
+  }
+  const trustedParent = (origin) => (location.origin === 'https://rmc.bytedance.com'
+    && location.pathname.startsWith('/verifycenter/captcha/') && origin === 'https://www.doubao.com')
+    || (localOrigin(location.origin) && localOrigin(origin))
+  const instance = crypto.randomUUID()
+  let activeChallenge = null
+  let providerResult = null
+  // 当前 SDK 的父窗口协议为 JSON 字符串 {type:"success",data:...}。
+  // 只保留事件类型；不读取或记录 data 中的验证凭据。
+  if (window === window.top) window.addEventListener('message', (event) => {
+    if (!event.isTrusted || !activeChallenge?.armed || event.source !== activeChallenge.source
+      || event.origin !== activeChallenge.origin) return
+    let message
+    try { message = JSON.parse(event.data) } catch { return }
+    if (!['success', 'close', 'error'].includes(message?.type)) return
+    providerResult = { challengeId: activeChallenge.id, status: message.type, source: 'provider_message', at: Date.now() }
+  })
+  let revision = 0
+  let identity = ''
+  let submitElement = null
+  let submitClicks = 0
+  let trustedClicks = 0
+  let eventSequence = 0
+  const inputEvents = []
+  const describe = (el) => el?.nodeType === 1 ? {
+    tag: el.tagName, id: el.id, className: String(el.className?.baseVal ?? el.className ?? ''),
+    role: el.getAttribute('role'), draggable: el.getAttribute('draggable'),
+    selected: el.getAttribute('aria-selected'), checked: el.getAttribute('aria-checked'),
+    rect: rect(el),
+  } : null
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mousemove', 'mouseup', 'dragstart', 'dragenter', 'dragover', 'drop', 'dragend', 'click']) {
+    document.addEventListener(type, (event) => {
+      if ((type === 'mousemove' || type === 'pointermove') && !event.buttons) return
+      inputEvents.push({ seq: ++eventSequence, at: Date.now(), type, x: event.clientX, y: event.clientY,
+        buttons: event.buttons, trusted: event.isTrusted, defaultPrevented: event.defaultPrevented,
+        target: describe(event.target) })
+      if (inputEvents.length > 512) inputEvents.shift()
+    }, true)
+  }
+  const rect = (el) => {
+    const r = el.getBoundingClientRect()
+    return { x: r.left, y: r.top, width: r.width, height: r.height }
+  }
+  const visible = (el) => {
+    const r = el.getBoundingClientRect()
+    const s = getComputedStyle(el)
+    let opacity = 1
+    for (let node = el; node; node = node.parentElement) opacity *= Number(getComputedStyle(node).opacity)
+    return r.width > 2 && r.height > 2 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight
+      && s.display !== 'none' && s.visibility === 'visible' && opacity >= 0.1
+  }
+  const hit = (el) => {
+    const r = el.getBoundingClientRect()
+    const target = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    return Boolean(target && (el === target || el.contains(target)))
+  }
+  const label = (el) => (el.innerText || el.getAttribute('aria-label') || el.value || '').trim()
+
+  /** 按实际行列验证 3×3；豆包实测使用 canvas，不能只查 img。 */
+  function gridImages() {
+    const images = [...document.querySelectorAll('img,canvas')].filter((el) => {
+      if (el.matches('canvas.drager') || el.closest('.play-guide-mask')) return false
+      const r = el.getBoundingClientRect()
+      return visible(el) && r.width >= 40 && r.height >= 40 && Math.abs(r.width - r.height) <= Math.max(r.width, r.height) * 0.25
+    })
+    const groups = []
+    for (const seed of images) {
+      const size = seed.getBoundingClientRect()
+      const group = images.filter((el) => {
+        const r = el.getBoundingClientRect()
+        return Math.abs(r.width - size.width) <= size.width * 0.22 && Math.abs(r.height - size.height) <= size.height * 0.22
+      })
+      if (group.length !== 9 || groups.some((g) => g.every((cell) => group.includes(cell.img)))) continue
+      const cells = group.map((img) => {
+        let el = img
+        while (el.parentElement && el.parentElement !== document.body) {
+          const p = el.parentElement
+          const r = p.getBoundingClientRect()
+          if (p.querySelectorAll('img,canvas').length !== 1 || r.width > size.width * 1.3 || r.height > size.height * 1.3) break
+          el = p
+        }
+        return { el, img, r: rect(el) }
+      }).sort((a, b) => (a.r.y + a.r.height / 2) - (b.r.y + b.r.height / 2))
+      for (let row = 0; row < 3; row++) {
+        const line = cells.slice(row * 3, row * 3 + 3).sort((a, b) => a.r.x - b.r.x)
+        cells.splice(row * 3, 3, ...line)
+      }
+      const close = (a, b) => Math.abs(a - b) <= 8
+      const valid = cells.every((cell, i) => {
+        const row = Math.floor(i / 3), col = i % 3
+        return close(cell.r.y, cells[row * 3].r.y) && close(cell.r.x, cells[col].r.x)
+          && (col === 0 || cell.r.x >= cells[i - 1].r.x + cells[i - 1].r.width)
+          && (row === 0 || cell.r.y >= cells[i - 3].r.y + cells[i - 3].r.height)
+      })
+      if (valid) groups.push(cells)
+    }
+    return groups.length === 1 ? groups[0] : null
+  }
+
+  /** canvas 内容指纹用于识别换题；不读取组件内部答案或请求凭据。 */
+  function imageIdentity(image) {
+    if (image.tagName !== 'CANVAS') return image.currentSrc || image.src
+    const pixels = image.getContext('2d').getImageData(0, 0, image.width, image.height).data
+    let hash = 2166136261
+    for (const byte of pixels) hash = Math.imul(hash ^ byte, 16777619)
+    return `${image.width}x${image.height}:${hash >>> 0}`
+  }
+
+  /** 读取控件语义；字节图块的蓝框仅在同时存在移除标记时计为已选中。 */
+  function selected(cell) {
+    const nodes = [cell.el, ...cell.el.querySelectorAll('*')]
+    for (const node of nodes) {
+      if (node.matches('input[type="checkbox"]')) return node.checked
+      for (const name of ['aria-checked', 'aria-selected', 'data-selected']) {
+        if (node.getAttribute(name) === 'true') return true
+      }
+      if (/(?:^|[\s_-])(?:selected|checked)(?:$|[\s_-])/i.test(node.className?.baseVal ?? node.className ?? '')) return true
+    }
+    const style = getComputedStyle(cell.el)
+    const rgb = style.borderTopColor.match(/[\d.]+/g)?.map(Number) || []
+    const blue = parseFloat(style.borderTopWidth) >= 2 && rgb[2] > 150 && rgb[2] > rgb[0] * 1.4
+    const remove = nodes.some((n) => /close|remove|delete/i.test(`${n.className?.baseVal ?? n.className ?? ''} ${n.getAttribute('aria-label') || ''}`) || /^[×✕✖x]$/i.test(label(n)))
+    return Boolean(blue && remove)
+  }
+
+  /** 同一挑战的图片与题面决定版本；选中样式变化不会使版本失效。 */
+  function snapshot() {
+    const grid = gridImages()
+    if (!grid) return { ok: false, reason: '未找到唯一且规则的九宫格图片元素' }
+    // 实测 .vc-captcha-verify-pc-button 是左上角 opacity=.01 的透明副本；
+    // 可见按钮 .vc-captcha-verify-pb 通过伪元素绘制文字，没有 innerText。
+    const paintedButtons = [...document.querySelectorAll('.vc-captcha-verify-pb')].filter(visible)
+    const buttons = paintedButtons.length ? paintedButtons : [...document.querySelectorAll('button,[role="button"],input[type="submit"],a,div,span')]
+      .filter((el) => visible(el) && /^(提交|确认|确定|验证|Submit|Verify)$/i.test(label(el)))
+      .filter((el, _, all) => !all.some((other) => other !== el && el.contains(other)))
+    if (buttons.length !== 1) return { ok: false, reason: '无法唯一确定提交按钮' }
+    const button = buttons[0].closest('button,[role="button"],input[type="submit"],.vc-captcha-verify-pb') || buttons[0]
+    const zones = [...document.querySelectorAll('div,span')].filter((el) => visible(el) && /^拖拽到这里$/.test(label(el)))
+      .filter((el, _, all) => !all.some((other) => other !== el && el.contains(other)))
+    if (zones.length > 1) return { ok: false, reason: '投放区不唯一' }
+    const zone = zones[0]?.closest('.drag-area') || zones[0] || null
+    const text = (document.body.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean)
+    const prompt = text.filter((s) => !/^(提交|确认|确定|刷新|反馈|拖拽到这里|[\da-f]{16,})$/i.test(s)).slice(0, 4).join(' ').slice(0, 400)
+    let nextIdentity
+    try { nextIdentity = JSON.stringify([prompt, grid.map((c) => imageIdentity(c.img))]) }
+    catch { return { ok: false, reason: '无法读取题目图片指纹，不能确认是否换题' } }
+    if (identity !== nextIdentity) {
+      identity = nextIdentity
+      revision++
+      submitClicks = 0
+      trustedClicks = 0
+    }
+    submitElement = button
+    const disabled = Boolean(button.matches(':disabled') || button.closest('[aria-disabled="true"],[disabled]') || /(?:^|[\s_-])disable(?:d)?(?:$|[\s_-])/i.test(button.className))
+    return {
+      ok: true, challengeId: `${instance}:${revision}`, prompt, mode: zone ? 'drag' : 'click',
+      viewport: { width: innerWidth, height: innerHeight },
+      cells: grid.map((c, i) => ({ index: i + 1, rect: c.r, selected: selected(c), hit: hit(c.el) })),
+      dropZone: zone ? { rect: rect(zone), hit: hit(zone) } : null,
+      submit: { rect: rect(button), enabled: !disabled, hit: hit(button), clicks: submitClicks, trustedClicks },
+      errorText: text.filter((s) => /验证失败|请重试|操作超时|验证超时/.test(s)).join(' ').slice(0, 200),
+    }
+  }
+
+  document.addEventListener('click', (event) => {
+    if (submitElement && (event.target === submitElement || submitElement.contains(event.target))) {
+      submitClicks++
+      if (event.isTrusted) trustedClicks++
+    }
+  }, true)
+
+  /** DOM 提交兜底只允许在题目与选中集合仍完全一致、按钮可点击时执行。 */
+  function execute(request) {
+    const state = snapshot()
+    if (request.op === 'read') return state
+    // 只从当前题目的九个可见图块生成编号图，避免整页截图缩小后难以辨认。
+    if (request.op === 'image') {
+      if (!state.ok || state.challengeId !== request.challengeId) return { ok: false, reason: '题目已变化，取消图块采集' }
+      const cells = gridImages()
+      const sheet = document.createElement('canvas')
+      sheet.width = 720
+      sheet.height = 810
+      const context = sheet.getContext('2d')
+      context.fillStyle = '#ffffff'
+      context.fillRect(0, 0, sheet.width, sheet.height)
+      context.font = 'bold 20px sans-serif'
+      for (const [index, cell] of cells.entries()) {
+        const x = index % 3 * 240 + 10, y = Math.floor(index / 3) * 270
+        context.fillStyle = '#111111'
+        context.fillText(String(index + 1), x, y + 24)
+        context.drawImage(cell.img, x, y + 34, 220, 220)
+      }
+      return { ok: true, challengeId: state.challengeId, data: sheet.toDataURL('image/png').split(',')[1] }
+    }
+    if (request.op === 'diagnostics' && !state.ok) return { ok: false, reason: state.reason }
+    if (request.op === 'diagnostics') return {
+      ok: true, snapshot: state, at: Date.now(), location: location.origin + location.pathname,
+      viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio },
+      events: [...inputEvents], lastEventSequence: eventSequence,
+      images: [...document.querySelectorAll('img,canvas')].map((el) => ({ element: describe(el), parent: describe(el.parentElement), ancestor: describe(el.parentElement?.parentElement) })),
+      controls: [...document.querySelectorAll('button,[role="button"],input,[draggable]')].map(describe),
+      // 只记录元素描述与事件，避免外层页面借诊断接口读取 frame 的 HTML 或凭据。
+    }
+    if (request.op !== 'submit' || !state.ok) return { ok: false, reason: '不支持的操作或布局' }
+    const chosen = state.cells.filter((c) => c.selected).map((c) => c.index)
+    if (state.challengeId !== request.challengeId || JSON.stringify(chosen) !== JSON.stringify(request.selected)
+      || state.submit.clicks !== request.clicks || !state.submit.enabled || !state.submit.hit) {
+      return { ok: false, reason: '提交前置条件变化，取消兜底点击' }
+    }
+    submitElement.click()
+    return { ok: true, dispatched: true }
+  }
+
+  if (window !== window.top) {
+    window.addEventListener('message', (event) => {
+      if (event.source !== window.parent || !trustedParent(event.origin) || event.data?.channel !== channel || !event.ports[0]) return
+      try { event.ports[0].postMessage(execute(event.data)) }
+      catch (error) { event.ports[0].postMessage({ ok: false, reason: String(error) }) }
+      finally { event.ports[0].close() }
+    })
+  }
+
+  /** 将子 frame 的 CSS 矩形映射到顶层视口；旋转或嵌套的未知布局不猜。 */
+  async function request(op = 'read', expected = {}) {
+    if (op === 'result') return providerResult?.challengeId === expected.challengeId
+      ? { ok: true, ...providerResult } : { ok: false, reason: '未收到本题的验证成功回执' }
+    if (op === 'arm') {
+      if (!activeChallenge || activeChallenge.id !== expected.challengeId) return { ok: false, reason: '提交题目已变化' }
+      activeChallenge.armed = true
+      return { ok: true }
+    }
+    const frames = [...document.querySelectorAll('iframe')].filter((f) => visible(f) && /captcha|verifycenter|verify/i.test(f.src))
+    if (!frames.length) {
+      if (op === 'diagnostics' && window === window.top && !snapshot().ok) return { ok: false, reason: '当前没有验证文档，不采集业务页面 HTML' }
+      return execute({ op, ...expected })
+    }
+    if (frames.length !== 1) return { ok: false, reason: '同时存在多个验证 frame' }
+    const frame = frames[0]
+    const transform = getComputedStyle(frame).transform
+    if (transform !== 'none') {
+      const m = new DOMMatrixReadOnly(transform)
+      if (!m.is2D || m.b !== 0 || m.c !== 0 || m.a <= 0 || m.d <= 0) return { ok: false, reason: '不支持旋转的验证 frame' }
+    }
+    const url = new URL(frame.src, location.href)
+    if (!/^https?:$/.test(url.protocol)) return { ok: false, reason: '验证 frame 来源不可读取' }
+    if (!(location.origin === 'https://www.doubao.com' && url.origin === 'https://rmc.bytedance.com'
+      && url.pathname.startsWith('/verifycenter/captcha/'))
+      && !(localOrigin(location.origin) && localOrigin(url.origin))) return { ok: false, reason: '验证来源不在允许范围内' }
+    const state = await new Promise((resolve) => {
+      const ports = new MessageChannel()
+      const finish = (value) => { clearTimeout(timer); ports.port1.close(); resolve(value) }
+      const timer = setTimeout(() => finish({ ok: false, reason: '验证 frame 元素探针未响应' }), 1500)
+      ports.port1.onmessage = (event) => finish(event.data)
+      frame.contentWindow.postMessage({ channel, op, ...expected }, url.origin, [ports.port2])
+    })
+    if (state?.ok && (op === 'image' || (op === 'read' && !activeChallenge?.armed))) {
+      if (activeChallenge?.id !== state.challengeId) providerResult = null
+      activeChallenge = { id: state.challengeId, source: frame.contentWindow, origin: url.origin, armed: false }
+    }
+    if (!state?.ok || op !== 'read') return op === 'diagnostics' ? { ...state, frameRect: rect(frame), parentViewport: { width: innerWidth, height: innerHeight } } : state
+    const r = frame.getBoundingClientRect()
+    const sx = r.width / frame.offsetWidth, sy = r.height / frame.offsetHeight
+    const map = (box) => ({ x: r.left + (frame.clientLeft + box.x) * sx, y: r.top + (frame.clientTop + box.y) * sy, width: box.width * sx, height: box.height * sy })
+    for (const item of [...state.cells, state.dropZone, state.submit].filter(Boolean)) {
+      item.rect = map(item.rect)
+      const p = item.rect
+      item.hit = item.hit && document.elementFromPoint(p.x + p.width / 2, p.y + p.height / 2) === frame
+    }
+    return { ...state, viewport: { width: innerWidth, height: innerHeight } }
+  }
+  window.__WISHBOX_GRID__ = Object.freeze({ request })
+})()

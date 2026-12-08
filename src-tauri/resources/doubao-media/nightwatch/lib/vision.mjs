@@ -29,7 +29,7 @@ export const CHALLENGE_TYPES = Object.freeze(['slide', 'click', 'grid', 'text', 
  */
 export function buildVisionPrompt({ typeHint = '', viewport = null, extra = '' } = {}) {
   const sizeLine = viewport
-    ? `截图尺寸为 ${viewport.width}×${viewport.height} 像素，坐标请用 0~1 的归一化值（左上角为 0,0，右下角为 1,1）。`
+    ? `页面 CSS 视口为 ${viewport.width}×${viewport.height}，截图可能因设备像素比而更大。坐标请用 0~1 的归一化值（左上角为 0,0，右下角为 1,1），不要混用 CSS 像素与截图像素。`
     : '坐标请用 0~1 的归一化值（左上角为 0,0，右下角为 1,1）。'
 
   return [
@@ -40,7 +40,7 @@ export function buildVisionPrompt({ typeHint = '', viewport = null, extra = '' }
     '1) 判断验证类型，只能是下列之一：',
     '   slide  = 有滑块，需要按住拖到缺口（拼图/滑动条）',
     '   click  = 需要点击一个或多个指定文字/图标',
-    '   grid   = 需要按顺序点击网格里的图片格子',
+    '   grid   = 从规则九宫格中选出全部符合题意的图片，操作可能是点击，也可能是拖拽',
     '   text   = 需要输入字符/算术结果/短信码',
     '   unknown= 不是验证界面，或无法判断',
     '2) 给出操作目标：',
@@ -49,21 +49,29 @@ export function buildVisionPrompt({ typeHint = '', viewport = null, extra = '' }
     '     - releaseTarget: 拖动结束时应到达的位置（缺口中心，或语义上的终点）',
     '     - 如果看不到缺口，releaseTarget 给 null，并把 confidence 调低',
     '   click 类型：target 给第一个要点的目标；其余目标按点击顺序放进 points 数组',
-    '   grid  类型：points 按顺序给出所有需要选中的格子中心（只需选中的，不要给未选中的）',
+    '   grid 类型：固定九宫格按从左到右、从上到下编号 1~9，只在 selectedCells 数组返回答案编号，不输出格子、投放区或提交按钮坐标。',
     '     - 如果界面要求"拖拽到下方/拖拽到这里"这类动作，mode 给 "drag"，',
-    '       并把下方那个接收区的中心填进 dropZone；否则 mode 给 "click"，dropZone 为 null',
-    '     - 有"提交/确认/确定"按钮时，把按钮中心填进 submitTarget；没有则为 null',
+    '       mode 仅作描述，坐标和按钮由浏览器元素探针读取。',
+    '     - 先准确读取题目，特别检查“不/非/没有/所有”等限定；类别、颜色、数量和动作条件必须同时满足。',
+    '     - 固定编号：第一行 1,2,3；第二行 4,5,6；第三行 7,8,9。只编号原始九格，不把下方投放区缩略图或蓝框当作额外图片。',
+    '     - 逐格独立检查九张图，先识别主体及关键特征，再判断是否满足完整题意；相似图片也要逐一核对，不能从一格推断其它格。',
+    '     - 注意相似外形与局部裁切、物品本身与背景、用途与摆放场景的区别。背景里出现相关物体不等于主体符合条件；不要把模糊形状补成想象中的物品。',
+    '     - 蓝框、叉号、已拖入或当前选中只表示操作状态，不是正确答案提示。不要照抄上一次答案，换题必须重新查看。',
+    '     - 输出 cells 数组恰好九项，依次包含 index、label（简短可见物体名称）、match（true/false/null）；看不清或语义有歧义时用 null 并降低 confidence。',
+    '     - 最后复核 selectedCells 恰好等于 cells 中 match=true 的编号，不能遗漏或额外选择；无需输出长篇推理，只保留可核对的观察。',
+    '   click 类型有"提交/确认/确定"按钮时，把按钮中心填进 submitTarget；没有则为 null',
     '   text  类型：target 给输入框中心，answer 给应填写的字符',
     '',
     '只输出一个 JSON 对象，不要 markdown 代码块，不要解释文字：',
     '{"type":"slide|click|grid|text|unknown","target":{"x":0.0,"y":0.0},"releaseTarget":{"x":0.0,"y":0.0}|null,' +
-      '"points":[{"x":0.0,"y":0.0}],"mode":"click|drag","dropZone":{"x":0.0,"y":0.0}|null,' +
+      '"points":[{"x":0.0,"y":0.0}],"selectedCells":[1,3],"cells":[{"index":1,"label":"可见主体","match":true}],"mode":"click|drag","dropZone":{"x":0.0,"y":0.0}|null,' +
       '"submitTarget":{"x":0.0,"y":0.0}|null,"answer":"","confidence":0.0,"reason":"一句话说明你看到了什么"}',
     '',
     '注意：',
     '- 如果画面里既有滑块又有其他元素，以真正的验证控件为准。',
     '- 坐标必须落在对应控件的中心，不要给边缘。',
-    '- confidence 是 0~1 的实数，低于 0.5 表示你自己也不确定。',
+    '- confidence 是完整答案的可信度，不是仅识别出题型的可信度；任何一格不确定都不能给高置信度。',
+    '- 九宫格只输出 type、mode、cells、selectedCells、confidence、reason，省略所有坐标字段。',
     typeHint ? `- 提示：检测层初步判断为 ${typeHint}，请以画面为准，可以推翻它。` : '',
     extra ? `- 补充说明：${extra}` : '',
   ]
@@ -180,6 +188,7 @@ export function normalizeVisionResult(parsed, { viewport = null } = {}) {
 
   const rawPoints = Array.isArray(parsed.points) ? parsed.points : Array.isArray(parsed.targets) ? parsed.targets : []
   const points = rawPoints.map(coercePoint).filter(Boolean)
+  const selectedCells = Array.isArray(parsed.selectedCells) ? parsed.selectedCells : []
 
   // "拖拽到下方"类题型需要两个额外坐标：接收区 与 提交按钮。
   // 注意不能和 releaseTarget 混用：滑块的 releaseTarget 是单个终点，
@@ -200,7 +209,9 @@ export function normalizeVisionResult(parsed, { viewport = null } = {}) {
   if (type === 'slide') {
     if (!target) problems.push('缺少滑块手柄位置')
     if (!releaseTarget) problems.push('缺少拖动终点')
-  } else if (type === 'click' || type === 'grid') {
+  } else if (type === 'grid') {
+    if (!selectedCells.length || selectedCells.some((n) => !Number.isInteger(n) || n < 1 || n > 9) || new Set(selectedCells).size !== selectedCells.length) problems.push('九宫格必须返回唯一的 1~9 答案编号')
+  } else if (type === 'click') {
     if (!target && !points.length) problems.push('缺少点击目标')
     if (mode === 'drag' && !dropZone) problems.push('要求拖拽但缺少投放区位置')
   } else if (type === 'text') {
@@ -218,6 +229,8 @@ export function normalizeVisionResult(parsed, { viewport = null } = {}) {
     dropZone,
     submitTarget,
     mode,
+    selectedCells,
+    cells: Array.isArray(parsed.cells) ? parsed.cells.map((cell) => ({ index: cell?.index, label: String(cell?.label || '').slice(0, 100), match: cell?.match })) : [],
     points: points.length ? points : target ? [target] : [],
     answer,
     confi: undefined,

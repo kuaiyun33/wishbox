@@ -351,6 +351,10 @@ pub fn run_auto_login_e2e_acceptance() -> Result<(), String> {
     accounts::auto_login::e2e::run_e2e_acceptance()
 }
 
+/// 隔离的原生输入测试入口，不启动账号池或后台业务。
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub use embedded_browser::native_input_e2e::run_native_input_e2e;
+
 /// 构建桌面运行时并安装原生截图和设置服务。
 pub fn run() {
     let app = tauri::Builder::default()

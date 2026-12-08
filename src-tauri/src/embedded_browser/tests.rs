@@ -85,3 +85,21 @@ fn server_ws_frame_encoding_is_unmasked_across_lengths() {
     assert_eq!(guess_mime_from_path(Path::new("a.PNG")), "image/png");
     assert_eq!(guess_mime_from_path(Path::new("bgm.mp3")), "audio/mpeg");
 }
+
+/// 重现按钮高 32px、标题栏偏移 32px 时整次点击落在按钮外的问题。
+#[cfg(target_os = "macos")]
+#[test]
+fn native_input_respects_content_origin_and_rejects_stale_viewport() {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    let bounds = rect(0.0, 0.0, 1280.0, 786.0);
+    let layout = rect(0.0, 32.0, 1280.0, 754.0);
+    let point = super::native_mouse_view_point(bounds, layout, true, 777.0, 622.0, Some(754.0)).unwrap();
+    assert_eq!(point, NSPoint::new(777.0, 654.0));
+    assert!(super::native_mouse_view_point(bounds, layout, true, 777.0, 622.0, Some(828.0)).is_err());
+    assert!(super::native_mouse_view_point(bounds, layout, true, 777.0, 755.0, Some(754.0)).is_err());
+    // 普通无覆盖标题栏的视图，以及非翻转坐标系不叠加固定 32px。
+    let content = rect(0.0, 0.0, 1280.0, 754.0);
+    assert_eq!(super::native_mouse_view_point(content, content, true, 777.0, 622.0, None).unwrap(), NSPoint::new(777.0, 622.0));
+    assert_eq!(super::native_mouse_view_point(content, content, false, 777.0, 622.0, None).unwrap(), NSPoint::new(777.0, 132.0));
+}

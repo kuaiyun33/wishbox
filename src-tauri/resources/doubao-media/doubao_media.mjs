@@ -54,7 +54,7 @@ import {
   refreshExpiredAccountCooldowns,
   sanitizeAccountId,
 } from './doubao_account_pool.mjs'
-import { handleVerificationFailure, tryProactiveAutoPass } from './nightwatch/integrate.mjs'
+import { handleVerificationFailure } from './nightwatch/integrate.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const WORKSPACE_ROOT = getDataDir()
@@ -1554,19 +1554,9 @@ export async function getDoubaoStatus(portOrAccount = DEFAULT_CDP_PORT) {
   try {
     await bridge.connect()
     const loggedIn = await bridge.isLoggedIn()
-    let hasVerification = await bridge.detectVerificationChallenge().catch(() => false)
-
-    // 探活看到验证弹窗时直接接手处理（而不是只标记 needs_verify 等人）。
-    // 处理掉了就把 hasVerification 归零，账号不会被暂停，下一轮派发照常。
-    if (hasVerification) {
-      const resolved = await tryProactiveAutoPass({
-        accountId: accountId || DEFAULT_ACCOUNT_ID,
-        bridge,
-        log: (level, msg, extra) =>
-          console.log(`[nightwatch:${level}] ${msg}`, extra ? JSON.stringify(extra).slice(0, 300) : ''),
-      }).catch(() => false)
-      if (resolved) hasVerification = false
-    }
+    // 健康检查只读页面，不能派发验证操作，也不能把“任务已启动”当成“验证通过”。
+    // 读取失败向上传递，让调用方返回不可用，禁止默认为没有弹窗。
+    const hasVerification = await bridge.detectVerificationChallenge()
     const accountHint = loggedIn === true ? await bridge.getAccountHint().catch(() => '') : ''
     const href = await bridge.session.evaluate('location.href').catch(() => '')
     return {
@@ -1575,6 +1565,7 @@ export async function getDoubaoStatus(portOrAccount = DEFAULT_CDP_PORT) {
       loggedIn,
       hasVerification,
       accountHint,
+      // 此字段仅表示当前页面就绪；账号是否可分配由账号池的暂停状态和 healthyNow 决定。
       ready: Boolean(loggedIn === true && !hasVerification),
       isolatedSilent: true,
       href,

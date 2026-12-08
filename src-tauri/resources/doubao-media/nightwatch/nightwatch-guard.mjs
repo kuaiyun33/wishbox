@@ -40,7 +40,7 @@ function parseArgs(argv) {
 /** 读配置：优先环境变量，其次本地配置文件，都没有就返回空（AI 未配置）。 */
 function loadConfig() {
   // 与软件内集成层一致：readLiveAiConfig 读取数据目录的 .env.local（按 mtime 热重载）
-  const liveAi = readLiveAiConfig({ maxTokens: 512, temperature: 0 })
+  const liveAi = readLiveAiConfig({ maxTokens: 1800, temperature: 0 })
   const fromEnv = liveAi.baseUrl
     ? {
         ai: liveAi,

@@ -5,7 +5,7 @@
 //! 以及未来的外部脚本无需修改即可透明连接。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -35,6 +35,7 @@ struct BridgeEntry {
 }
 
 static BRIDGES: OnceLock<Mutex<HashMap<String, BridgeEntry>>> = OnceLock::new();
+static CONNECTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn bridges_map() -> &'static Mutex<HashMap<String, BridgeEntry>> {
     BRIDGES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -509,6 +510,7 @@ async fn run_ws_session(
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let net_enabled = Arc::new(AtomicBool::new(false));
     let conn_alive = Arc::new(AtomicBool::new(true));
+    let input_owner = CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed);
 
     // 独立写任务：保证响应帧、Pong 帧与 Network 事件有序无竞争写出
     let writer_task = tauri::async_runtime::spawn(async move {
@@ -626,6 +628,7 @@ async fn run_ws_session(
                         let sid_cmd = session_id.clone();
                         let tx_cmd = tx.clone();
                         let net_cmd = Arc::clone(&net_enabled);
+                        let alive_cmd = Arc::clone(&conn_alive);
                         let should_close_browser = method == "Browser.close";
 
                         tauri::async_runtime::spawn(async move {
@@ -636,6 +639,8 @@ async fn run_ws_session(
                                 &method,
                                 params,
                                 net_cmd,
+                                input_owner,
+                                alive_cmd,
                             )
                             .await;
                             let reply = match res {
@@ -667,6 +672,7 @@ async fn run_ws_session(
     }
 
     conn_alive.store(false, Ordering::Relaxed);
+    let _ = super::release_native_input(input_owner);
     drop(tx);
     let _ = net_task.await;
     let _ = writer_task.await;
@@ -680,6 +686,8 @@ async fn dispatch_cdp_method(
     method: &str,
     params: Value,
     net_enabled: Arc<AtomicBool>,
+    input_owner: u64,
+    conn_alive: Arc<AtomicBool>,
 ) -> Result<Value, String> {
     match method {
         "Runtime.enable" | "Page.enable" | "DOM.enable" | "Page.setWebLifecycleState" => {
@@ -959,8 +967,18 @@ async fn dispatch_cdp_method(
                 EvalOutcome::Exception(msg) => Err(msg),
             }
         }
-        // 原生鼠标事件（真实 NSEvent）。用于跨域 iframe 里的验证码：
+        // 系统输入队列中的原生鼠标事件（CGEvent）。用于跨域 iframe 里的验证码：
         // 页面内合成事件到不了 iframe 内部，必须让 WebKit 自己路由。
+        "Nightwatch.prepareNativeInput" => {
+            if let Err(error) = super::prepare_native_input(&app, &session_id, input_owner, conn_alive).await {
+                let _ = super::cancel_native_input(input_owner);
+                if super::restore_native_input(&app, &session_id, input_owner).await.is_err() {
+                    let _ = super::release_native_input(input_owner);
+                }
+                return Err(error);
+            }
+            Ok(json!({}))
+        }
         "Nightwatch.dispatchNativeMouse" => {
             let kind = params
                 .get("type")
@@ -969,29 +987,31 @@ async fn dispatch_cdp_method(
                 .to_string();
             let x = params.get("x").and_then(Value::as_f64).unwrap_or(f64::NAN);
             let y = params.get("y").and_then(Value::as_f64).unwrap_or(f64::NAN);
-            if !x.is_finite() || !y.is_finite() {
+            if kind != "mouseReleased" && (!x.is_finite() || !y.is_finite()) {
                 return Err("Nightwatch.dispatchNativeMouse 缺少有效坐标".to_string());
             }
             let buttons = params
                 .get("buttons")
                 .and_then(Value::as_i64)
                 .unwrap_or(if kind == "mousePressed" { 1 } else { 0 });
-            // 视口高度用于 Y 翻转（必须用页面视口，不能用视图高度，见 send_native_mouse 注释）
+            // 拒绝定位后视口发生变化的旧坐标。
             let viewport_height = params.get("viewportHeight").and_then(Value::as_f64);
             let sid = session_id.clone();
             let app_ref = app.clone();
-            send_native_mouse(&app_ref, &sid, &kind, x, y, buttons, viewport_height).await?;
+            if let Err(error) = send_native_mouse(&app_ref, &sid, &kind, x, y, buttons, viewport_height, input_owner).await {
+                let _ = super::cancel_native_input(input_owner);
+                if super::restore_native_input(&app, &session_id, input_owner).await.is_err() {
+                    let _ = super::release_native_input(input_owner);
+                }
+                return Err(error);
+            }
             Ok(json!({}))
         }
         // 收尾：把工位切回后台静默。
         // 原生输入要求窗口可见并成为 key window，验证通过后必须还原，
         // 否则夜间无人值守会一直有个窗口敞在前台。
         "Nightwatch.restoreHidden" => {
-            let app_ref = app.clone();
-            let sid = session_id.clone();
-            tauri::async_runtime::spawn_blocking(move || hide_session(&app_ref, &sid))
-                .await
-                .map_err(|e| format!("任务中断：{e}"))??;
+            super::restore_native_input(&app, &session_id, input_owner).await?;
             Ok(json!({}))
         }
         "Nightwatch.debugGeometry" => {

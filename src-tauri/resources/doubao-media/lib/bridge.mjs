@@ -801,35 +801,33 @@ export class DoubaoBridge {
     } catch { return null }
   }
 
-  /** 只读检测当前页面是否出现人机/安全验证浮层（绝不点击或绕过，仅用于快速失败并提示用户手动验证）。 */
+  /** 只读检测当前页面是否出现人机/安全验证浮层；读取失败抛错，不能伪装成没有弹窗。 */
   async detectVerificationChallenge() {
-    try {
-      return Boolean(await this.session.evaluate(`(() => {
-        try {
-          const isVisible = (el, minW = 120, minH = 80) => {
-            if (!el) return false
-            const st = getComputedStyle(el)
-            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false
-            const r = el.getBoundingClientRect()
-            return r.width >= minW && r.height >= minH && r.bottom > 0 && r.right > 0
-          }
-          const widgets = document.querySelectorAll(
-            'iframe[src*="captcha"],iframe[src*="verify"],[id*="captcha" i],[class*="captcha" i],[class*="secsdk" i],[class*="verify-modal" i],[class*="tt-verify" i]'
-          )
-          for (const el of widgets) {
-            if (isVisible(el, 120, 80)) return true
-          }
-          const modals = document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i]')
-          const re = /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|点击.*完成验证|验证你是真人|请选择所有符合.*描述的图片|并拖拽到下方|拖拽到这里/
-          for (const m of modals) {
-            if (!isVisible(m, 180, 100)) continue
-            const txt = (m.innerText || m.textContent || '').replace(/\\s+/g, ' ').trim()
-            if (txt && txt.length < 600 && re.test(txt)) return true
-          }
-          return false
-        } catch { return false }
-      })()`))
-    } catch { return false }
+    const present = await this.session.evaluate(`(() => {
+      const isVisible = (el, minW = 120, minH = 80) => {
+        if (!el) return false
+        const st = getComputedStyle(el)
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false
+        const r = el.getBoundingClientRect()
+        return r.width >= minW && r.height >= minH && r.bottom > 0 && r.right > 0
+      }
+      const widgets = document.querySelectorAll(
+        'iframe[src*="captcha"],iframe[src*="verify"],[id*="captcha" i],[class*="captcha" i],[class*="secsdk" i],[class*="verify-modal" i],[class*="tt-verify" i]'
+      )
+      for (const el of widgets) {
+        if (isVisible(el, 120, 80)) return true
+      }
+      const modals = document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i]')
+      const re = /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|点击.*完成验证|验证你是真人|请选择所有符合.*描述的图片|并拖拽到下方|拖拽到这里/
+      for (const m of modals) {
+        if (!isVisible(m, 180, 100)) continue
+        const txt = (m.innerText || m.textContent || '').replace(/\\s+/g, ' ').trim()
+        if (txt && txt.length < 600 && re.test(txt)) return true
+      }
+      return false
+    })()`)
+    if (typeof present !== 'boolean') throw new Error('验证状态读取失败：返回值不是布尔值')
+    return present
   }
 
   /** 只读获取当前登录账号的简短昵称提示（仅用于多账号列表区分，绝不读取敏感凭据）。 */
@@ -1976,7 +1974,7 @@ export class DoubaoBridge {
     }
 
     const checkSubmitted = async () => {
-      if (await this.detectVerificationChallenge().catch(() => false)) {
+      if (await this.detectVerificationChallenge()) {
         throwCoded('VERIFICATION_REQUIRED', '发送消息时触发豆包安全验证，请前台手动完成验证（绝不自动绕过）', false)
       }
       const cur = await this.getComposerSendState({ requireButton: true })

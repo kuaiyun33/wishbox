@@ -9,14 +9,12 @@
  * 依赖的外部能力（都已存在或被本次改动补上）：
  *   - Runtime.evaluate   → 注入页内探针、读 DOM/几何
  *   - Page.captureScreenshot → 原生 WKWebView 快照（本次新增，走 takeSnapshot）
- *   - Input.dispatchMouseEvent / Input.insertText → 操作
+ *   - Nightwatch.dispatchNativeMouse → macOS 系统输入队列中的原生鼠标事件
+ *   - Input.dispatchMouseEvent / Input.insertText → 页内合成鼠标与文本输入
  *
- * 已知的硬限制（来自实测与 WebKit 源码）：
- *   1. WKWebView 不转发 NSEventTypeMouseMoved，桥接的鼠标移动走的是合成事件，
- *      event.isTrusted === false。滑块类验证如果需要可信移动轨迹，在 WKWebView 里
- *      无法只靠公开 API 做到（WebKit 自己的 safaridriver 用了私有 API）。
- *   2. 因此本模块对"点选/输入"类验证成功率显著高于"滑块"类。
- *      滑块类会尽力尝试，但必须配合有界重试与最终停机，不能假装一定成功。
+ * 原生拖拽需要辅助功能授权、可见且持有焦点的窗口。直接向窗口发送 NSEvent
+ * 不会保持 WebKit 的鼠标按住状态，因此使用 CGEvent 的系统输入队列。
+ * 事件已发送不代表页面已接受；九宫格逐格复核选中状态与提交点击回执。
  *
  * 边界：只操作本机、本人已登录会话里自己账号的验证弹窗；不绕过第三方鉴权，
  *       不伪造身份，不破解加密挑战。
@@ -27,8 +25,34 @@ import { matchSignal, fuseSignals, guessTypeFromText } from './lib/signals.mjs'
 import { buildDragTrajectory, delayForStep, toViewportPoint } from './lib/geometry.mjs'
 import { createRetryBudget, createCircuitBreaker } from './lib/retry.mjs'
 import { maskSecret, sanitizeDeep } from './lib/mask.mjs'
+import { executeGridPlan, validateGridAnswer, GridActionError } from './grid.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** 原生鼠标共享桌面焦点，所有账号必须串行持有；排队超时可取消。 */
+let nativeInputTail = Promise.resolve()
+export async function acquireNativeInput(signal) {
+  signal?.throwIfAborted()
+  const previous = nativeInputTail
+  let release
+  nativeInputTail = new Promise((resolve) => { release = resolve })
+  let abort
+  try {
+    await Promise.race([
+      previous,
+      new Promise((_, reject) => {
+        abort = () => reject(signal.reason)
+        signal?.addEventListener('abort', abort, { once: true })
+      }),
+    ])
+    signal?.throwIfAborted()
+    return release
+  } catch (error) {
+    // 取消排队也不能让后面的账号越过仍在操作的前驱。
+    previous.then(release)
+    throw error
+  } finally { signal?.removeEventListener('abort', abort) }
+}
 
 /** 探针源码路径（相对本文件）。调用方也可以用 probeSource 直接传入。 */
 export const PROBE_RELATIVE_PATH = '../../../nightwatch/extension/injected/probe.mjs'
@@ -51,11 +75,20 @@ export const GUARD_RESULT = Object.freeze({
  * 与 `lib/bridge.mjs` 里的会话对象接口保持一致（send / evaluate），
  * 这样可以复用它已有的连接管理，而不必重造一条 WebSocket。
  */
-function createTransportFromSession(session) {
+function createTransportFromSession(session, getSignal) {
   return {
-    send: (method, params = {}) => session.send(method, params),
+    send: async (method, params = {}) => {
+      const cleanup = method === 'Nightwatch.restoreHidden' || params?.type === 'mouseReleased'
+      if (!cleanup) getSignal()?.throwIfAborted()
+      const result = await session.send(method, params)
+      // 鼠标事件返回后由上层记录回执并执行释放清理，再处理取消。
+      if (!cleanup && !params?.type?.startsWith('mouse')) getSignal()?.throwIfAborted()
+      return result
+    },
     evaluate: async (expression) => {
+      getSignal()?.throwIfAborted()
       const r = await session.evaluate(expression)
+      getSignal()?.throwIfAborted()
       return r
     },
   }
@@ -71,7 +104,10 @@ function createTransportFromSession(session) {
  * @param {object} [p.logger] 日志器（info/warn/error/debug）
  */
 export function createGuard({ session, getConfig, probeSource, logger = null, onStep = null }) {
-  const transport = createTransportFromSession(session)
+  let runSignal = null
+  let releaseNativeInput = null
+  let pressedPoint = null
+  const transport = createTransportFromSession(session, () => runSignal)
   // 连续 N 次挑战都失败就整体停机，等人介入；不与单次重试次数混为一个维度
   const breaker = createCircuitBreaker({ maxConsecutive: 4 })
 
@@ -129,6 +165,16 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     } catch {
       return null
     }
+  }
+
+  /** 保存元素、事件和画面证据；诊断失败不改变动作结果。 */
+  async function recordDiagnostics(attempt, stage) {
+    try {
+      const details = await session.evaluate("window.__WISHBOX_GRID__ ? window.__WISHBOX_GRID__.request('diagnostics') : ({ok:false,reason:'未安装 frame 探针'})")
+      await onStep?.({ type: 'diagnostics', attempt, stage, details })
+      const shot = await session.send('Page.captureScreenshot', { format: 'png' })
+      await onStep?.({ type: 'screenshot', attempt, stage, base64: shot.data })
+    } catch (error) { log.warn('nightwatch.diagnostics_failed', String(error?.message || error), { attempt, stage }) }
   }
 
   /** 截图，返回 base64（不带 data URL 前缀）。 */
@@ -194,11 +240,12 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     for (let i = 1; i <= maxAttempts; i += 1) {
       let r
       try {
-        r = await vision.recognize(opts)
+        r = await vision.recognize({ ...opts, signal: runSignal })
       } catch (e) {
         r = { ok: false, error: `视觉调用异常：${String(e?.message || e)}` }
       }
 
+      runSignal?.throwIfAborted()
       if (r?.ok) return r
 
       const status = Number(r?.status || 0)
@@ -256,21 +303,14 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       return { kind: 'slide', from, to }
     }
 
-    if (ident.type === 'click' || ident.type === 'grid') {
+    if (ident.type === 'grid') return { kind: 'grid', selectedCells: validateGridAnswer(ident) }
+
+    if (ident.type === 'click') {
       const pts = (ident.points?.length ? ident.points : [ident.target]).filter(Boolean)
       const mapped = pts.map((p) => toViewportPoint(p, { width: vw, height: vh })).filter(Boolean)
       if (!mapped.length) return null
 
-      // "选出所有符合的，并拖拽到下方"这类题：必须逐个把图拖到投放区，
-      // 只点击是过不去的（真实豆包验证就是这个形态）。
-      if (ident.mode === 'drag' && ident.dropZone) {
-        const zone = toViewportPoint(ident.dropZone, { width: vw, height: vh })
-        const submit = ident.submitTarget
-          ? toViewportPoint(ident.submitTarget, { width: vw, height: vh })
-          : null
-        if (!zone) return null
-        return { kind: 'grid_drag', points: mapped, dropZone: zone, submitTarget: submit }
-      }
+      if (ident.mode === 'drag') return null
 
       // 即便是纯点击型，只要有"提交/确认"按钮就必须带上——
       // 否则会停在"已选中但没提交"的状态，验证永远不过。
@@ -292,7 +332,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
   /**
    * 统一鼠标事件入口。
    *
-   * nativeMode 为真时走 `Nightwatch.dispatchNativeMouse`（真实 NSEvent），
+   * nativeMode 为真时走 `Nightwatch.dispatchNativeMouse`（系统 CGEvent），
    * 否则走桥接的 `Input.dispatchMouseEvent`（页面内合成事件）。
    *
    * 为什么必须区分：验证码在**跨域 iframe** 里时，合成事件只能打到
@@ -306,14 +346,19 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     const py = Math.round(Number(y) || 0)
     const t0 = Date.now()
     stats.events += 1
+    await onStep?.({ type: 'input', phase: 'before', event: kind, requested: { x: px, y: py }, buttons, native: nativeMode })
+    if (kind === 'mousePressed') pressedPoint = { x: px, y: py }
+    if (pressedPoint && kind === 'mouseMoved') pressedPoint = { x: px, y: py }
     if (nativeMode) {
-      await transport.send('Nightwatch.dispatchNativeMouse', {
+      const result = await transport.send('Nightwatch.dispatchNativeMouse', {
         type: kind,
         x: px,
         y: py,
         buttons,
         viewportHeight: nativeViewportHeight || undefined,
       })
+      if (kind === 'mouseReleased') pressedPoint = null
+      await onStep?.({ type: 'input', phase: 'sent', event: kind, requested: { x: px, y: py }, buttons, native: true, result: result || null })
       const dt = Date.now() - t0
       stats.lastEventAt = Date.now()
       if (dt > stats.slowestEventMs) stats.slowestEventMs = dt
@@ -321,6 +366,8 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       return
     }
     await transport.send('Input.dispatchMouseEvent', { type: kind, x: px, y: py, button: kind === 'mouseMoved' && buttons === 0 ? 'none' : 'left', buttons })
+    if (kind === 'mouseReleased') pressedPoint = null
+    await onStep?.({ type: 'input', phase: 'sent', event: kind, requested: { x: px, y: py }, buttons, native: false })
     const dt2 = Date.now() - t0
     stats.lastEventAt = Date.now()
     if (dt2 > stats.slowestEventMs) stats.slowestEventMs = dt2
@@ -342,20 +389,6 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
   }
 
   /**
-   * 兜底定位「提交」按钮。
-   *
-   * 视觉模型偶尔会漏给 submitTarget，但界面上按钮位置很固定：
-   * 弹窗右下角。这时直接按相对位置推算，比"没有坐标就不点"要好——
-   * 停在未确认状态等于白做一轮。
-   *
-   * 用 0.72 / 0.90 这组经验值之前先在真实界面上核对过：
-   * 豆包九宫格弹窗的「提交」在弹窗右下角，约占视口宽 0.7、高 0.9。
-   */
-  function guessSubmitPoint(vw, vh) {
-    return { x: Math.round(vw * 0.72), y: Math.round(vh * 0.90) }
-  }
-
-  /**
    * 逐个点击目标，**最后点提交**。
    *
    * 之前的实现只点选不打提交，导致界面停在"已选中 6 个但没确认"的状态，
@@ -373,6 +406,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       await sleep(80)
       await mouseEvent('mouseReleased', p.x, p.y, 0)
       await sleep(220)
+      stats.clicks += 1
       log.info('nightwatch.click_item', `第 ${i + 1}/${points.length} 个已点`, {
         x: Math.round(p.x), y: Math.round(p.y),
       })
@@ -383,84 +417,12 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       await mouseEvent('mousePressed', submitTarget.x, submitTarget.y, 1)
       await sleep(90)
       await mouseEvent('mouseReleased', submitTarget.x, submitTarget.y, 0)
-      log.info('nightwatch.click_submit', '已点提交', {
+      stats.clicks += 1
+      log.info('nightwatch.click_submit', '已发送提交点击，仍需确认页面结果', {
         x: Math.round(submitTarget.x), y: Math.round(submitTarget.y),
       })
     } else {
       log.warn('nightwatch.no_submit', '没有提交按钮坐标，可能停在未确认状态')
-    }
-  }
-
-  /**
-   * 逐个把选中的图拖到投放区，最后点提交。
-   *
-   * 为什么要"拖"而不是"点"：豆包这类验证要求把图片移动到下方接收区，
-   * 单击只会选中，不会提交，验证永远不通过。
-   */
-  async function dispatchGridDrag(points, dropZone, submitTarget) {
-    const cfg = getConfig()
-    const tStart = Date.now()
-    log.info('nightwatch.griddrag_begin', `开始逐个拖拽 ${points.length} 个目标到投放区`, {
-      count: points.length,
-      dropZone: { x: Math.round(dropZone.x), y: Math.round(dropZone.y) },
-      submit: submitTarget ? { x: Math.round(submitTarget.x), y: Math.round(submitTarget.y) } : null,
-      native: nativeMode,
-    })
-    for (const [idx, from] of points.entries()) {
-      const tItem = Date.now()
-      // 每次落点都轻微错开，避免完全重合（真实用户不会精确叠在同一像素）
-      const jitterX = ((idx % 3) - 1) * 6
-      const jitterY = (Math.floor(idx / 3) % 3 - 1) * 4
-      const to = { x: dropZone.x + jitterX, y: dropZone.y + jitterY }
-
-      const steps = Math.max(8, cfg?.action?.maxTrajectorySteps ?? 32)
-
-      // 关键：绝不能从格子中心直线拖到投放区。
-      // 直线会**穿过其他格子**，那些格子被路过的指针"蹭"上，于是出现
-      // "洗衣机/炉子也被选中"——实测截图里正是这个现象。
-      //
-      // 绕行策略：
-      //   1) 先按住并原地小幅上移（触发拖拽开始）
-      //   2) 横向移到网格**外侧**的走廊（避开所有格子）
-      //   3) 沿走廊向下走到底部
-      //   4) 再横向回到投放区落点
-      // 全程只经过空白区域，不会误选别的图。
-      const corridorX = Math.max(dropZone.x, from.x) + 60  // 网格右侧空白带
-      const topY = Math.max(8, Math.min(from.y, dropZone.y) - 40)
-
-      const leg1 = buildDragTrajectory({ fromX: from.x, fromY: from.y, toX: from.x, toY: topY, steps: Math.max(4, Math.round(steps / 6)) })
-      const leg2 = buildDragTrajectory({ fromX: from.x, fromY: topY, toX: corridorX, toY: topY, steps: Math.max(4, Math.round(steps / 3)) })
-      const leg3 = buildDragTrajectory({ fromX: corridorX, fromY: topY, toX: corridorX, toY: to.y, steps: Math.max(6, Math.round(steps / 3)) })
-      const leg4 = buildDragTrajectory({ fromX: corridorX, fromY: to.y, toX: to.x, toY: to.y, steps: Math.max(4, Math.round(steps / 6)) })
-
-      await mouseEvent('mouseMoved', from.x, from.y, 0)
-      await mouseEvent('mousePressed', from.x, from.y, 1)
-      let sent = 0
-      for (const leg of [leg1, leg2, leg3, leg4]) {
-        for (const p of leg.slice(1)) {
-          await mouseEvent('mouseMoved', p.x, p.y, 1)
-          sent += 1
-          await sleep(Math.min(14, delayForStep(sent, steps * 2)))
-        }
-      }
-      await mouseEvent('mouseReleased', to.x, to.y, 0)
-      await sleep(320)
-      log.info('nightwatch.griddrag_item', `第 ${idx + 1}/${points.length} 个拖拽完成 ${Date.now() - tItem}ms`, {
-        from: { x: Math.round(from.x), y: Math.round(from.y) },
-        to: { x: Math.round(to.x), y: Math.round(to.y) },
-      })
-      stats.drags += 1
-    }
-    log.info('nightwatch.griddrag_end', `全部拖拽完成，总耗时 ${Date.now() - tStart}ms`, {
-      drags: stats.drags, events: stats.events, slowestEventMs: stats.slowestEventMs,
-    })
-
-    if (submitTarget) {
-      await sleep(260)
-      await mouseEvent('mouseMoved', submitTarget.x, submitTarget.y, 0)
-      await mouseEvent('mousePressed', submitTarget.x, submitTarget.y, 1)
-      await sleep(80)
-      await mouseEvent('mouseReleased', submitTarget.x, submitTarget.y, 0)
     }
   }
 
@@ -524,7 +486,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     }
   }
 
-  async function waitForClear({ windowMs = 8000, stableTicks = 3 } = {}) {
+  async function waitForClear({ windowMs = 8000, stableTicks = 3, challengeId = null } = {}) {
     const started = Date.now()
     let ok = 0
     let ticks = 0
@@ -540,8 +502,11 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       if (cleared) {
         ok += 1
         if (ok >= stableTicks) {
-          log.info('nightwatch.clear_confirmed', `复检通过（连续 ${ok} 次确认真无验证）`, { waitedMs: Date.now() - started, ticks })
-          return { passed: true, waitedMs: Date.now() - started }
+          const receipt = challengeId ? await transport.evaluate(`window.__WISHBOX_GRID__.request('result', ${JSON.stringify({ challengeId })})`) : null
+          if (receipt?.ok && receipt.challengeId === challengeId && receipt.status === 'success' && receipt.source === 'provider_message') {
+            log.info('nightwatch.clear_confirmed', '站点成功回执与弹窗消失均已确认', { waitedMs: Date.now() - started, ticks, receipt })
+            return { passed: true, waitedMs: Date.now() - started, receipt }
+          }
         }
       } else {
         ok = 0
@@ -590,7 +555,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     }
   }
 
-  async function handleOnce({ force = false } = {}) {
+  async function handleOnceInternal({ force = false } = {}) {
     const cfg = getConfig()
     const now = Date.now()
 
@@ -644,7 +609,12 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     // 跨域 iframe 里只能用原生事件：页面内合成事件打不进去
     nativeMode = crossOrigin.length > 0
     if (nativeMode) {
-      log.info('nightwatch.native_input', '检测到跨域 iframe，改用原生鼠标事件（NSEvent）', {
+      const capabilities = await transport.send('Nightwatch.debugGeometry', {})
+      await onStep?.({ type: 'grid', stage: 'input_capabilities', canPostInput: capabilities?.canPostInput ?? null })
+      if (capabilities?.canPostInput === false) {
+        return { status: GUARD_RESULT.ERROR, code: 'input_permission_required', error: '系统辅助功能权限未开启，无法发送真实拖拽；请允许随心百宝控制电脑' }
+      }
+      log.info('nightwatch.native_input', '检测到跨域 iframe，使用系统原生鼠标事件', {
         frames: crossOrigin.map((f) => f.src).slice(0, 2),
       })
     }
@@ -655,6 +625,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       return { status: GUARD_RESULT.NOT_DETECTED, score: verdict.score, reasons: verdict.reasons }
     }
 
+    if (nativeMode) releaseNativeInput = await acquireNativeInput(runSignal)
     lastHandledAt = now
 
     if (verdict.triggered) {
@@ -684,8 +655,33 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     let lastError = null
 
     while (budget.canRetry) {
+      runSignal?.throwIfAborted()
       const attempt = budget.attempts + 1
       log.info('nightwatch.attempt', `第 ${attempt} 次尝试`, { attempt })
+
+      // 原生窗口先就绪再读取几何，禁止截图之后才改变窗口尺寸。
+      if (nativeMode) await transport.send('Nightwatch.prepareNativeInput', {})
+      const actionProbe = await readProbe()
+      nativeViewportHeight = actionProbe?.viewport?.height || null
+      // 新题会先播放拖拽教学动画，额外 canvas 与遮罩消失前不能识别或操作。
+      const probeStartedAt = Date.now()
+      let gridState
+      let layoutReady = false
+      do {
+        gridState = await transport.evaluate('window.__WISHBOX_GRID__ ? window.__WISHBOX_GRID__.request() : ({ok:false,reason:"缺少九宫格元素探针，请更新并重启工位"})')
+        layoutReady = Boolean(gridState?.ok && gridState.cells.every((cell) => cell.hit) && gridState.submit.hit)
+        if (layoutReady) break
+        await sleep(250)
+      } while (Date.now() - probeStartedAt < 8000)
+      await onStep?.({ type: 'grid', stage: 'layout_ready', attempt, elapsedMs: Date.now() - probeStartedAt,
+        ok: layoutReady, timedOut: !layoutReady, reason: gridState?.reason || null, state: gridState })
+      await recordDiagnostics(attempt, 'elements_before')
+
+      // 验证消失或布局仍被遮挡时，不把业务页面发给模型，也不猜测答案。
+      if ((await challengeStillPresent())?.present !== true) {
+        return { status: GUARD_RESULT.ERROR, code: 'verification_unconfirmed', error: '验证已不可见但没有成功凭证，保持暂停' }
+      }
+      if (gridState?.ok && !layoutReady) return { status: GUARD_RESULT.ERROR, code: 'layout_not_ready', error: '九宫格仍被遮挡，停止识别和操作' }
 
       // 1) 截图
       let imageDataUrl = null
@@ -694,6 +690,14 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
         imageDataUrl = `data:image/png;base64,${b64}`
         // 上报原始截图，供 trace 存档（排查时最想看的其实是"当时画面"）
         try { await onStep?.({ type: 'screenshot', attempt, base64: b64 }) } catch {}
+        if (layoutReady) {
+          const tiles = await transport.evaluate(`window.__WISHBOX_GRID__.request('image', ${JSON.stringify({ challengeId: gridState.challengeId })})`)
+          if (!tiles?.ok || !tiles.data || tiles.challengeId !== gridState.challengeId) {
+            return { status: GUARD_RESULT.ERROR, code: 'challenge_changed', error: tiles?.reason || '图块采集结果不完整' }
+          }
+          imageDataUrl = `data:image/png;base64,${tiles.data}`
+          await onStep?.({ type: 'screenshot', attempt, stage: 'vision-grid', base64: tiles.data })
+        }
       } catch (e) {
         lastError = `截图失败：${String(e?.message || e)}`
         log.warn('nightwatch.capture_failed', lastError)
@@ -704,12 +708,13 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       }
 
       // 2) 识别
-      const fresh = await readProbe()
+      const fresh = actionProbe
       const typeHint = guessTypeFromText(fresh?.texts || [])
       let ident = await recognizeWithRetry({
         imageDataUrl,
         typeHint,
         viewport: fresh?.viewport || probe?.viewport || null,
+        extra: gridState?.ok ? `元素已确认规则九宫格，操作方式为 ${gridState.mode}。题面：${gridState.prompt}。附图只包含当前题目的九个原始图块，每格上方已标明编号；题目以本段文字为准。输出逐格 cells 观察及 selectedCells（1~9 编号），不要输出坐标。` : '',
       })
 
       // 视觉明确说"画面里没有验证"时，不再重复截图重试——
@@ -717,7 +722,6 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       if (ident && ident.ok === false && /没有验证|未看到任何验证|不可能|not.*captcha/i.test(String(ident.error || ''))) {
         log.warn('nightwatch.no_challenge', `视觉未在画面中找到验证界面：${ident.error}`, { attempt })
         breaker.recordSuccess()
-        await restoreQuietly('no_challenge')
         return { status: GUARD_RESULT.NOT_DETECTED, error: ident.error, attempt }
       }
 
@@ -725,7 +729,6 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       if (ident?.fatal) {
         log.error('nightwatch.config_error', ident.error || '视觉接口配置有问题')
         breaker.recordFailure(ident.error)
-        await restoreQuietly('config_error')
         return { status: GUARD_RESULT.CONFIG_ERROR, error: ident.error, fatal: true }
       }
 
@@ -744,6 +747,10 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
           dropZone: ident?.dropZone || null,
           submitTarget: ident?.submitTarget || null,
           points: ident?.points || [],
+          selectedCells: ident?.selectedCells || [],
+          cells: ident?.cells || [],
+          model: ident?.model || null,
+          elapsedMs: ident?.elapsedMs || null,
           answer: ident?.answer || null,
           error: ident?.error || null,
         })
@@ -772,7 +779,16 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
         }
       }
 
-      const plan = buildPlan(ident, fresh || probe)
+      if (gridState?.ok && ident?.type !== 'grid') return { status: GUARD_RESULT.ERROR, code: 'answer_uncertain', error: '模型类型与九宫格元素不一致，停止操作' }
+      let plan
+      try { plan = buildPlan(ident, fresh || probe) }
+      catch (error) {
+        if (!(error instanceof GridActionError)) throw error
+        return { status: GUARD_RESULT.ERROR, error: error.message, code: error.code }
+      }
+      if (plan?.kind === 'grid' && !gridState?.ok) {
+        return { status: GUARD_RESULT.ERROR, code: 'grid_probe_unavailable', error: gridState?.reason || '无法确认九宫格元素，停止操作' }
+      }
       if (!plan) {
         lastError = ident?.error || '无法生成动作方案'
         log.warn('nightwatch.no_plan', lastError, { type: ident?.type })
@@ -784,7 +800,28 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
 
       // 4) 执行
       try {
-        if (plan.kind === 'slide') {
+        if (plan.kind === 'grid') {
+          plan.submission = await executeGridPlan({
+            initial: gridState, selectedCells: plan.selectedCells,
+            prepare: async () => { if (nativeMode) await transport.send('Nightwatch.prepareNativeInput', {}) },
+            read: async () => {
+              const state = await transport.evaluate('window.__WISHBOX_GRID__.request()')
+              if (state?.ok) nativeViewportHeight = state.viewport.height
+              return state
+            },
+            mouse: mouseEvent,
+            domSubmit: (expected) => transport.evaluate(`window.__WISHBOX_GRID__.request('submit', ${JSON.stringify(expected)})`),
+            isClear: async () => (await challengeStillPresent())?.present === false,
+            readResult: (challengeId) => transport.evaluate(`window.__WISHBOX_GRID__.request('result', ${JSON.stringify({ challengeId })})`),
+            armSubmission: (challengeId) => transport.evaluate(`window.__WISHBOX_GRID__.request('arm', ${JSON.stringify({ challengeId })})`),
+            emit: async (detail) => {
+              log.info(`nightwatch.${detail.stage}`, '九宫格状态回执', detail)
+              if (detail.stage === 'submit_received') stats.clicks += 1
+              await onStep?.({ type: 'grid', attempt, ...detail })
+              if (['selection_confirmed', 'submit_received', 'submit_not_received'].includes(detail.stage)) await recordDiagnostics(attempt, `${detail.stage}${detail.index ? '-' + detail.index : ''}`)
+            },
+          })
+        } else if (plan.kind === 'slide') {
           await dispatchDrag(plan.from, plan.to)
         } else if (plan.kind === 'slide_needs_geometry') {
           // 视觉只给了手柄没给缺口：退回 DOM 几何
@@ -804,26 +841,19 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
           }
           await dispatchDrag(geo.handle, { x: geo.track.x + geo.maxDx, y: geo.handle.centerY })
           planSource = 'dom'
-        } else if (plan.kind === 'grid_drag') {
-          const submit =
-            plan.submitTarget ||
-            guessSubmitPoint(probe?.viewport?.width || 1280, probe?.viewport?.height || 800)
-          if (!plan.submitTarget) {
-            log.warn('nightwatch.submit_guessed', '视觉未给提交按钮，使用兜底位置', submit)
-          }
-          await dispatchGridDrag(plan.points, plan.dropZone, submit)
         } else if (plan.kind === 'click') {
-          const submitC =
-            plan.submitTarget ||
-            guessSubmitPoint(probe?.viewport?.width || 1280, probe?.viewport?.height || 800)
-          if (!plan.submitTarget) {
-            log.warn('nightwatch.submit_guessed', '视觉未给提交按钮，使用兜底位置', submitC)
-          }
-          await dispatchClick(plan.points, submitC)
+          await dispatchClick(plan.points, plan.submitTarget)
         } else if (plan.kind === 'text') {
           await dispatchText(plan.at, plan.answer)
         }
       } catch (e) {
+        runSignal?.throwIfAborted()
+        if (plan.kind === 'grid' && e.code !== 'challenge_changed') {
+          log.warn('nightwatch.grid_blocked', e.message, { code: e.code, attempt })
+          await recordDiagnostics(attempt, 'blocked')
+          await onStep?.({ type: 'grid', stage: 'blocked', attempt, code: e.code, error: e.message })
+          return { status: GUARD_RESULT.ERROR, code: e.code, error: e.message }
+        }
         lastError = `动作执行失败：${String(e?.message || e)}`
         log.warn('nightwatch.action_failed', lastError)
         const st = budget.recordFailure()
@@ -838,6 +868,8 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
           attempt,
           kind: plan.kind,
           points: plan.points || [],
+          selectedCells: plan.selectedCells || [],
+          submission: plan.submission || null,
           dropZone: plan.dropZone || null,
           submitTarget: plan.submitTarget || null,
           native: nativeMode,
@@ -868,6 +900,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       const cleared = await waitForClear({
         windowMs: cfg?.verify?.passWindowMs ?? 8000,
         stableTicks: cfg?.verify?.passStableTicks ?? 3,
+        challengeId: gridState?.challengeId || null,
       })
 
       if (cleared.passed) {
@@ -881,8 +914,11 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
         const finalStatus =
           planSource === 'dom' ? GUARD_RESULT.PASSED_BY_DOM : GUARD_RESULT.PASSED
         // 先收尾再返回：窗口不能留在前台
-        await restoreQuietly(`passed:${finalStatus}`)
-        return { status: finalStatus, attempt, plan: plan.kind }
+        return { status: finalStatus, attempt, plan: plan.kind, receipt: cleared.receipt }
+      }
+
+      if (plan.kind === 'grid' && plan.submission?.acknowledged) {
+        return { status: GUARD_RESULT.ERROR, code: 'submission_unconfirmed', error: '提交按钮已收到点击，但验证结果未确认；停止重复操作' }
       }
 
       // ---- 兜底：区分「动作没生效」和「挑战刷新了」 ----
@@ -914,8 +950,23 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       attempts: budget.attempts,
       lastError,
     })
-    await restoreQuietly('exhausted')
     return { status: GUARD_RESULT.EXHAUSTED, attempts: budget.attempts, error: lastError }
+  }
+
+  /** 取消后等待当前操作退出再收尾，不允许同一工位出现残留点击。 */
+  async function handleOnce({ signal = null, ...options } = {}) {
+    runSignal = signal
+    try { return await handleOnceInternal(options) }
+    finally {
+      try {
+        if (pressedPoint) {
+          try { await mouseEvent('mouseReleased', pressedPoint.x, pressedPoint.y, 0) }
+          catch (error) { await onStep?.({ type: 'input', phase: 'cleanup_failed', error: String(error) }) }
+        }
+        if (signal?.aborted) await recordDiagnostics(0, 'cancelled')
+        if (releaseNativeInput) await restoreQuietly(signal?.aborted ? 'aborted' : 'finished') }
+      finally { releaseNativeInput?.(); releaseNativeInput = null }
+    }
   }
 
   return {
@@ -924,6 +975,6 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     readProbe,
     ensureProbe,
     capture,
-              _internal: { buildPlan, dispatchDrag, dispatchClick, dispatchText, dispatchGridDrag, waitForClear, recognizeWithRetry, restoreQuietly, guessSubmitPoint },
+    _internal: { buildPlan, dispatchDrag, dispatchClick, dispatchText, waitForClear, recognizeWithRetry, restoreQuietly },
   }
 }

@@ -8,7 +8,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test tests/unit.test.mjs tests/integrate.test.mjs tests/settings.test.mjs tests/trace.test.mjs tests/falsepass.test.mjs",
+    "test": "node --test tests/unit.test.mjs tests/integrate.test.mjs tests/settings.test.mjs tests/trace.test.mjs tests/falsepass.test.mjs tests/grid.test.mjs tests/grid-probe.test.mjs",
     "test:e2e": "node tests/e2e.mjs",
     "test:e2e:headful": "node tests/e2e.mjs --headful",
     "test:all": "npm test && npm run test:e2e",
@@ -16,6 +16,7 @@
     "daemon": "node daemon/nightwatchd.mjs",
     "check": "node tools/check-syntax.mjs",
     "wkwebview:selftest": "node ../src-tauri/resources/doubao-media/nightwatch/wkwebview-selftest.mjs --port 9227",
-    "guard": "node ../src-tauri/resources/doubao-media/nightwatch/nightwatch-guard.mjs"
+    "guard": "node ../src-tauri/resources/doubao-media/nightwatch/nightwatch-guard.mjs",
+    "test:native": "cargo run --locked --manifest-path ../src-tauri/Cargo.toml --example native_input_e2e"
   }
 }

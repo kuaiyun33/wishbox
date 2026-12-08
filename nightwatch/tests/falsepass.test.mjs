@@ -27,11 +27,12 @@ const { createGuard } = await import(path.join(RES, 'nightwatch/guard.mjs'))
 const CFG = { verify: { passWindowMs: 1200, passStableTicks: 2 } }
 const LOG = { info() {}, warn() {}, error() {}, debug() {} }
 
-function makeSession({ iframePresent, probeCandidates = 0, throws = false }) {
+function makeSession({ iframePresent, probeCandidates = 0, throws = false, receipt = null }) {
   return {
     send: async () => ({}),
     evaluate: async (expr) => {
       if (throws) throw new Error('evaluate 失败')
+      if (expr.includes("request('result'")) return receipt
       // 跨域 iframe 探测：源码里含 verifycenter 就是这段探测脚本
       if (expr.includes('verifycenter')) {
         return JSON.stringify(iframePresent ? { present: true, via: 'iframe' } : { present: false })
@@ -57,7 +58,7 @@ test('回归：跨域 iframe 还在，但探针 candidates=0 → 必须判未通
   assert.equal(r.passed, false, '弹窗还在时绝不能判通过')
 })
 
-test('回归：iframe 确实消失 → 判通过', async () => {
+test('回归：iframe 消失但没有成功回执 → 仍不算通过', async () => {
   const g = createGuard({
     session: makeSession({ iframePresent: false }),
     getConfig: () => CFG,
@@ -65,7 +66,7 @@ test('回归：iframe 确实消失 → 判通过', async () => {
     logger: LOG,
   })
   const r = await g._internal.waitForClear({ windowMs: 3000, stableTicks: 2 })
-  assert.equal(r.passed, true, '确认弹窗不存在时才判通过')
+  assert.equal(r.passed, false, '关闭弹窗不能代替成功回执')
 })
 
 test('回归：读取失败（无法确认）→ 必须判未通过，不能乐观', async () => {
@@ -89,3 +90,15 @@ test('回归：探针候选数变化不影响判定（判据只看 iframe）', a
   const r = await g._internal.waitForClear({ windowMs: 3000, stableTicks: 2 })
   assert.equal(r.passed, false, '有候选但 iframe 还在，仍不算通过')
 })
+
+for (const [name, receipt, passed] of [
+  ['本题成功回执', {ok:true,challengeId:'q1',status:'success',source:'provider_message'}, true],
+  ['旧题回执', {ok:true,challengeId:'q0',status:'success',source:'provider_message'}, false],
+  ['关闭回执', {ok:true,challengeId:'q1',status:'close',source:'provider_message'}, false],
+]) {
+  test(`复检：${name}与弹窗消失共同判定`, async () => {
+    const g=createGuard({session:makeSession({iframePresent:false,receipt}),getConfig:()=>CFG,probeSource:'',logger:LOG})
+    const result=await g._internal.waitForClear({windowMs:1000,stableTicks:1,challengeId:'q1'})
+    assert.equal(result.passed,passed)
+  })
+}

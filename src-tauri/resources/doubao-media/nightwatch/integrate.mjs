@@ -1,33 +1,16 @@
 /**
  * Nightwatch × 豆包账号池 集成层
  *
- * 作用：把"人机验证"从 **终止性故障** 改成 **可自愈的中断**。
- *
- * 原来的行为：
- *   任意任务撞上人机验证 → `recordAccountFailure` → 账号被标 `needs_verify` + `autoPaused`
- *   → 之后再也不派新任务，只能人工去前台点一下。夜里没人，这一晚就废了。
- *
- * 现在：
- *   撞上验证 → 先在同一个 WKWebView 里尝试自动通过（有界重试）→
- *     · 通过：**不**记账号失败，账号保持 healthy，让上层的重试/换号逻辑接着跑；
- *     · 没通过：照旧记 `needs_verify` 暂停，等人介入。
- *
- * 为什么必须"有界"：无限重试在风控眼里等于自曝，而且会把账号越推越深。
- * 失败就停，是刻意设计。
- *
- * 配置来源（优先级从高到低）：
- *   1. 环境变量 NIGHTWATCH_AI_BASE_URL / NIGHTWATCH_AI_API_KEY / NIGHTWATCH_AI_MODEL
- *   2. 同目录下 nightwatch.config.json
- *   3. 都没有 → 不做自动通过，退化为原来的"暂停等人"，绝不假装成功
- *
- * 关闭方式：NIGHTWATCH_AUTOPASS=0
+ * 负责故障分类、账号暂停、限时只读探测和处理结果留痕。
+ * 上游报告验证拦截时先持久化 needs_verify；页面读取失败、超时或弹窗消失
+ * 都不构成通过凭证。健康检查不启动操作；处理失败后保留暂停，交由人工检查。
+ * 现有后台处理开关由 NIGHTWATCH_AUTOPASS 控制，设为 0 时仅检测和暂停。
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createGuard, GUARD_RESULT } from './guard.mjs'
-import { describeAi } from './lib/config.mjs'
 import { readLiveAiConfig } from './settings.mjs'
 import { recordAccountFailure as defaultRecordFailure } from '../doubao_account_pool.mjs'
 import { getEnv, getDataDir } from '../env_loader.mjs'
@@ -124,6 +107,13 @@ export function createTrace({ accountId, cdpPort, trigger }) {
         return null
       }
     },
+    /** 元素与原始事件单独存档，避免完整 HTML 混入 UI 日志。 */
+    saveData(name, data) {
+      const safeName = String(name).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)
+      const file = `${String(++seq).padStart(2, '0')}-${safeName}.json`
+      fs.writeFileSync(path.join(dir, file), JSON.stringify(data, null, 2), { mode: 0o600 })
+      return file
+    },
     /** 写完整 trace.json（含时间线）与 result.json */
     finish(result) {
       try {
@@ -158,7 +148,7 @@ function loadConfig() {
   // 注意：getEnv 的优先级是 **数据目录 .env.local 优先于 process.env**
   //（按 mtime 热重载，改完下一次触发即生效，不用重启软件）。
   // 也就是说 .env.local 是唯一权威配置位置。
-  const liveAi = readLiveAiConfig({ maxTokens: 512, temperature: 0 })
+  const liveAi = readLiveAiConfig({ maxTokens: 1800, temperature: 0 })
   if (liveAi.baseUrl) {
     return {
       ai: liveAi,
@@ -236,12 +226,6 @@ function withTimeout(promise, ms, fallback = null) {
 /** 同一账号同时只允许一个后台任务，避免叠加把工位挤爆。 */
 const backgroundRunning = new Set()
 /**
- * 运行期间又有新验证时，不丢请求：记一个"待补跑"标记，等当前这轮结束后再来一轮。
- * 之前的实现直接 skip，等于把一次真实验证机会扔掉了。
- */
-const backgroundRerun = new Set()
-
-/**
  * 在**后台**跑一次自动通过，绝不阻塞调用方。
  *
  * 为什么必须放后台（这是上次把网关拖死的教训）：
@@ -257,9 +241,8 @@ const backgroundRerun = new Set()
 export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigger = 'unknown' }) {
   if (!accountId || !cdpPort) return false
   if (backgroundRunning.has(accountId)) {
-    // 不丢：登记待补跑，当前这轮结束后自动再来一次
-    backgroundRerun.add(accountId)
-    logEvent('background_skip', { accountId, reason: 'already_running', rerunQueued: true })
+    // 重复故障不登记补跑，避免失败后无界自我重启。
+    logEvent('background_skip', { accountId, reason: 'already_running', rerunQueued: false })
     return false
   }
   backgroundRunning.add(accountId)
@@ -269,7 +252,6 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
 
   ;(async () => {
     let br = null
-    let thisPassed = false
     try {
       const { DoubaoBridge } = await import('../lib/bridge.mjs')
       br = new DoubaoBridge({ port: cdpPort, autoLaunch: false })
@@ -282,8 +264,13 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
         probeSource: probeSource(),
         onStep: async (step) => {
           if (step.type === 'screenshot') {
-            const f = trace.saveShot(`attempt-${step.attempt}-before`, step.base64)
+            const f = trace.saveShot(`attempt-${step.attempt}-${step.stage || 'before'}`, step.base64)
             trace.add('screenshot_saved', { attempt: step.attempt, file: f })
+          } else if (step.type === 'diagnostics') {
+            const file = trace.saveData(`attempt-${step.attempt}-${step.stage}`, step.details)
+            trace.add('diagnostics_saved', { attempt: step.attempt, stage: step.stage, file })
+          } else if (step.type === 'input') {
+            trace.add('input_dispatched', step)
           } else if (step.type === 'vision') {
             trace.add('vision_result', {
               attempt: step.attempt, ok: step.ok, type: step.challengeType,
@@ -291,14 +278,17 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
               target: step.target, releaseTarget: step.releaseTarget,
               dropZone: step.dropZone, submitTarget: step.submitTarget,
               pointsCount: (step.points || []).length, points: step.points,
-              answer: step.answer, error: step.error,
+              answer: step.answer, selectedCells: step.selectedCells, cells: step.cells,
+              model: step.model, elapsedMs: step.elapsedMs, error: step.error,
             })
+          } else if (step.type === 'grid') {
+            trace.add('grid_step', step)
           } else if (step.type === 'action') {
             trace.add('action_executed', {
               attempt: step.attempt, kind: step.kind, native: step.native,
               pointsCount: (step.points || []).length,
               dropZone: step.dropZone, submitTarget: step.submitTarget,
-              stats: step.stats,
+              stats: step.stats, selectedCells: step.selectedCells, submission: step.submission,
             })
           }
         },
@@ -311,15 +301,20 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
       })
 
       // 总时限：即便内部有界重试，也不允许无限期占着工位
-      const result = await withTimeout(guard.handleOnce({ force: true }), 150_000, {
-        status: 'timeout',
-        error: '后台处理超时',
-      })
+      const controller = new AbortController()
+      const deadline = setTimeout(() => controller.abort(new Error('后台处理超时')), 150_000)
+      let result
+      try {
+        result = await guard.handleOnce({ force: true, signal: controller.signal })
+      } catch (error) {
+        if (!controller.signal.aborted) throw error
+        result = { status: 'timeout', error: '后台处理超时，已取消并结束本轮操作' }
+      } finally { clearTimeout(deadline) }
 
       const passed =
-        result?.status === GUARD_RESULT.PASSED || result?.status === GUARD_RESULT.PASSED_BY_DOM
-      thisPassed = passed
-      trace.add('background_result', { status: result?.status, passed, error: result?.error || null })
+        (result?.status === GUARD_RESULT.PASSED || result?.status === GUARD_RESULT.PASSED_BY_DOM)
+        && result?.receipt?.status === 'success' && result?.receipt?.source === 'provider_message'
+      trace.add('background_result', { status: result?.status, code: result?.code || null, passed, receipt: result?.receipt || null, error: result?.error || null })
       // 收尾时再抓一张，便于对比"动作前后画面差异"
       try {
         const finalShot = await br.session.send('Page.captureScreenshot', { format: 'png' })
@@ -328,9 +323,7 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
       } catch (e) {
         trace.add('final_screenshot_failed', { error: String(e?.message || e).slice(0, 160) })
       }
-      trace.finish({ status: result?.status, passed, error: result?.error || null, dir: trace.dir })
-      // 成功后走较长冷却（避免探活反复触发），失败则短时间内允许重试
-      proactiveLastAt.set(accountId, { at: Date.now(), passed })
+      trace.finish({ status: result?.status, code: result?.code || null, passed, receipt: result?.receipt || null, error: result?.error || null, dir: trace.dir })
 
       if (passed) {
         // 自动通过成功 → 解除 needs_verify / autoPaused，让账号立刻回到可用池
@@ -338,36 +331,25 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
           const { resetAccountCooldown } = await import('../doubao_account_pool.mjs')
           resetAccountCooldown({ id: accountId })
           logEvent('account_restored', { accountId })
-          // 已通过：清掉可能残留的补跑标记，避免又跑一轮空转
-        backgroundRerun.delete(accountId)
         log?.('info', `[nightwatch] 账号 ${accountId} 已自动通过验证并恢复可用`)
         } catch (e) {
           logEvent('account_restore_failed', { accountId, error: String(e?.message || e) })
         }
       } else {
+        logEvent('manual_verification_required', {
+          accountId, reason: result?.status || 'unknown_result', retryScheduled: false,
+        })
         log?.('warn', `[nightwatch] 账号 ${accountId} 后台自动通过未成功（${result?.status}），保持暂停`)
       }
     } catch (e) {
       trace.add('background_error', { error: String(e?.message || e).slice(0, 300) })
       trace.finish({ status: 'error', passed: false, error: String(e?.message || e).slice(0, 300) })
+      logEvent('manual_verification_required', { accountId, reason: 'background_error', retryScheduled: false })
     } finally {
       try {
         br?.close()
       } catch {}
       backgroundRunning.delete(accountId)
-      // 运行期间来过新验证 → 补跑一轮（仍然受单飞约束，不会叠加）
-      //
-      // 注意：**本轮已经通过就不再补跑**。
-      // 之前无条件补跑，导致刚通过 2 秒后又跑一轮，日志里出现一条刺眼的
-      // `not_detected`（其实验证早就过了），看起来像失败。
-      if (backgroundRerun.has(accountId) && !thisPassed) {
-        backgroundRerun.delete(accountId)
-        logEvent('background_rerun', { accountId, cdpPort })
-        // 延后一点，别紧接着又抢同一个工位
-        setTimeout(() => {
-          startBackgroundAutoPass({ accountId, cdpPort, log, trigger: 'rerun' }).catch?.(() => {})
-        }, 1500)
-      }
     }
   })()
 
@@ -404,28 +386,40 @@ export async function handleVerificationFailure({
   }
 
   logEvent('verification_failure', { accountId, errorCode: errCode })
+  // 上游已报告验证拦截，先持久化暂停；弹窗消失或探测失败都不是通过凭证。
+  recordFailure(accountId, { errorCode: 'VERIFICATION_REQUIRED', errorMessage: errMessage })
 
   // 没有会话 = 根本没法检查。这种情况要保守：记失败让账号停下来，
   // 绝不能因为"看不见"就当成"已经好了"，否则会无限派发、无限失败。
   if (!bridge?.session) {
-    recordFailure(accountId, { errorCode: errCode, errorMessage: errMessage })
     logEvent('no_session', { accountId, errorCode: errCode })
     say('warn', `[nightwatch] 账号 ${accountId} 触发验证，但没有可用的浏览器会话，已暂停等人`)
     return { autoPassed: false, recorded: true, detail: { reason: 'no_session' } }
   }
 
-  // 快速确认弹窗是否还在（限时，绝不无限等）
-  const confirmed = Boolean(await withTimeout(bridge.detectVerificationChallenge(), 6_000, false))
+  // 只读探测有明确时限；超时、读取失败与明确不存在必须分别留痕。
+  const startedAt = Date.now()
+  logEvent('verification_probe_start', { accountId, timeoutMs: 6_000 })
+  const probe = await withTimeout(
+    Promise.resolve().then(() => bridge.detectVerificationChallenge()).then(
+      (present) => present === true
+        ? { state: 'present', reason: 'challenge_present' }
+        : present === false
+          ? { state: 'absent', reason: 'challenge_not_visible' }
+          : { state: 'unknown', reason: 'probe_invalid_result' },
+      () => ({ state: 'unknown', reason: 'probe_failed' }),
+    ),
+    6_000,
+    { state: 'unknown', reason: 'probe_timeout' },
+  )
+  logEvent('verification_probe_result', { accountId, ...probe, elapsedMs: Date.now() - startedAt })
 
-  if (!confirmed) {
-    // 弹窗已不在：可能刚通过、也可能只是瞬时拦截 → 不拉黑账号，让任务重试
-    logEvent('challenge_gone', { accountId, errorCode: errCode })
-    say('info', `[nightwatch] 账号 ${accountId} 报告验证失败，但当前页面已无验证弹窗，按瞬时拦截处理，不暂停账号`)
-    return { autoPassed: false, recorded: false, detail: { reason: 'challenge_gone' } }
+  if (probe.state !== 'present') {
+    logEvent('manual_verification_required', { accountId, reason: probe.reason, retryScheduled: false })
+    say('warn', `[nightwatch] 账号 ${accountId} 验证结果未确认（${probe.reason}），保持暂停，请在前台检查`)
+    return { autoPassed: false, recorded: true, detail: { reason: probe.reason, state: probe.state } }
   }
 
-  // 确认有弹窗 → 先按原逻辑落盘暂停（这一步很快），保证状态诚实
-  recordFailure(accountId, { errorCode: errCode, errorMessage: errMessage })
   logEvent('verification_confirmed', { accountId, errorCode: errCode })
 
   const config = loadConfig()
@@ -453,47 +447,6 @@ export async function handleVerificationFailure({
   const scheduled = startBackgroundAutoPass({ accountId, cdpPort, log, trigger: 'task_failure' })
   say('info', `[nightwatch] 账号 ${accountId} 验证已确认，已转入后台自动通过（不阻塞请求）`)
   return { autoPassed: false, recorded: true, detail: { reason: 'scheduled' }, scheduled }
-}
-
-// ---------------- 主动触发（探活时顺手处理） ----------------
-
-const proactiveLastAt = new Map()
-/**
- * 探活触发的冷却。
- *
- * 但要注意：这是"防止健康检查被拖慢"的保护，不是"两次验证要隔 5 分钟"。
- * 所以只在**成功**后设较长冷却；失败后账号已被暂停、不会再有任务堆积，
- * 应该允许尽快重试（否则一次失败会白白浪费 5 分钟）。
- */
-const PROACTIVE_COOLDOWN_PASSED_MS = 5 * 60_000
-const PROACTIVE_COOLDOWN_FAILED_MS = 45_000
-
-/**
- * 探活发现验证弹窗时，把它转给后台处理。
- *
- * 同样不 await：`getAllDoubaoStatuses()` 会并行探所有账号，
- * 在里面同步等 10~20 秒的视觉识别会直接把健康检查拖垮。
- *
- * @returns {Promise<boolean>} 是否已派发后台任务（不代表已通过）
- */
-export async function tryProactiveAutoPass({ accountId, bridge, now = () => Date.now(), log = null }) {
-  if (!isAutoPassEnabled()) return false
-  const config = loadConfig()
-  if (!config?.ai?.model) return false
-  if (!bridge?.session) return false
-
-  const lastInfo = proactiveLastAt.get(accountId) || { at: 0, passed: false }
-  const cooldown = lastInfo.passed ? PROACTIVE_COOLDOWN_PASSED_MS : PROACTIVE_COOLDOWN_FAILED_MS
-  if (now() - lastInfo.at < cooldown) return false
-  proactiveLastAt.set(accountId, { at: now(), passed: false })
-
-  logEvent('proactive_dispatch', { accountId, cdpPort: bridge?.port || null })
-  return startBackgroundAutoPass({ accountId, cdpPort: bridge?.port, log, trigger: 'live_probe' })
-}
-
-/** 仅供测试：清掉主动触发冷却。 */
-export function __resetProactiveCooldown() {
-  proactiveLastAt.clear()
 }
 
 /** 仅供测试：等后台任务跑完（生产代码不要用）。 */
