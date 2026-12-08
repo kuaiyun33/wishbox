@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>滑块拼图 · Nightwatch 自测</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script type="module">
+      import { mountShell, setStatus, recordEvent, readMode, createVerdictGate } from './common.mjs'
+
+      const { mode, tolerance, attemptsBeforeSuccess } = readMode()
+      const gate = createVerdictGate({ mode, attemptsBeforeSuccess })
+
+      mountShell({
+        title: '滑块拼图',
+        hint: '按住下方滑块，拖到缺口位置。用法：<code>?mode=success|fail-always|fail-first&amp;attempts=2&amp;tolerance=6</code>',
+        body: `
+          <div class="captcha-wrap" id="captcha-root" role="dialog" aria-modal="true" style="display:grid;place-items:center;gap:14px">
+            <div class="puzzle-stage" style="position:relative;width:320px;height:180px;border-radius:10px;overflow:hidden;background:linear-gradient(135deg,#7dd3fc,#a78bfa 55%,#fbbf24)">
+              <div id="gap" style="position:absolute;top:52px;width:46px;height:46px;border-radius:8px;background:rgba(0,0,0,.35);box-shadow:inset 0 0 0 2px rgba(255,255,255,.75);left:200px"></div>
+              <div id="piece" style="position:absolute;top:52px;left:0;width:46px;height:46px;border-radius:8px;background:linear-gradient(135deg,#fef08a,#fb923c);box-shadow:0 2px 8px rgba(0,0,0,.25)"></div>
+            </div>
+            <div class="slider-track" id="track" style="position:relative;width:320px;height:44px;border-radius:22px;background:rgba(120,130,150,.22);border:1px solid rgba(120,130,150,.4)">
+              <div class="slider-text" style="position:absolute;inset:0;display:grid;place-items:center;font-size:13px;color:#888">拖动滑块完成拼图</div>
+              <div class="slider-btn" id="handle" role="slider" aria-valuemin="0" aria-valuemax="274" aria-valuenow="0" tabindex="0"
+                   style="position:absolute;left:0;top:2px;width:40px;height:40px;border-radius:50%;background:#fff;border:1px solid rgba(120,130,150,.6);display:grid;place-items:center;cursor:grab;user-select:none;box-shadow:0 2px 6px rgba(0,0,0,.18)">→</div>
+            </div>
+          </div>
+          <div class="cta">
+            <button id="reset" class="primary">重置</button>
+          </div>
+        `,
+      })
+
+      const statusEl = document.getElementById('status')
+      const root = document.getElementById('captcha-root')
+      const handle = document.getElementById('handle')
+      const piece = document.getElementById('piece')
+      const gap = document.getElementById('gap')
+
+      const TRACK_W = 320
+      const HANDLE_W = 40
+      const MAX = TRACK_W - HANDLE_W // 280
+      const GAP_LEFT = () => Number(gap.style.left.replace('px', ''))
+      const targetLeft = () => GAP_LEFT() + 23 - HANDLE_W / 2 // 让拼图块中心对准缺口中心
+
+      let dragging = false
+      let startX = 0
+      let offset = 0
+      let current = 0
+
+      function apply(valuePx) {
+        current = Math.max(0, Math.min(MAX, valuePx))
+        handle.style.left = `${current}px`
+        piece.style.left = `${current}px`
+        handle.setAttribute('aria-valuenow', String(Math.round(current)))
+      }
+
+      function reset() {
+        dragging = false
+        apply(0)
+        root.style.outline = ''
+        setStatus(statusEl, '等待操作…')
+      }
+
+      function evaluate() {
+        const diff = Math.abs(current - targetLeft())
+        const passed = diff <= tolerance
+        const verdict = gate.check(passed)
+        recordEvent({
+          type: 'slide.result',
+          value: Math.round(current),
+          target: Math.round(targetLeft()),
+          diff: Math.round(diff),
+          tolerance,
+          verdict,
+        })
+        if (verdict.ok) {
+          root.style.outline = '2px solid #16a34a'
+          setStatus(statusEl, `验证通过（偏差 ${diff.toFixed(1)}px ≤ 容差 ${tolerance}px）`, 'ok')
+          // 通过后移除验证控件，模拟真实页面的行为
+          setTimeout(() => {
+            root.style.display = 'none'
+            recordEvent({ type: 'challenge.cleared' })
+          }, 450)
+        } else {
+          root.style.outline = '2px solid #dc2626'
+          setStatus(statusEl, `验证失败：${verdict.reason}（偏差 ${diff.toFixed(1)}px > ${tolerance}px）`, 'err')
+          recordEvent({ type: 'challenge.failed', diff: Math.round(diff) })
+        }
+      }
+
+      // 指针按下：支持 CDP 可信输入与合成事件两条路径
+      const onDown = (e) => {
+        dragging = true
+        startX = e.clientX
+        offset = current
+        recordEvent({ type: 'slide.down', x: e.clientX, trusted: e.isTrusted })
+        e.preventDefault?.()
+      }
+      const onMove = (e) => {
+        if (!dragging) return
+        apply(offset + (e.clientX - startX))
+      }
+      const onUp = (e) => {
+        if (!dragging) return
+        dragging = false
+        recordEvent({ type: 'slide.up', x: e.clientX, trusted: e.isTrusted })
+        evaluate()
+      }
+
+      handle.addEventListener('pointerdown', onDown)
+      handle.addEventListener('mousedown', onDown)
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('mousemove', onMove)
+      window.addEventListener('pointerup', onUp)
+      window.addEventListener('mouseup', onUp)
+
+      document.getElementById('reset').addEventListener('click', () => {
+        gate.check(true) // 重置不计入失败
+        reset()
+      })
+
+      // 随机化缺口位置，避免过拟合某个固定坐标
+      gap.style.left = `${120 + Math.floor(Math.random() * 120)}px`
+      reset()
+
+      window.__NW_MOCK__ = { name: 'slide', mode, tolerance, targetLeft: targetLeft, reset }
+      recordEvent({ type: 'mock.ready', page: 'slide', mode })
+    </script>
+  </body>
+</html>

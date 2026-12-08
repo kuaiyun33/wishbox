@@ -1,0 +1,4 @@
+# 运行时产物，不打包也不提交
+last-capture.png
+wkwebview-selftest-capture.png
+nightwatch.config.json

@@ -54,6 +54,7 @@ import {
   refreshExpiredAccountCooldowns,
   sanitizeAccountId,
 } from './doubao_account_pool.mjs'
+import { handleVerificationFailure, tryProactiveAutoPass } from './nightwatch/integrate.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const WORKSPACE_ROOT = getDataDir()
@@ -1553,7 +1554,19 @@ export async function getDoubaoStatus(portOrAccount = DEFAULT_CDP_PORT) {
   try {
     await bridge.connect()
     const loggedIn = await bridge.isLoggedIn()
-    const hasVerification = await bridge.detectVerificationChallenge().catch(() => false)
+    let hasVerification = await bridge.detectVerificationChallenge().catch(() => false)
+
+    // 探活看到验证弹窗时直接接手处理（而不是只标记 needs_verify 等人）。
+    // 处理掉了就把 hasVerification 归零，账号不会被暂停，下一轮派发照常。
+    if (hasVerification) {
+      const resolved = await tryProactiveAutoPass({
+        accountId: accountId || DEFAULT_ACCOUNT_ID,
+        bridge,
+        log: (level, msg, extra) =>
+          console.log(`[nightwatch:${level}] ${msg}`, extra ? JSON.stringify(extra).slice(0, 300) : ''),
+      }).catch(() => false)
+      if (resolved) hasVerification = false
+    }
     const accountHint = loggedIn === true ? await bridge.getAccountHint().catch(() => '') : ''
     const href = await bridge.session.evaluate('location.href').catch(() => '')
     return {
@@ -2371,10 +2384,15 @@ async function executeImageOnAccount(account, {
       return res
     } catch (err) {
       if (!account.isAdhoc && !err?.skipAccountFailureRecord) {
-        const errCode = err?.structured?.errorCode || err?.errorCode || ''
-        recordAccountFailure(account.id, {
-          errorCode: errCode,
-          errorMessage: String(err?.message || err),
+        // 人机验证是可自愈的中断，不是终止性故障：
+        // 先在同一个 WKWebView 里尝试自动通过（有界），通过了就不把账号拉黑。
+        await handleVerificationFailure({
+          accountId: account.id,
+          bridge,
+          err,
+          recordFailure: recordAccountFailure,
+          log: (level, msg, extra) =>
+            console.log(`[nightwatch:${level}] ${msg}`, extra ? JSON.stringify(extra).slice(0, 400) : ''),
         })
       }
       if (err?.structured && !err.structured.accountId) {
@@ -3286,9 +3304,15 @@ async function executeVideoOnAccount(account, {
       return res
     } catch (err) {
       if (!account.isAdhoc && !err?.skipAccountFailureRecord) {
-        recordAccountFailure(account.id, {
-          errorCode: err?.structured?.errorCode || err?.errorCode || '',
-          errorMessage: String(err?.message || err),
+        // 人机验证是可自愈的中断，不是终止性故障：
+        // 先在同一个 WKWebView 里尝试自动通过（有界），通过了就不把账号拉黑。
+        await handleVerificationFailure({
+          accountId: account.id,
+          bridge,
+          err,
+          recordFailure: recordAccountFailure,
+          log: (level, msg, extra) =>
+            console.log(`[nightwatch:${level}] ${msg}`, extra ? JSON.stringify(extra).slice(0, 400) : ''),
         })
       }
       if (err?.structured && !err.structured.accountId) {
@@ -3688,9 +3712,15 @@ export async function fetchDoubaoVideo({
       }
     } catch (err) {
       if (!account.isAdhoc && !err?.skipAccountFailureRecord) {
-        recordAccountFailure(account.id, {
-          errorCode: err?.structured?.errorCode || err?.errorCode || '',
-          errorMessage: String(err?.message || err),
+        // 人机验证是可自愈的中断，不是终止性故障：
+        // 先在同一个 WKWebView 里尝试自动通过（有界），通过了就不把账号拉黑。
+        await handleVerificationFailure({
+          accountId: account.id,
+          bridge,
+          err,
+          recordFailure: recordAccountFailure,
+          log: (level, msg, extra) =>
+            console.log(`[nightwatch:${level}] ${msg}`, extra ? JSON.stringify(extra).slice(0, 400) : ''),
         })
       }
       if (err?.structured && !err.structured.accountId) {
@@ -4351,9 +4381,15 @@ export async function continueDoubaoConversation({
       }
     } catch (err) {
       if (!account.isAdhoc && !err?.skipAccountFailureRecord) {
-        recordAccountFailure(account.id, {
-          errorCode: err?.structured?.errorCode || err?.errorCode || '',
-          errorMessage: String(err?.message || err),
+        // 人机验证是可自愈的中断，不是终止性故障：
+        // 先在同一个 WKWebView 里尝试自动通过（有界），通过了就不把账号拉黑。
+        await handleVerificationFailure({
+          accountId: account.id,
+          bridge,
+          err,
+          recordFailure: recordAccountFailure,
+          log: (level, msg, extra) =>
+            console.log(`[nightwatch:${level}] ${msg}`, extra ? JSON.stringify(extra).slice(0, 400) : ''),
         })
       }
       throw err

@@ -589,6 +589,395 @@ fn find_window(app: &AppHandle, id: &str) -> Option<WebviewWindow> {
     app.get_webview_window(&label)
 }
 
+/// 给指定会话的 `WKWebView` 抓一张 PNG。
+///
+/// 复用无痕登录模块已经验证过的原生快照通道（`takeSnapshotWithConfiguration`，
+/// 失败降级到 `NSView.cacheDisplay`），因此**不需要窗口可见，也不需要屏幕录制权限**。
+///
+/// 这是内置浏览器支持 `Page.captureScreenshot` 的实现，也是"看懂验证画面 → 让视觉模型
+/// 给出操作坐标"这条链路的唯一屏幕来源（WKWebView 没法装 Chrome 扩展）。
+pub(crate) async fn capture_session_png(
+    app: &AppHandle,
+    session_id: &str,
+) -> Result<(&'static str, Vec<u8>), String> {
+    let window = find_window(app, session_id).ok_or_else(|| {
+        format!("会话 {session_id} 的浏览器窗口不存在，无法截图")
+    })?;
+    crate::accounts::auto_login::diagnostics::capture_webview_png_with_fallback(&window).await
+}
+
+/// 往指定会话的 `WKWebView` 送一次**原生**鼠标事件（真实 `NSEvent`）。
+///
+/// 为什么需要它：页面内的合成事件（`el.dispatchEvent(new MouseEvent(...))`）
+/// 只能打到主文档。当验证控件位于**跨域 iframe**（例如字节的
+/// `rmc.bytedance.com/verifycenter/captcha`）时，`elementFromPoint` 只会返回
+/// `<iframe>` 外壳，事件落在外壳上，iframe 内部收不到任何东西——验证永远过不去。
+/// 实测该场景下任意采样点 `elementFromPoint` 都返回 `IFRAME`，这就是硬证据。
+///
+/// `NSEvent` 经 `[window sendEvent:]` 进入 AppKit，再由 WebKit 自己路由到 iframe 内部，
+/// 事件 `isTrusted == true`。这也是 WebKit 自家 `safaridriver` 的做法。
+///
+/// 代价与前提：
+/// - **窗口必须可见且是 key window**，否则 AppKit 不路由事件。所以调用前会显示窗口。
+/// - `NSEventTypeMouseMoved`（纯 hover）WKWebView 不一定转发；但**拖拽**阶段的
+///   `LeftMouseDragged` 是核心交互，正常转发（这也是我们真正依赖的）。
+#[cfg(target_os = "macos")]
+pub(crate) async fn send_native_mouse(
+    app: &AppHandle,
+    session_id: &str,
+    kind: &str,
+    x: f64,
+    y: f64,
+    buttons: i64,
+    viewport_height: Option<f64>,
+) -> Result<(), String> {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow};
+    use objc2_foundation::NSPoint;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+
+    let window = find_window(app, session_id)
+        .ok_or_else(|| format!("会话 {session_id} 的浏览器窗口不存在，无法发送原生事件"))?;
+
+    // AppKit 只把事件路由给**真正可见且是 key window**的窗口。
+    // 注意 `is_visible()` 可能为 true 而窗口仍在屏幕外/未上屏（onscreen=false），
+    // 实测这种状态下事件会被 AppKit 直接丢弃，页面收不到任何东西。
+    // 所以这里无条件 show + 置前 + 激活 App，不依赖 is_visible 的判断。
+    window
+        .show()
+        .map_err(|e| format!("显示窗口失败（原生输入需要可见窗口）：{e}"))?;
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    #[cfg(target_os = "macos")]
+    {
+        // 让宿主 App 本身成为前台，窗口才会成为 key window。
+        // 用 NSRunningApplication 直接激活自己（比 NSApplication activate 更可靠，
+        // 且不依赖 NSApplication 的 class! 解析）。
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        unsafe {
+            let current: *mut AnyObject = msg_send![objc2::class!(NSRunningApplication), currentApplication];
+            if let Some(app) = current.as_ref() {
+                let _: bool = msg_send![app, activateWithOptions: 1usize];
+            }
+        }
+    }
+    // 只在上屏状态可能变化时才等待。拖拽期间每条事件都等 200ms 会把流程拖到超时。
+    // 用一个进程内的"已就绪会话"集合，只有第一次（或窗口被隐藏后）才等。
+    {
+        static READY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let set = READY.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let first = {
+            let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(session_id.to_string())
+        };
+        if first {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+    }
+
+    // 结构化诊断：把决定"事件是否被 AppKit 丢弃"的状态全部记下来。
+    // WebKit 的鼠标处理里有 `if (![window isKeyWindow] || !isFocused()) return;`，
+    // 所以这几个值必须可见，否则永远只能猜。
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2_app_kit::NSWindow;
+        let win = window.clone();
+        let sid_log = session_id.to_string();
+        let kind_log = kind.to_string();
+        let _ = win.with_webview(move |webview| unsafe {
+            let win_ptr = webview.ns_window() as *const NSWindow;
+            if let Some(ns_win) = win_ptr.as_ref() {
+                let is_key: bool = msg_send![ns_win, isKeyWindow];
+                let is_main: bool = msg_send![ns_win, isMainWindow];
+                let occlusion: usize = msg_send![ns_win, occlusionState];
+                let alpha: f64 = msg_send![ns_win, alphaValue];
+                let visible: bool = msg_send![ns_win, isVisible];
+                let can_key: bool = msg_send![ns_win, canBecomeKeyWindow];
+                let fr: *mut objc2::runtime::AnyObject = msg_send![ns_win, firstResponder];
+                let view_ptr_now = webview.inner() as *mut objc2::runtime::AnyObject;
+                let fr_is_view = fr == view_ptr_now;
+                let fr_class = if fr.is_null() {
+                    "nil".to_string()
+                } else {
+                    let cls: *const objc2::runtime::AnyClass = msg_send![fr, class];
+                    if cls.is_null() { "?".to_string() } else { format!("{:?}", (*cls).name()) }
+                };
+                eprintln!(
+                    "[native-input] {sid_log} key={is_key} main={is_main} occ={occlusion} alpha={alpha} vis={visible} canBecomeKey={can_key} firstResponderIsWebView={fr_is_view} frClass={fr_class} point=({x},{y}) kind={kind_log}"
+                );
+            }
+        });
+    }
+
+    // 关键修复：工位窗口虽然 is_visible=true，但被创建在屏幕外（onscreen=false），
+    // 这种状态下 AppKit 会把合成事件直接丢弃（WebKit 源码里多处
+    // `if (![window isKeyWindow] || !isFocused()) return;` 即为此判定）。
+    // 必须把窗口搬到主屏内、保证 alpha=1 并成为 key window。
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::NSWindow;
+        use objc2_foundation::{NSPoint as NS_PT, NSRect, NSSize};
+        if let Some(win_ref) = find_window(app, session_id) {
+            let _ = win_ref.with_webview(|webview| unsafe {
+                let win_ptr = webview.ns_window() as *const NSWindow;
+                if let Some(ns_win) = win_ptr.as_ref() {
+                    // 保留窗口**原有尺寸**，只把它挪进屏幕可见范围。
+                    // 之前硬编码 1280x860 会把用户的工位窗口尺寸改掉（实测有窗口从
+                    // 1280x788 被改成 860 高），属于不该有的副作用。
+                    let mut frame: NSRect = msg_send![ns_win, frame];
+                    let screen_ptr: *mut objc2_app_kit::NSScreen = msg_send![ns_win, screen];
+                    let main_ptr: *mut objc2_app_kit::NSScreen =
+                        msg_send![objc2::class!(NSScreen), mainScreen];
+                    let screen_obj = screen_ptr.as_ref().or_else(|| main_ptr.as_ref());
+                    if let Some(scr) = screen_obj {
+                        let vis: NSRect = msg_send![scr, visibleFrame];
+                        // 保证整个窗口落在可见区域内
+                        let max_x = vis.origin.x + vis.size.width - frame.size.width;
+                        let max_y = vis.origin.y + vis.size.height - frame.size.height;
+                        if frame.origin.x < vis.origin.x || frame.origin.x > max_x {
+                            frame.origin.x = vis.origin.x + 20.0;
+                        }
+                        if frame.origin.y < vis.origin.y || frame.origin.y > max_y {
+                            frame.origin.y = vis.origin.y + 20.0;
+                        }
+                        if frame.size.width > vis.size.width {
+                            frame.size.width = vis.size.width - 40.0;
+                        }
+                        if frame.size.height > vis.size.height {
+                            frame.size.height = vis.size.height - 40.0;
+                        }
+                    }
+                    let _: () = msg_send![ns_win, setFrame: frame, display: true];
+                    let _: () = msg_send![ns_win, setAlphaValue: 1.0f64];
+                    let _: () = msg_send![ns_win, orderFrontRegardless];
+                    let _: () = msg_send![ns_win, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+                }
+            });
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let kind_owned = kind.to_string();
+    let (tx, rx) = oneshot::channel::<Result<(), String>>();
+    let slot = Arc::new(Mutex::new(Some(tx)));
+    let slot_dispatch = Arc::clone(&slot);
+
+    window
+        .with_webview(move |webview| {
+            let result = autoreleasepool(|_| -> Result<(), String> {
+                let view_ptr = webview.inner() as *const NSView;
+                let win_ptr = webview.ns_window() as *const NSWindow;
+                let Some(view) = (unsafe { view_ptr.as_ref() }) else {
+                    return Err("无法获取 WKWebView 视图".to_string());
+                };
+                let Some(ns_window) = (unsafe { win_ptr.as_ref() }) else {
+                    return Err("无法获取 NSWindow".to_string());
+                };
+
+                let bounds = view.bounds();
+                if bounds.size.height < 2.0 {
+                    return Err("视图高度异常，无法换算坐标".to_string());
+                }
+
+                // 让窗口真正接收 hover 事件（拖拽前的落点需要它）
+                unsafe {
+                    let _: () = msg_send![ns_window, setAcceptsMouseMovedEvents: true];
+
+                // 关键一环：WKWebView 必须是**第一响应者**，否则 WebKit 的鼠标处理
+                // 会因为在 `if (![window isKeyWindow] || !isFocused()) return;` 处
+                // 提前返回，事件被静默丢弃——窗口看起来一切正常，页面却收不到任何东西。
+                unsafe {
+                    let _: bool = msg_send![
+                        ns_window,
+                        makeFirstResponder: view_ptr as *const objc2::runtime::AnyObject
+                    ];
+                }
+                }
+
+                // 坐标换算交给 AppKit，不再手算翻转基准。
+                //
+                // 背景：之前按 `bounds.height - y` 手算，实测恒定偏移（y 方向差 32~100px，
+                // 且随窗口尺寸变化），因为 WKWebView 是**翻转视图**（isFlipped=true），
+                // 它自己的坐标原点就在左上、y 向下，和 CSS 完全一致；而 NSEvent 的
+                // location 需要的是**窗口基准坐标**（左下原点）。两者之间的换算是
+                // 仿射变换，手算极易错位，直接让 AppKit 用它自己的转换函数最准。
+                //
+                // 步骤：
+                //   1) 用 CSS 坐标在视图坐标系里取点（翻转视图下 y 直接用，无需翻转）
+                //   2) convertPoint:fromView: 把窗口坐标转成视图坐标，反推视图→窗口
+                //      的做法不可靠，这里改用 convertPoint:toView:nil 直接得到窗口坐标
+                let view_point = NSPoint { x, y };
+                let window_point: NSPoint = unsafe {
+                    msg_send![
+                        view,
+                        convertPoint: view_point,
+                        toView: std::ptr::null::<objc2::runtime::AnyObject>()
+                    ]
+                };
+                let point = window_point;
+
+                let dragged = buttons & 1 == 1;
+                let ev_type = match kind_owned.as_str() {
+                    "mousePressed" => NSEventType::LeftMouseDown,
+                    "mouseReleased" => NSEventType::LeftMouseUp,
+                    // 按住左键移动 = 拖拽，走 LeftMouseDragged（这个 WKWebView 会转发）
+                    "mouseMoved" => {
+                        if dragged {
+                            NSEventType::LeftMouseDragged
+                        } else {
+                            NSEventType::MouseMoved
+                        }
+                    }
+                    other => return Err(format!("不支持的原生鼠标事件类型：{other}")),
+                };
+
+                let win_number: isize = ns_window.windowNumber();
+
+                // 该构造函数在 objc2-app-kit 0.3 里是安全函数，无需 unsafe
+                let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                        ev_type,
+                        point,
+                        NSEventModifierFlags::empty(),
+                        0.0,
+                        win_number,
+                        None,
+                        0,
+                        1,
+                        1.0,
+                ) else {
+                    return Err("创建 NSEvent 失败".to_string());
+                };
+
+                unsafe {
+                    let _: () = msg_send![ns_window, sendEvent: &*event];
+                }
+                Ok(())
+            });
+
+            if let Ok(mut guard) = slot_dispatch.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(result);
+                }
+            }
+        })
+        .map_err(|e| format!("调度原生输入失败：{e}"))?;
+
+    match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("原生输入回调通道关闭".to_string()),
+        Err(_) => Err("原生输入超时（5s）".to_string()),
+    }
+}
+
+/// 诊断：返回 WKWebView / NSWindow 的真实几何，用于校准原生事件坐标。
+/// 不做任何猜测——把 AppKit 眼里的数字直接吐出来。
+#[cfg(target_os = "macos")]
+pub(crate) async fn debug_geometry(
+    app: &AppHandle,
+    session_id: &str,
+) -> Result<serde_json::Value, String> {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::NSPoint;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+
+    let window = find_window(app, session_id)
+        .ok_or_else(|| format!("会话 {session_id} 的浏览器窗口不存在"))?;
+    let (tx, rx) = oneshot::channel::<Result<serde_json::Value, String>>();
+    let slot = Arc::new(Mutex::new(Some(tx)));
+    let slot_dispatch = Arc::clone(&slot);
+
+    window
+        .with_webview(move |webview| {
+            let out = autoreleasepool(|_| -> Result<serde_json::Value, String> {
+                let view_ptr = webview.inner() as *const NSView;
+                let win_ptr = webview.ns_window() as *const NSWindow;
+                let Some(view) = (unsafe { view_ptr.as_ref() }) else {
+                    return Err("无法获取视图".to_string());
+                };
+                let Some(ns_window) = (unsafe { win_ptr.as_ref() }) else {
+                    return Err("无法获取窗口".to_string());
+                };
+                let vb = view.bounds();
+                let vf = view.frame();
+                let wf = ns_window.frame();
+                let flipped = view.isFlipped();
+                let clr = ns_window.contentLayoutRect();
+                let cv_frame = ns_window
+                    .contentView()
+                    .map(|cv| cv.frame())
+                    .unwrap_or(objc2_foundation::NSRect::new(
+                        NSPoint::ZERO,
+                        objc2_foundation::NSSize::ZERO,
+                    ));
+                // 视图在窗口里的位置（view 左上角换算到窗口坐标）
+                let origin_in_window: NSPoint =
+                    unsafe { objc2::msg_send![view, convertPoint: NSPoint::ZERO, toView: std::ptr::null::<objc2::runtime::AnyObject>()] };
+                // 坐标换算样例：把几个 CSS 点经 AppKit 换算后的窗口坐标一并返回，
+                // 供校准核对（不猜测，直接看 AppKit 算出来是什么）
+                let mut samples = Vec::new();
+                for (cx, cy) in [(0.0_f64, 0.0_f64), (100.0, 100.0), (640.0, 300.0), (640.0, 800.0)] {
+                    let vp = NSPoint { x: cx, y: cy };
+                    let wp: NSPoint = unsafe {
+                        objc2::msg_send![view, convertPoint: vp, toView: std::ptr::null::<objc2::runtime::AnyObject>()]
+                    };
+                    samples.push(serde_json::json!({ "css": { "x": cx, "y": cy }, "window": { "x": wp.x, "y": wp.y } }));
+                }
+                Ok(serde_json::json!({
+                    "viewBounds": { "x": vb.origin.x, "y": vb.origin.y, "w": vb.size.width, "h": vb.size.height },
+                    "convertSamples": samples,
+                    "viewFrame": { "x": vf.origin.x, "y": vf.origin.y, "w": vf.size.width, "h": vf.size.height },
+                    "windowFrame": { "x": wf.origin.x, "y": wf.origin.y, "w": wf.size.width, "h": wf.size.height },
+                    "contentViewFrame": { "x": cv_frame.origin.x, "y": cv_frame.origin.y, "w": cv_frame.size.width, "h": cv_frame.size.height },
+                    "contentLayoutRect": { "x": clr.origin.x, "y": clr.origin.y, "w": clr.size.width, "h": clr.size.height },
+                    "viewOriginInWindow": { "x": origin_in_window.x, "y": origin_in_window.y },
+                    "isFlipped": flipped,
+                }))
+            });
+            if let Ok(mut g) = slot_dispatch.lock() {
+                if let Some(t) = g.take() {
+                    let _ = t.send(out);
+                }
+            }
+        })
+        .map_err(|e| format!("调度失败：{e}"))?;
+
+    match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err("回调通道关闭".to_string()),
+        Err(_) => Err("超时".to_string()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) async fn debug_geometry(
+    _app: &AppHandle,
+    _session_id: &str,
+) -> Result<serde_json::Value, String> {
+    Err("仅 macOS 支持".to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) async fn send_native_mouse(
+    _app: &AppHandle,
+    _session_id: &str,
+    _kind: &str,
+    _x: f64,
+    _y: f64,
+    _buttons: i64,
+    _viewport_height: Option<f64>,
+) -> Result<(), String> {
+    Err("当前平台暂不支持原生鼠标事件".to_string())
+}
+
 fn emit_updated(app: &AppHandle) {
     let _ = app.emit(EVENT_UPDATED, ());
 }

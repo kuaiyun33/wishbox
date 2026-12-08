@@ -2,7 +2,7 @@
 import { VuiButton as Button, VuiStatus as Status, VuiSwitch as Switch, VuiTabs, VuiTooltip as Tooltip } from "vueui";
 import { Alert, Doption, Dropdown, Message, Skeleton, SkeletonLine } from "../shared/account-controls";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Check, Copy, LogIn, Power, WandSparkles } from "@lucide/vue";
+import { Check, Copy, LogIn, Power, ShieldCheck, WandSparkles } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import doubaoGlyph from "../../../assets/sidebar/doubao.svg?url";
 import { useDoubaoMediaStore, type DoubaoMediaTab } from "../../stores/doubaoMedia";
@@ -14,6 +14,7 @@ import DoubaoMediaSessionsTab from "./DoubaoMediaSessionsTab.vue";
 import DoubaoMediaLogsTab from "./DoubaoMediaLogsTab.vue";
 import DoubaoMediaMcpTab from "./DoubaoMediaMcpTab.vue";
 import DoubaoMediaStudioDrawer from "./DoubaoMediaStudioDrawer.vue";
+import DoubaoMediaNightwatchDrawer from "./DoubaoMediaNightwatchDrawer.vue";
 import DoubaoMediaConfigModal from "./DoubaoMediaConfigModal.vue";
 import DoubaoMediaConnectModal from "./DoubaoMediaConnectModal.vue";
 import { extractErrorMessage, strategyLabel, workerStatusMeta } from "./format";
@@ -24,6 +25,7 @@ const store = useDoubaoMediaStore();
 const busy = ref(false);
 const copiedBaseUrl = ref(false);
 const studioVisible = ref(false);
+const nightwatchVisible = ref(false);
 const studioPrefill = ref<StudioPrefill>({ mode: "image" });
 const configModalVisible = ref(false);
 const connectModalVisible = ref(false);
@@ -145,18 +147,8 @@ async function handleHealthCheck(): Promise<void> {
 
 function handleMoreMenu(action: string): void {
   if (action === "studio") openStudio({ mode: "image" });
-  else if (action === "login") void handleLoginWorker();
-  else if (action === "show-worker") void runAction(() => store.showWorker(), "已在前台打开隔离豆包窗口（签到或切换账号后可重启切回静默）");
-  else if (action === "restart-worker") void runAction(() => store.restartWorker(), "隔离豆包工位已重启（无头静默模式）");
-  else if (action === "stop-worker") void runAction(() => store.stopWorker(), "已仅停止隔离豆包工位（未影响个人豆包）");
-  else if (action === "restart-gateway") void runAction(() => store.restartGateway(), "本地媒体网关已重启");
-  else if (action === "stop-gateway") void runAction(() => store.stopGateway(), "已停止本地媒体网关");
-  else if (action === "config") configModalVisible.value = true;
-  else if (action === "connect") connectModalVisible.value = true;
-  else if (action === "isolation") void handleIsolationCheck();
   else if (action === "health") void handleHealthCheck();
-  else if (action === "open-dashboard") void store.openTarget("dashboard").catch((e) => Message.error(extractErrorMessage(e)));
-  else if (action === "open-data") void store.openTarget("data").catch((e) => Message.error(extractErrorMessage(e)));
+  else if (action === "stop-gateway") void runAction(() => store.stopGateway(), "已停止本地媒体网关");
   else if (action === "refresh") void store.reload();
 }
 
@@ -255,8 +247,8 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="dm-hero__content">
-        <div class="dm-hero__top">
-          <div class="dm-hero__identity">
+        <div class="dm-hero__head">
+          <div class="dm-hero__top">
             <div class="dm-hero__title-row">
               <span
                 class="dm-hero__mark"
@@ -271,14 +263,37 @@ onBeforeUnmount(() => {
                 :type="state?.gateway.running ? 'success' : 'default'"
                 :text="state?.gateway.running ? '网关运行中' : '网关已停止'"
               />
-              <Status
-                size="small"
-                icon
-                :type="workerMeta.type"
-                :text="workerMeta.text"
-              />
             </div>
-            <p v-if="state" class="dm-hero__subtitle">
+
+            <div class="dm-hero__endpoint">
+              <span class="dm-hero__bar-label">本地网关</span>
+              <button
+                v-if="state?.gateway.baseUrl"
+                type="button"
+                class="dm-endpoint-chip"
+                :class="{ 'is-copied': copiedBaseUrl }"
+                title="点击复制本地媒体网关地址"
+                data-testid="dm-copy-endpoint"
+                @click="copyBaseUrl"
+              >
+                <code>{{ state.gateway.baseUrl }}</code>
+                <Check v-if="copiedBaseUrl" :size="13" class="dm-endpoint-chip__icon is-ok" />
+                <Copy v-else :size="13" class="dm-endpoint-chip__icon" />
+              </button>
+              <span v-else class="dm-hint">—</span>
+            </div>
+          </div>
+
+          <p class="dm-hero__subtitle">
+            <Status
+              class="dm-hero__worker-status"
+              size="small"
+              icon
+              :type="workerMeta.type"
+              :text="workerMeta.text"
+            />
+            <template v-if="state">
+              <span class="dm-hero__sep">·</span>
               <template v-if="accountPool">
                 <span class="dm-hero__meta">
                   豆包 <strong>{{ accountPool.summary.healthy }}/{{ accountPool.summary.total }}</strong>（{{ strategyLabel(accountPool.strategy) }}）
@@ -288,26 +303,8 @@ onBeforeUnmount(() => {
               <span class="dm-hero__meta">方舟 <strong>{{ state.arkPool.summary.healthy }}/{{ state.arkPool.summary.total }}</strong></span>
               <span class="dm-hero__sep">·</span>
               <span class="dm-hero__meta">排队 <strong>{{ state.gateway.doubaoPending }}</strong></span>
-            </p>
-          </div>
-
-          <div class="dm-hero__endpoint">
-            <span class="dm-hero__bar-label">本地网关</span>
-            <button
-              v-if="state?.gateway.baseUrl"
-              type="button"
-              class="dm-endpoint-chip"
-              :class="{ 'is-copied': copiedBaseUrl }"
-              title="点击复制本地媒体网关地址"
-              data-testid="dm-copy-endpoint"
-              @click="copyBaseUrl"
-            >
-              <code>{{ state.gateway.baseUrl }}</code>
-              <Check v-if="copiedBaseUrl" :size="13" class="dm-endpoint-chip__icon is-ok" />
-              <Copy v-else :size="13" class="dm-endpoint-chip__icon" />
-            </button>
-            <span v-else class="dm-hint">—</span>
-          </div>
+            </template>
+          </p>
         </div>
 
         <div class="dm-hero__bar">
@@ -353,6 +350,19 @@ onBeforeUnmount(() => {
               创作测试台
             </Button>
 
+            <Button
+              class="dm-hero__btn dm-hero__btn--ghost"
+              size="small"
+              variant="text"
+              tone="neutral"
+              :disabled="busy || !state"
+              data-testid="dm-open-nightwatch"
+              @click="nightwatchVisible = true"
+            >
+              <template #icon-before><ShieldCheck :size="13" /></template>
+              验证助手
+            </Button>
+
             <Dropdown @select="handleMoreMenu">
               <Button
                 class="dm-hero__btn dm-hero__btn--ghost dm-hero__btn--icon"
@@ -365,18 +375,8 @@ onBeforeUnmount(() => {
               />
               <template #content>
                 <Doption v-if="workerMeta.needsLogin" value="studio" label="打开创作测试台" icon="v-sparkles" />
-                <Doption value="login" label="扫码登录 / 切换豆包账号" icon="v-shield-check" />
-                <Doption value="show-worker" label="临时前台查看（签到 / 额度）" icon="v-eye" />
-                <Doption value="restart-worker" label="重启无头豆包工位" icon="v-refresh-cw" />
-                <Doption value="stop-worker" label="仅停止豆包工位" icon="v-rotate-ccw" />
-                <Doption value="restart-gateway" label="启动 / 重启本地网关" icon="v-rocket" />
-                <Doption value="stop-gateway" label="仅停止本地网关" icon="v-rotate-ccw" />
-                <Doption value="config" label="端口与运行环境配置" icon="v-settings-2" />
-                <Doption value="connect" label="MCP 与 API 接入指南" icon="v-file-code" />
-                <Doption value="isolation" label="进程隔离自检" icon="v-list" />
                 <Doption value="health" label="全通道健康自检" icon="v-clipboard-list" />
-                <Doption value="open-dashboard" label="在浏览器打开状态页" icon="v-play" />
-                <Doption value="open-data" label="在 Finder 打开数据目录" icon="v-sliders-horizontal" />
+                <Doption v-if="state?.gateway.running" value="stop-gateway" label="仅停止本地网关" icon="v-rotate-ccw" />
                 <Doption value="refresh" label="刷新实时状态" icon="v-refresh-cw" />
               </template>
             </Dropdown>
@@ -537,6 +537,7 @@ onBeforeUnmount(() => {
 
     <!-- 弹窗与抽屉：按需呼出 -->
     <DoubaoMediaStudioDrawer v-model:visible="studioVisible" :prefill="studioPrefill" />
+    <DoubaoMediaNightwatchDrawer v-model:visible="nightwatchVisible" />
     <DoubaoMediaConfigModal v-model:visible="configModalVisible" />
     <DoubaoMediaConnectModal v-model:visible="connectModalVisible" @open-guide="openMcpTab" />
   </section>

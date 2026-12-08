@@ -19,9 +19,10 @@ use url::Url;
 use crate::codex_service::cdp_ws::websocket_accept_key;
 
 use super::{
-    DEFAULT_SAFARI_UA, EvalOutcome, close_session, eval_expression, get_cookies_cdp,
-    get_session_info, hide_session, navigate, reload, set_cookies_cdp, set_file_input_files,
-    show_session,
+    DEFAULT_SAFARI_UA, EvalOutcome, capture_session_png, close_session, eval_expression,
+    debug_geometry, send_native_mouse,
+    get_cookies_cdp, get_session_info, hide_session, navigate, reload, set_cookies_cdp,
+    set_file_input_files, show_session,
 };
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -684,6 +685,19 @@ async fn dispatch_cdp_method(
         "Runtime.enable" | "Page.enable" | "DOM.enable" | "Page.setWebLifecycleState" => {
             Ok(json!({}))
         }
+        // 原生 WKWebView 快照。返回 CDP 标准的 { data: <base64 png> } 形状，
+        // 让外部视觉识别脚本可以完全按 Chrome 的方式消费，无需了解底层是 WKWebView。
+        "Page.captureScreenshot" => {
+            let (method, bytes) = capture_session_png(&app, &session_id).await?;
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Ok(json!({
+                "data": b64,
+                // 非标准扩展字段：说明截图来自哪条通道，便于排查
+                "xNightwatchCapture": method,
+                "xNightwatchBytes": bytes.len(),
+            }))
+        }
         "Browser.close" => Ok(json!({})),
         "Browser.getVersion" => {
             let info = get_session_info(&app, &session_id);
@@ -944,6 +958,46 @@ async fn dispatch_cdp_method(
                 EvalOutcome::Value { .. } => Ok(json!({})),
                 EvalOutcome::Exception(msg) => Err(msg),
             }
+        }
+        // 原生鼠标事件（真实 NSEvent）。用于跨域 iframe 里的验证码：
+        // 页面内合成事件到不了 iframe 内部，必须让 WebKit 自己路由。
+        "Nightwatch.dispatchNativeMouse" => {
+            let kind = params
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("mouseMoved")
+                .to_string();
+            let x = params.get("x").and_then(Value::as_f64).unwrap_or(f64::NAN);
+            let y = params.get("y").and_then(Value::as_f64).unwrap_or(f64::NAN);
+            if !x.is_finite() || !y.is_finite() {
+                return Err("Nightwatch.dispatchNativeMouse 缺少有效坐标".to_string());
+            }
+            let buttons = params
+                .get("buttons")
+                .and_then(Value::as_i64)
+                .unwrap_or(if kind == "mousePressed" { 1 } else { 0 });
+            // 视口高度用于 Y 翻转（必须用页面视口，不能用视图高度，见 send_native_mouse 注释）
+            let viewport_height = params.get("viewportHeight").and_then(Value::as_f64);
+            let sid = session_id.clone();
+            let app_ref = app.clone();
+            send_native_mouse(&app_ref, &sid, &kind, x, y, buttons, viewport_height).await?;
+            Ok(json!({}))
+        }
+        // 收尾：把工位切回后台静默。
+        // 原生输入要求窗口可见并成为 key window，验证通过后必须还原，
+        // 否则夜间无人值守会一直有个窗口敞在前台。
+        "Nightwatch.restoreHidden" => {
+            let app_ref = app.clone();
+            let sid = session_id.clone();
+            tauri::async_runtime::spawn_blocking(move || hide_session(&app_ref, &sid))
+                .await
+                .map_err(|e| format!("任务中断：{e}"))??;
+            Ok(json!({}))
+        }
+        "Nightwatch.debugGeometry" => {
+            let app_ref = app.clone();
+            let sid = session_id.clone();
+            debug_geometry(&app_ref, &sid).await
         }
         other => Err(format!("内置浏览器 CDP 桥接暂未实现方法：{other}")),
     }

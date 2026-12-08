@@ -55,6 +55,8 @@ import {
   refreshArkKeysQuota,
 } from './ark_key_pool.mjs'
 import { VOICE_PRESETS } from './voice_presets.mjs'
+import { readLiveAiConfig, readSettings, writeSettings, listTraces, readTrace, readTraceShot } from './nightwatch/settings.mjs'
+import { discoverModels } from './nightwatch/lib/model_discovery.mjs'
 import { listSfxPresets, synthesizeLocalSfx } from './sfx_synth.mjs'
 
 const DATA_DIR = getDataDir()
@@ -1120,6 +1122,110 @@ const server = http.createServer(async (req, res) => {
       invalidateHealthCache()
       return sendJson(res, 200, resetAccountCooldown({ id: body.id || '', all: Boolean(body.all || !body.id) }))
     }
+    // ---- Nightwatch 人机验证设置 ----
+    if (req.method === 'GET' && url.pathname === '/v1/nightwatch/config') {
+      return sendJson(res, 200, readSettings())
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/nightwatch/config') {
+      let body = {}
+      try {
+        body = (await readJsonBody(req)) || {}
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${String(e?.message || e)}` })
+      }
+      try {
+        return sendJson(res, 200, writeSettings(body))
+      } catch (e) {
+        return sendJson(res, 500, { ok: false, error: `写入配置失败：${String(e?.message || e)}` })
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/nightwatch/models') {
+      let body = {}
+      try {
+        body = (await readJsonBody(req)) || {}
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${String(e?.message || e)}`, models: [], attempts: [] })
+      }
+      try {
+        const liveAi = readLiveAiConfig(body)
+        const result = await discoverModels({
+          baseUrl: liveAi.baseUrl,
+          apiKey: liveAi.apiKey,
+          protocol: liveAi.protocol,
+          timeoutMs: liveAi.timeoutMs,
+        })
+        return sendJson(res, 200, result)
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: `获取模型失败：${String(e?.message || e)}`, models: [], attempts: [] })
+      }
+    }
+    // ---- 验证日志（每次验证的证据包）----
+    if (req.method === 'GET' && url.pathname === '/v1/nightwatch/traces') {
+      const limit = Number(url.searchParams.get('limit') || 50)
+      return sendJson(res, 200, listTraces({ limit: Math.max(1, Math.min(200, limit)) }))
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/nightwatch/trace') {
+      return sendJson(res, 200, readTrace(url.searchParams.get('id') || ''))
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/nightwatch/trace-shot') {
+      return sendJson(
+        res,
+        200,
+        readTraceShot(url.searchParams.get('id') || '', url.searchParams.get('file') || ''),
+      )
+    }
+    if (req.method === 'GET' && url.pathname === '/v1/nightwatch/log') {
+      // 原始 NDJSON 日志尾部，方便直接看
+      try {
+        const fsMod = await import('node:fs')
+        const pathMod = await import('node:path')
+        const p = pathMod.join(getDataDir(), 'nightwatch.log')
+        const raw = fsMod.existsSync(p) ? fsMod.readFileSync(p, 'utf8') : ''
+        const lines = raw.trim().split('\n').filter(Boolean).slice(-Number(url.searchParams.get('lines') || 200))
+        return sendJson(res, 200, { ok: true, lines })
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: String(e?.message || e) })
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/nightwatch/test') {
+      // 支持直接传入当前表单草稿测试（未传新 key 时自动复用已保存密钥）
+      let body = {}
+      try {
+        body = (await readJsonBody(req)) || {}
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${String(e?.message || e)}` })
+      }
+      try {
+        const liveAi = readLiveAiConfig({ ...body, maxTokens: 64, temperature: 0 })
+        const probeModel = typeof body.targetModel === 'string' && body.targetModel.trim() ? body.targetModel.trim() : ''
+        if (!liveAi.baseUrl || (!probeModel && !liveAi.model && !liveAi.fallbackModels.length)) {
+          return sendJson(res, 200, { ok: false, error: '请先填写接口地址并选择或输入模型名' })
+        }
+        const { createVisionClient } = await import('./nightwatch/lib/vision.mjs')
+        const client = createVisionClient({
+          getConfig: () => ({ ai: liveAi }),
+          logger: { info() {}, warn() {}, error() {}, debug() {} },
+        })
+        const r = await client.testConnection({
+          model: probeModel,
+          singleModelOnly: Boolean(body.singleModelOnly || probeModel),
+        })
+        return sendJson(res, 200, {
+          ok: Boolean(r?.ok),
+          status: r?.status ?? 0,
+          elapsedMs: r?.elapsedMs ?? 0,
+          model: r?.model || probeModel || liveAi.model,
+          protocol: r?.protocol || liveAi.protocol,
+          endpointUrl: r?.endpointUrl || '',
+          fallbackUsed: Boolean(r?.fallbackUsed),
+          attemptedModels: Array.isArray(r?.attemptedModels) ? r.attemptedModels : [],
+          reply: r?.reply ?? null,
+          error: r?.ok ? null : r?.error || '未知错误',
+        })
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: `测试失败：${String(e?.message || e)}` })
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/v1/images/generations') {
       return await handleImageGeneration(req, res)
     }
@@ -1249,7 +1355,14 @@ async function runScheduledQuotaChecks({ forceInitialArk = false } = {}) {
     }
   }
 
-  // 2) 豆包多账号池定时状态/跨天额度刷新（绝不启用手动关闭账号，绝不自动解除人机验证 needs_verify）
+  // 2) 豆包多账号池定时状态/跨天额度刷新
+  //
+  //    注意（已随 Nightwatch 自动通过调整）：
+  //      - 仍然**绝不**启用手动关闭的账号（enabled=false 由用户决定）
+  //      - 但人机验证 needs_verify 现在会由 Nightwatch 自动尝试解除：
+  //        · 撞验证的瞬间就会派发（不等这个 10 分钟周期）
+  //        · 通过后由 integrate.mjs 调 resetAccountCooldown 恢复
+  //        · 这里这个定时刷新只是**兜底**，保证"某次没接住"最多 10 分钟内补上
   if (!doubaoRefreshRunning) {
     try {
       const accPool = loadAccountPool()

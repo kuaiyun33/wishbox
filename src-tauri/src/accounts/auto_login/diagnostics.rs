@@ -279,8 +279,12 @@ pub(crate) async fn capture_failure_screenshot(
 }
 
 /// 多层截图通道：优先 WKWebView 原生异步快照，失败自动降级到 NSView 缓存快照
+///
+/// 对 `embedded_browser::cdp_bridge` 暴露，让内置浏览器的 CDP 兼容端点具备
+/// `Page.captureScreenshot` 能力（视觉识别流程的前提）。该通道不要求窗口可见，
+/// 也不需要屏幕录制权限。
 #[cfg(target_os = "macos")]
-async fn capture_webview_png_with_fallback(
+pub(crate) async fn capture_webview_png_with_fallback(
     window: &WebviewWindow,
 ) -> Result<(&'static str, Vec<u8>), String> {
     match capture_macos_wkwebview_snapshot(window).await {
@@ -301,7 +305,7 @@ async fn capture_webview_png_with_fallback(
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn capture_webview_png_with_fallback(
+pub(crate) async fn capture_webview_png_with_fallback(
     _window: &WebviewWindow,
 ) -> Result<(&'static str, Vec<u8>), String> {
     Err("当前平台暂不支持无痕 WebView 原生截图".to_string())

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>文字输入 · Nightwatch 自测</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script type="module">
+      import { mountShell, setStatus, recordEvent, readMode, createVerdictGate } from './common.mjs'
+
+      const { mode, attemptsBeforeSuccess } = readMode()
+      const gate = createVerdictGate({ mode, attemptsBeforeSuccess })
+
+      const a = 3 + Math.floor(Math.random() * 7)
+      const b = 2 + Math.floor(Math.random() * 8)
+      const answer = String(a + b)
+
+      mountShell({
+        title: '文字输入',
+        hint: `请计算结果并填写：<b>${a} + ${b} = ?</b>。用法：<code>?mode=success|fail-always|fail-first</code>`,
+        body: `
+          <div id="captcha-root" class="captcha-text" role="dialog" aria-modal="true" style="display:flex;gap:10px;align-items:center">
+            <span style="font-size:15px">${a} + ${b} =</span>
+            <input id="answer" type="text" inputmode="numeric" placeholder="答案"
+              style="width:110px;padding:9px 12px;border-radius:8px;border:1px solid rgba(120,130,150,.5);background:transparent;color:inherit;font-size:15px" />
+            <button id="submit" class="primary">提交</button>
+          </div>
+          <div class="cta"><button id="reset">重置</button></div>
+        `,
+      })
+
+      const statusEl = document.getElementById('status')
+      const root = document.getElementById('captcha-root')
+      const input = document.getElementById('answer')
+
+      function submit() {
+        const value = String(input.value || '').trim()
+        const passed = value === answer
+        const verdict = gate.check(passed)
+        recordEvent({ type: 'text.result', value, answer, verdict })
+        if (verdict.ok) {
+          setStatus(statusEl, '验证通过', 'ok')
+          root.style.outline = '2px solid #16a34a'
+          setTimeout(() => {
+            root.style.display = 'none'
+            recordEvent({ type: 'challenge.cleared' })
+          }, 450)
+        } else {
+          setStatus(statusEl, `验证失败：${verdict.reason || '答案不对'}`, 'err')
+          root.style.outline = '2px solid #dc2626'
+        }
+      }
+
+      document.getElementById('submit').addEventListener('click', submit)
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') submit()
+      })
+      document.getElementById('reset').addEventListener('click', () => {
+        input.value = ''
+        setStatus(statusEl, '等待操作…')
+      })
+
+      window.__NW_MOCK__ = { name: 'text', mode, answer }
+      recordEvent({ type: 'mock.ready', page: 'text', mode })
+    </script>
+  </body>
+</html>

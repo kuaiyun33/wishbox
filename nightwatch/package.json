@@ -1,0 +1,21 @@
+{
+  "name": "nightwatch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "夜间无人值守用的验证弹窗守卫：MV3 扩展 + 守护脚本",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test tests/unit.test.mjs tests/integrate.test.mjs tests/settings.test.mjs tests/trace.test.mjs tests/falsepass.test.mjs",
+    "test:e2e": "node tests/e2e.mjs",
+    "test:e2e:headful": "node tests/e2e.mjs --headful",
+    "test:all": "npm test && npm run test:e2e",
+    "mock": "node tools/serve-mock.mjs",
+    "daemon": "node daemon/nightwatchd.mjs",
+    "check": "node tools/check-syntax.mjs",
+    "wkwebview:selftest": "node ../src-tauri/resources/doubao-media/nightwatch/wkwebview-selftest.mjs --port 9227",
+    "guard": "node ../src-tauri/resources/doubao-media/nightwatch/nightwatch-guard.mjs"
+  }
+}

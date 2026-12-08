@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Nightwatch</title>
+    <link rel="stylesheet" href="./shared.css" />
+    <style>
+      body { width: 330px; }
+      .pop { padding: 16px; }
+      .pop h1 { font-size: 15px; margin: 0; }
+      .head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+      .head img { border-radius: 7px; }
+      .state {
+        display: flex; align-items: center; gap: 7px;
+        padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line);
+        font-size: 13px; margin-bottom: 12px; background: var(--panel);
+      }
+      .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+      .dot.on { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
+      .dot.err { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent); }
+      .dot.warn { background: var(--warn); }
+      .meta { font-size: 12px; color: var(--muted); margin-top: 3px; }
+      .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+      .btns .btn { width: 100%; justify-content: center; text-align: center; }
+      .btns .btn.full { grid-column: 1 / -1; }
+      .foot { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
+      .foot a { color: var(--accent); text-decoration: none; }
+    </style>
+  </head>
+  <body>
+    <div class="pop">
+      <div class="head">
+        <img src="../assets/icon48.png" alt="" width="30" height="30" />
+        <div>
+          <h1>Nightwatch</h1>
+          <div class="meta">验证弹窗守卫</div>
+        </div>
+      </div>
+
+      <div class="state">
+        <span class="dot" id="dot"></span>
+        <div style="flex: 1">
+          <div id="stateText">正在读取…</div>
+          <div class="meta" id="stateMeta"></div>
+        </div>
+      </div>
+
+      <div class="btns">
+        <button class="btn primary" id="toggle">开始监视</button>
+        <button class="btn" id="settings">设置</button>
+        <button class="btn full ghost" id="openMock">打开自测台</button>
+      </div>
+
+      <div class="foot">
+        接口：<span id="aiBrief">未配置</span><br />
+        <a href="#" id="linkLogs">查看日志与任务记录 →</a>
+      </div>
+    </div>
+    <script type="module" src="./popup.mjs"></script>
+  </body>
+</html>

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Nightwatch 设置</title>
+    <link rel="stylesheet" href="./shared.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="side">
+        <div class="brand">
+          <img src="../assets/icon48.png" alt="" width="26" height="26" />
+          <div>
+            <strong>Nightwatch</strong>
+            <span>验证弹窗守卫</span>
+          </div>
+        </div>
+        <nav id="nav">
+          <button class="nav-item active" data-tab="ai">AI 接入</button>
+          <button class="nav-item" data-tab="detect">检测与操作</button>
+          <button class="nav-item" data-tab="retry">重试与停机</button>
+          <button class="nav-item" data-tab="run">运行与状态</button>
+          <button class="nav-item" data-tab="logs">日志与留档</button>
+          <button class="nav-item" data-tab="io">导入导出</button>
+        </nav>
+        <div class="side-foot">
+          <span id="version">v0.1.0</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <!-- AI 接入 -->
+        <section class="tab active" data-tab="ai">
+          <h1>AI 接入</h1>
+          <p class="lead">所有参数都由你填写，代码里没有任何硬编码的地址或密钥。填完先点「测试连接」。</p>
+
+          <div class="field">
+            <label for="baseUrl">接口地址<code>base_url</code></label>
+            <input id="baseUrl" type="text" placeholder="http://127.0.0.1:1455/v1" spellcheck="false" autocomplete="off" />
+            <p class="hint">OpenAI 兼容地址，需包含版本段（如 <code>/v1</code>）。可省略 <code>http://</code>。</p>
+          </div>
+
+          <div class="field">
+            <label for="apiKey">API Key<code>api_key</code></label>
+            <div class="row">
+              <input id="apiKey" type="password" placeholder="粘贴你的密钥" spellcheck="false" autocomplete="off" />
+              <button class="btn ghost" id="toggleKey" type="button">显示</button>
+            </div>
+            <p class="hint">只保存在本机 <code>chrome.storage</code>；日志和导出默认打码。</p>
+          </div>
+
+          <div class="field">
+            <label for="model">模型名<code>model</code></label>
+            <input id="model" type="text" placeholder="填入支持图像输入的模型名" spellcheck="false" autocomplete="off" />
+            <p class="hint">必须支持图片输入（多模态），否则无法识别验证界面。</p>
+          </div>
+
+          <div class="grid2">
+            <div class="field">
+              <label for="chatPath">接口路径</label>
+              <input id="chatPath" type="text" placeholder="/chat/completions" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="timeoutMs">请求超时（毫秒）</label>
+              <input id="timeoutMs" type="number" min="3000" max="300000" step="1000" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="extraHeaders">附加请求头（可选，JSON）</label>
+            <textarea id="extraHeaders" rows="3" placeholder='{"X-Org":"demo"}' spellcheck="false"></textarea>
+            <p class="hint">部分网关需要额外头部。留空即可。</p>
+          </div>
+
+          <div class="actions">
+            <button class="btn primary" id="testConn">测试连接</button>
+            <span class="result" id="testResult"></span>
+          </div>
+        </section>
+
+        <!-- 检测与操作 -->
+        <section class="tab" data-tab="detect">
+          <h1>检测与操作</h1>
+          <p class="lead">四路信号互为兜底：URL、DOM、网络请求、页面遮罩。分数超过阈值才会动作。</p>
+
+          <div class="grid2">
+            <div class="field">
+              <label for="pollIntervalMs">轮询间隔（毫秒）</label>
+              <input id="pollIntervalMs" type="number" min="200" max="10000" step="100" />
+              <p class="hint">越小越灵敏，CPU 占用略高。建议 600–1200。</p>
+            </div>
+            <div class="field">
+              <label for="triggerScore">触发阈值（分）</label>
+              <input id="triggerScore" type="number" min="1" max="20" step="1" />
+              <p class="hint">DOM 命中=5 分、URL=4 分、网络=3 分、遮罩=1 分。默认 3 分。</p>
+            </div>
+          </div>
+
+          <div class="grid2">
+            <div class="field">
+              <label for="cooldownMs">处理冷却（毫秒）</label>
+              <input id="cooldownMs" type="number" min="0" max="120000" step="500" />
+              <p class="hint">两次自动处理之间的最小间隔，防止抖动。</p>
+            </div>
+            <div class="field">
+              <label for="settleMs">界面稳定等待（毫秒）</label>
+              <input id="settleMs" type="number" min="0" max="10000" step="100" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="scopeHosts">作用范围（可选）</label>
+            <input id="scopeHosts" type="text" placeholder="doubao.com, example.com" spellcheck="false" />
+            <p class="hint">逗号分隔。留空 = 所有站点都监视。只填目标站点能显著降低误报。</p>
+          </div>
+
+          <h2>操作方式</h2>
+          <label class="switch">
+            <input id="preferTrustedInput" type="checkbox" />
+            <span>优先使用可信输入（chrome.debugger）</span>
+          </label>
+          <p class="hint">可信输入的 <code>isTrusted</code> 为真，最接近真人操作；不可用时自动降级为合成事件。</p>
+
+          <div class="grid2">
+            <div class="field">
+              <label for="maxTrajectorySteps">拖拽轨迹点数</label>
+              <input id="maxTrajectorySteps" type="number" min="4" max="400" step="1" />
+              <p class="hint">点数越多越平滑，但更慢。默认 48。</p>
+            </div>
+            <div class="field">
+              <label for="settleAfterReleaseMs">松手后等待（毫秒）</label>
+              <input id="settleAfterReleaseMs" type="number" min="200" max="60000" step="100" />
+            </div>
+          </div>
+        </section>
+
+        <!-- 重试与停机 -->
+        <section class="tab" data-tab="retry">
+          <h1>重试与停机</h1>
+          <p class="lead">失败有界重试、指数退避；超过上限就停下并通知，绝不无限重试。</p>
+
+          <div class="grid2">
+            <div class="field">
+              <label for="maxAttemptsPerChallenge">单次验证最多重试</label>
+              <input id="maxAttemptsPerChallenge" type="number" min="1" max="20" step="1" />
+            </div>
+            <div class="field">
+              <label for="maxConsecutiveTaskFailures">连续失败熔断阈值</label>
+              <input id="maxConsecutiveTaskFailures" type="number" min="1" max="20" step="1" />
+            </div>
+          </div>
+
+          <div class="grid2">
+            <div class="field">
+              <label for="backoffBaseMs">退避基数（毫秒）</label>
+              <input id="backoffBaseMs" type="number" min="100" max="120000" step="100" />
+            </div>
+            <div class="field">
+              <label for="backoffFactor">退避倍数</label>
+              <input id="backoffFactor" type="number" min="1" max="10" step="0.1" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="backoffMaxMs">退避上限（毫秒）</label>
+            <input id="backoffMaxMs" type="number" min="1000" max="900000" step="1000" />
+            <p class="hint">实际等待 = 基数 × 倍数^(次数-1)，带 ±20% 抖动，不超过上限。</p>
+          </div>
+
+          <div class="preview" id="backoffPreview"></div>
+
+          <h2>通过判定</h2>
+          <div class="grid2">
+            <div class="field">
+              <label for="passWindowMs">等待通过的窗口（毫秒）</label>
+              <input id="passWindowMs" type="number" min="500" max="120000" step="500" />
+            </div>
+            <div class="field">
+              <label for="passStableTicks">连续确认次数</label>
+              <input id="passStableTicks" type="number" min="1" max="20" step="1" />
+              <p class="hint">连续 N 次都看不到验证控件才算通过，避免"闪一下就过"误判。</p>
+            </div>
+          </div>
+
+          <h2>断点续跑</h2>
+          <label class="switch">
+            <input id="reconcileInflight" type="checkbox" />
+            <span>启动时把"执行中"的步骤标为待确认（推荐）</span>
+          </label>
+          <p class="hint">开启后，被中断的步骤不会自动重跑，必须人工确认，避免重复执行带来副作用。</p>
+        </section>
+
+        <!-- 运行与状态 -->
+        <section class="tab" data-tab="run">
+          <h1>运行与状态</h1>
+          <p class="lead">在这里启动/停止监视，并查看当前任务进度。</p>
+
+          <div class="actions">
+            <button class="btn primary" id="startBtn">开始监视当前标签页</button>
+            <button class="btn" id="stopBtn">停止</button>
+            <button class="btn ghost" id="resetBtn">重置任务记录</button>
+          </div>
+
+          <div class="stat-grid">
+            <div class="stat"><span class="k">状态</span><span class="v" id="statState">—</span></div>
+            <div class="stat"><span class="k">已处理验证</span><span class="v" id="statChallenges">—</span></div>
+            <div class="stat"><span class="k">上次结果</span><span class="v" id="statOutcome">—</span></div>
+            <div class="stat"><span class="k">守护脚本</span><span class="v" id="statDaemon">—</span></div>
+          </div>
+
+          <h2>任务 Journal</h2>
+          <p class="hint">每步执行前记 inflight、成功后记 done。重启后已完成的步骤会被跳过。</p>
+          <div class="table-wrap"><table id="journalTable"><thead><tr><th>步骤</th><th>状态</th><th>尝试</th><th>开始</th><th>结束</th></tr></thead><tbody></tbody></table></div>
+
+          <h2>守护脚本</h2>
+          <div class="field">
+            <label for="daemonEndpoint">地址</label>
+            <input id="daemonEndpoint" type="text" placeholder="http://127.0.0.1:1456" spellcheck="false" />
+          </div>
+          <label class="switch">
+            <input id="daemonEnabled" type="checkbox" />
+            <span>启用守护脚本（截图留档、系统通知）</span>
+          </label>
+          <div class="actions">
+            <button class="btn" id="pingDaemon">检查连接</button>
+            <span class="result" id="daemonResult"></span>
+          </div>
+
+          <h2>自检</h2>
+          <div class="actions">
+            <button class="btn" id="selfTest">运行内置自检</button>
+            <span class="result" id="selfTestResult"></span>
+          </div>
+        </section>
+
+        <!-- 日志 -->
+        <section class="tab" data-tab="logs">
+          <h1>日志与留档</h1>
+          <p class="lead">结构化日志，密钥自动打码。失败截图由守护脚本落盘。</p>
+
+          <div class="actions">
+            <label class="inline">
+              级别
+              <select id="logLevel">
+                <option value="debug">debug</option>
+                <option value="info">info</option>
+                <option value="warn">warn</option>
+                <option value="error">error</option>
+              </select>
+            </label>
+            <label class="inline"><input id="captureFailures" type="checkbox" /> 失败时截图留档</label>
+            <button class="btn" id="refreshLogs">刷新</button>
+            <button class="btn ghost" id="downloadLogs">下载 NDJSON</button>
+            <button class="btn ghost" id="clearLogs">清空视图</button>
+          </div>
+
+          <div class="logbox" id="logBox">暂无日志</div>
+        </section>
+
+        <!-- 导入导出 -->
+        <section class="tab" data-tab="io">
+          <h1>导入导出</h1>
+          <p class="lead">导出的文件默认不含真实密钥，方便分享。需要迁移到另一台机器时再勾选。</p>
+
+          <div class="actions">
+            <button class="btn primary" id="exportBtn">导出配置</button>
+            <label class="inline"><input id="includeSecret" type="checkbox" /> 包含 API Key（不推荐分享）</label>
+          </div>
+
+          <div class="field">
+            <label for="ioText">配置 JSON</label>
+            <textarea id="ioText" rows="14" spellcheck="false" placeholder="导出的内容会出现在这里；也可以把配置粘贴进来再点导入。"></textarea>
+          </div>
+          <div class="actions">
+            <button class="btn" id="copyBtn">复制</button>
+            <button class="btn primary" id="importBtn">从上方文本导入</button>
+            <button class="btn ghost" id="downloadCfg">下载为文件</button>
+            <span class="result" id="ioResult"></span>
+          </div>
+        </section>
+
+        <footer class="savebar">
+          <span id="saveState"></span>
+          <button class="btn primary" id="saveBtn">保存配置</button>
+        </footer>
+      </main>
+    </div>
+    <script type="module" src="./options.mjs"></script>
+  </body>
+</html>

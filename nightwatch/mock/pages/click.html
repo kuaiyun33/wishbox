@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>文字点选 · Nightwatch 自测</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script type="module">
+      import { mountShell, setStatus, recordEvent, readMode, createVerdictGate } from './common.mjs'
+
+      const { mode, attemptsBeforeSuccess } = readMode()
+      const gate = createVerdictGate({ mode, attemptsBeforeSuccess })
+
+      const POOLS = [
+        ['春', '夏', '秋', '冬', '风', '花', '雪', '月'],
+        ['山', '河', '湖', '海', '云', '雨', '林', '寺'],
+      ]
+      const pool = POOLS[Math.floor(Math.random() * POOLS.length)].sort(() => Math.random() - 0.5)
+      // 提示顺序 = 随机取 3 个
+      const order = pool.slice(0, 3)
+
+      mountShell({
+        title: '文字点选',
+        hint: `请依次点击：<b id="order-text">${order.join('、')}</b>。用法：<code>?mode=success|fail-always|fail-first</code>`,
+        body: `
+          <div id="captcha-root" class="captcha-verify" role="dialog" aria-modal="true" style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;max-width:420px">
+            ${pool
+              .map(
+                (ch, i) => `<button class="click-item" data-char="${ch}" data-i="${i}"
+                  style="font-size:22px;padding:16px 0;border-radius:10px">${ch}</button>`,
+              )
+              .join('')}
+          </div>
+          <div class="cta"><button id="reset" class="primary">重置</button></div>
+        `,
+      })
+
+      const statusEl = document.getElementById('status')
+      const root = document.getElementById('captcha-root')
+      let picked = []
+
+      root.addEventListener('click', (e) => {
+        const btn = e.target.closest('.click-item')
+        if (!btn) return
+        const ch = btn.dataset.char
+        picked.push(ch)
+        btn.style.borderColor = '#2563eb'
+        recordEvent({ type: 'click.pick', char: ch, trusted: e.isTrusted })
+        if (picked.length >= order.length) finish()
+      })
+
+      function finish() {
+        const passed = picked.join('') === order.join('')
+        const verdict = gate.check(passed)
+        recordEvent({ type: 'click.result', picked, order, verdict })
+        if (verdict.ok) {
+          setStatus(statusEl, '验证通过', 'ok')
+          root.style.outline = '2px solid #16a34a'
+          setTimeout(() => {
+            root.style.display = 'none'
+            recordEvent({ type: 'challenge.cleared' })
+          }, 450)
+        } else {
+          setStatus(statusEl, `验证失败：${verdict.reason}`, 'err')
+          root.style.outline = '2px solid #dc2626'
+          setTimeout(() => {
+            picked = []
+            root.querySelectorAll('.click-item').forEach((b) => (b.style.borderColor = ''))
+          }, 900)
+        }
+      }
+
+      document.getElementById('reset').addEventListener('click', () => {
+        picked = []
+        root.querySelectorAll('.click-item').forEach((b) => (b.style.borderColor = ''))
+        setStatus(statusEl, '等待操作…')
+      })
+
+      window.__NW_MOCK__ = { name: 'click', mode, order, reset: () => (picked = []) }
+      recordEvent({ type: 'mock.ready', page: 'click', mode, order })
+    </script>
+  </body>
+</html>

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>网格点选 · Nightwatch 自测</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script type="module">
+      import { mountShell, setStatus, recordEvent, readMode, createVerdictGate } from './common.mjs'
+
+      const { mode, attemptsBeforeSuccess } = readMode()
+      const gate = createVerdictGate({ mode, attemptsBeforeSuccess })
+
+      const EMOJI = ['🐱', '🐶', '🐼', '🦊', '🐸', '🐵', '🐷', '🐧', '🦁']
+      const shuffled = [...EMOJI].sort(() => Math.random() - 0.5)
+      const targets = shuffled.slice(0, 3)
+
+      mountShell({
+        title: '网格点选',
+        hint: `按顺序点击：<b>${targets.join(' ')}</b>。用法：<code>?mode=success|fail-always|fail-first</code>`,
+        body: `
+          <div id="captcha-root" class="captcha-grid" role="dialog" aria-modal="true"
+               style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:300px">
+            ${shuffled
+              .map(
+                (e, i) => `<button class="grid-cell" data-emoji="${e}" data-i="${i}"
+                  style="aspect-ratio:1;font-size:30px;border-radius:8px">${e}</button>`,
+              )
+              .join('')}
+          </div>
+          <div class="cta"><button id="reset" class="primary">重置</button></div>
+        `,
+      })
+
+      const statusEl = document.getElementById('status')
+      const root = document.getElementById('captcha-root')
+      let picked = []
+
+      root.addEventListener('click', (e) => {
+        const cell = e.target.closest('.grid-cell')
+        if (!cell) return
+        picked.push(cell.dataset.emoji)
+        cell.style.background = 'color-mix(in srgb, var(--accent) 18%, transparent)'
+        recordEvent({ type: 'grid.pick', emoji: cell.dataset.emoji })
+        if (picked.length >= targets.length) finish()
+      })
+
+      function finish() {
+        const passed = picked.every((e, i) => e === targets[i])
+        const verdict = gate.check(passed)
+        recordEvent({ type: 'grid.result', picked, targets, verdict })
+        if (verdict.ok) {
+          setStatus(statusEl, '验证通过', 'ok')
+          root.style.outline = '2px solid #16a34a'
+          setTimeout(() => {
+            root.style.display = 'none'
+            recordEvent({ type: 'challenge.cleared' })
+          }, 450)
+        } else {
+          setStatus(statusEl, `验证失败：${verdict.reason}`, 'err')
+          root.style.outline = '2px solid #dc2626'
+          setTimeout(() => {
+            picked = []
+            root.querySelectorAll('.grid-cell').forEach((c) => (c.style.background = ''))
+          }, 900)
+        }
+      }
+
+      document.getElementById('reset').addEventListener('click', () => {
+        picked = []
+        root.querySelectorAll('.grid-cell').forEach((c) => (c.style.background = ''))
+        setStatus(statusEl, '等待操作…')
+      })
+
+      window.__NW_MOCK__ = { name: 'grid', mode, targets }
+      recordEvent({ type: 'mock.ready', page: 'grid', mode, targets })
+    </script>
+  </body>
+</html>

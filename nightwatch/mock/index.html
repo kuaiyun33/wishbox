@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Nightwatch 自测台</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9; --panel: #fff; --fg: #14171c; --muted: #697181;
+        --line: #e3e6ec; --accent: #2563eb; --ok: #128a4a; --danger: #c62828;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root { --bg: #0d1015; --panel: #151922; --fg: #e6e9ef; --muted: #98a0ae; --line: #242a36; --accent: #60a5fa; --ok: #34d399; --danger: #f87171; }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; padding: 40px 24px; background: var(--bg); color: var(--fg);
+        font: 14px/1.65 -apple-system, "PingFang SC", "Segoe UI", sans-serif;
+      }
+      .wrap { max-width: 760px; margin: 0 auto; }
+      h1 { font-size: 22px; margin: 0 0 6px; }
+      .sub { color: var(--muted); margin: 0 0 28px; font-size: 13px; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+      a.card {
+        display: block; padding: 16px; border: 1px solid var(--line); border-radius: 12px;
+        background: var(--panel); color: inherit; text-decoration: none;
+        transition: border-color .15s, transform .08s;
+      }
+      a.card:hover { border-color: var(--accent); }
+      a.card:active { transform: translateY(1px); }
+      .card h2 { font-size: 14px; margin: 0 0 4px; }
+      .card p { margin: 0; font-size: 12.5px; color: var(--muted); }
+      .tag {
+        display: inline-block; margin-top: 8px; padding: 1px 7px; border-radius: 5px;
+        font-size: 11px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);
+      }
+      h2.sec { font-size: 13px; color: var(--muted); margin: 32px 0 10px; font-weight: 600; }
+      .tips { padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 12.5px; color: var(--muted); }
+      .tips code { background: rgba(127,127,127,.14); padding: 1px 5px; border-radius: 4px; font-size: 11.5px; }
+      .tips b { color: var(--fg); }
+      ul { margin: 8px 0 0; padding-left: 18px; }
+      li { margin: 3px 0; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Nightwatch 自测台</h1>
+      <p class="sub">四个验证页面 + 一个任务模拟器。先在这里把扩展调通，再去对付真站点。</p>
+
+      <h2 class="sec">验证页面</h2>
+      <div class="grid">
+        <a class="card" href="./pages/slide.html">
+          <h2>滑块拼图</h2>
+          <p>拖动滑块对准缺口。最典型的一类。</p>
+          <span class="tag">slide</span>
+        </a>
+        <a class="card" href="./pages/click.html">
+          <h2>文字点选</h2>
+          <p>按提示顺序点击对应汉字。</p>
+          <span class="tag">click</span>
+        </a>
+        <a class="card" href="./pages/grid.html">
+          <h2>网格点选</h2>
+          <p>九宫格里按顺序点出目标图案。</p>
+          <span class="tag">grid</span>
+        </a>
+        <a class="card" href="./pages/text.html">
+          <h2>文字输入</h2>
+          <p>算出答案并填入输入框。</p>
+          <span class="tag">text</span>
+        </a>
+      </div>
+
+      <h2 class="sec">任务与失败模式</h2>
+      <div class="grid">
+        <a class="card" href="./pages/task.html">
+          <h2>任务模拟器</h2>
+          <p>验证断点续跑：中断的步骤不会自动重跑。</p>
+          <span class="tag">resume</span>
+        </a>
+        <a class="card" href="./pages/slide.html?mode=fail-always">
+          <h2>永远失败（滑块）</h2>
+          <p>用来看重试上限与停机通知是否生效。</p>
+          <span class="tag">retry 上限</span>
+        </a>
+        <a class="card" href="./pages/slide.html?mode=fail-first&attempts=2">
+          <h2>前两次失败（滑块）</h2>
+          <p>第 3 次才通过，用来看退避节奏。</p>
+          <span class="tag">backoff</span>
+        </a>
+        <a class="card" href="./pages/slide.html?tolerance=1">
+          <h2>极小容差（滑块）</h2>
+          <p>容差 1px，用来逼出"操作精度不够"的问题。</p>
+          <span class="tag">精度</span>
+        </a>
+      </div>
+
+      <h2 class="sec">怎么用</h2>
+      <div class="tips">
+        所有页面都支持 URL 参数：
+        <ul>
+          <li><code>?mode=success</code> 正常通过（默认）</li>
+          <li><code>?mode=fail-always</code> 永远判失败</li>
+          <li><code>?mode=fail-first&amp;attempts=2</code> 前 N 次失败</li>
+          <li><code>?tolerance=6</code> 滑块容差（像素）</li>
+        </ul>
+        <p style="margin:10px 0 0">
+          页面上的操作记录会写进 <code>localStorage["nightwatch:mock:events"]</code>，
+          端到端测试就是读它来判断"到底过没过"——不靠肉眼看截图。
+        </p>
+      </div>
+    </div>
+  </body>
+</html>

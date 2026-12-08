@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Nightwatch · 验证弹窗守卫",
+  "version": "0.1.0",
+  "description": "夜间无人值守时自动识别并处理人机验证弹窗；多路检测、视觉识别、可信输入、有界重试、断点续跑。",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "scripting", "tabs", "debugger", "alarms", "notifications"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background/service-worker.mjs",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Nightwatch",
+    "default_popup": "pages/popup.html"
+  },
+  "options_page": "pages/options.html",
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content/bridge.mjs"],
+      "run_at": "document_idle",
+      "all_frames": true,
+      "match_about_blank": true,
+      "world": "ISOLATED"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["injected/probe.mjs"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ],
+  "icons": {
+    "16": "assets/icon16.png",
+    "48": "assets/icon48.png",
+    "128": "assets/icon128.png"
+  }
+}

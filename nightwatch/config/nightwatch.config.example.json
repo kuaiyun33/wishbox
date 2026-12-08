@@ -1,0 +1,54 @@
+{
+  "$comment": "示例配置：只演示结构，不含任何真实地址或密钥。把 nightwatch-config.json 里的 ai.* 换成你自己的值即可。",
+  "version": 1,
+  "ai": {
+    "baseUrl": "http://127.0.0.1:1455/v1",
+    "apiKey": "",
+    "model": "",
+    "chatPath": "chat/completions",
+    "timeoutMs": 45000,
+    "maxTokens": 512,
+    "temperature": 0,
+    "extraHeaders": {}
+  },
+  "detection": {
+    "pollIntervalMs": 800,
+    "triggerScore": 3,
+    "cooldownMs": 6000,
+    "settleMs": 600,
+    "networkWindowMs": 20000
+  },
+  "action": {
+    "preferTrustedInput": true,
+    "maxTrajectorySteps": 48,
+    "settleAfterReleaseMs": 1200,
+    "clickDwellMs": 90
+  },
+  "verify": {
+    "passWindowMs": 8000,
+    "passStableTicks": 3
+  },
+  "retry": {
+    "maxAttemptsPerChallenge": 3,
+    "maxConsecutiveTaskFailures": 5,
+    "backoffBaseMs": 2000,
+    "backoffFactor": 2.2,
+    "backoffMaxMs": 45000
+  },
+  "resume": {
+    "reconcileInflight": true
+  },
+  "scope": {
+    "hosts": []
+  },
+  "logging": {
+    "level": "info",
+    "maskKeep": 4,
+    "captureFailures": true
+  },
+  "daemon": {
+    "enabled": true,
+    "endpoint": "http://127.0.0.1:1456",
+    "token": ""
+  }
+}

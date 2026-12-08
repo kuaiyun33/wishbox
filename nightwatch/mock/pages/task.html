@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>任务模拟器 · Nightwatch 自测</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script type="module">
+      import { injectStyles } from './common.mjs'
+
+      injectStyles()
+      document.body.innerHTML = `
+        <div class="panel">
+          <div class="bar">
+            <h1>任务模拟器（断点续跑）</h1>
+            <a href="./index.html">← 返回自测台</a>
+          </div>
+          <div class="card">
+            <p class="hint">
+              模拟一个 5 步的长任务。每步执行前写 inflight、成功后写 done；
+              中途刷新页面会从断点继续，<b>不会重放已完成的步骤</b>。
+            </p>
+            <div id="steps" style="display:grid;gap:8px;margin:14px 0"></div>
+            <div class="cta">
+              <button id="run" class="primary">开始 / 继续</button>
+              <button id="break">模拟中途崩溃</button>
+              <button id="reset">清空记录</button>
+            </div>
+            <div class="status" id="status">等待开始…</div>
+            <div class="log" id="log">等待事件…</div>
+          </div>
+        </div>
+      `
+
+      const STEPS = ['打开对话', '设置参数', '上传参考图', '提交生成', '保存结果']
+      const KEY = 'nightwatch:task-mock'
+      const statusEl = document.getElementById('status')
+      const stepsEl = document.getElementById('steps')
+      const logEl = document.getElementById('log')
+
+      const load = () => {
+        try {
+          return JSON.parse(localStorage.getItem(KEY) || '{"steps":{},"cursor":0,"state":"idle"}')
+        } catch {
+          return { steps: {}, cursor: 0, state: 'idle' }
+        }
+      }
+      let journal = load()
+      const save = () => localStorage.setItem(KEY, JSON.stringify(journal))
+
+      const log = (msg) => {
+        const line = `${new Date().toLocaleTimeString()}  ${msg}`
+        logEl.textContent = `${logEl.textContent === '等待事件…' ? '' : logEl.textContent}\n${line}`.trim()
+        logEl.scrollTop = logEl.scrollHeight
+      }
+
+      function render() {
+        stepsEl.innerHTML = STEPS.map((name, i) => {
+          const s = journal.steps[i] || { state: 'pending' }
+          const color =
+            s.state === 'done' ? 'var(--ok)' : s.state === 'inflight' ? '#d97706' : s.state === 'uncertain' ? 'var(--danger)' : 'var(--muted)'
+          const mark = s.state === 'done' ? '✓' : s.state === 'inflight' ? '…' : s.state === 'uncertain' ? '?' : '○'
+          return `<div style="display:flex;gap:10px;align-items:center;padding:8px 12px;border:1px solid var(--line);border-radius:8px">
+            <span style="color:${color};font-weight:700;width:18px;text-align:center">${mark}</span>
+            <span style="flex:1">${i + 1}. ${name}</span>
+            <span style="color:var(--muted);font-size:12px">${s.state}${s.attempt ? ` ×${s.attempt}` : ''}</span>
+          </div>`
+        }).join('')
+      }
+
+      // 启动时的对账：inflight → uncertain，绝不自动重放
+      function reconcile() {
+        let changed = false
+        for (const [i, s] of Object.entries(journal.steps)) {
+          if (s.state === 'inflight') {
+            journal.steps[i].state = 'uncertain'
+            changed = true
+            log(`步骤 ${Number(i) + 1} 上次执行中被中断，标记为待确认（不会自动重跑）`)
+          }
+        }
+        if (changed) {
+          journal.state = 'needs_review'
+          save()
+        }
+        return changed
+      }
+
+      async function run() {
+        if (journal.state === 'needs_review') {
+          statusEl.textContent = '存在未决步骤，请先点「清空记录」或人工确认后再跑'
+          statusEl.className = 'status err'
+          return
+        }
+        journal.state = 'running'
+        save()
+        statusEl.textContent = '执行中…'
+        statusEl.className = 'status'
+
+        // 从第一个未完成步骤继续
+        let start = journal.cursor || 0
+        while (start < STEPS.length && journal.steps[start]?.state === 'done') start += 1
+
+        for (let i = start; i < STEPS.length; i += 1) {
+          if (journal.steps[i]?.state === 'done') {
+            log(`步骤 ${i + 1} 已完成，跳过`)
+            continue
+          }
+          journal.steps[i] = { state: 'inflight', attempt: (journal.steps[i]?.attempt || 0) + 1, startedAt: Date.now() }
+          journal.cursor = i
+          save()
+          render()
+          log(`步骤 ${i + 1}「${STEPS[i]}」开始`)
+
+          await sleep(500 + Math.random() * 400)
+
+          if (journal.state === 'crashed') {
+            log('已模拟崩溃，停在 inflight')
+            return
+          }
+
+          journal.steps[i] = { ...journal.steps[i], state: 'done', finishedAt: Date.now() }
+          save()
+          render()
+          log(`步骤 ${i + 1}「${STEPS[i]}」完成`)
+        }
+
+        journal.state = 'done'
+        journal.cursor = STEPS.length
+        save()
+        statusEl.textContent = '全部完成'
+        statusEl.className = 'status ok'
+      }
+
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+      document.getElementById('run').addEventListener('click', run)
+      document.getElementById('break').addEventListener('click', () => {
+        journal.state = 'crashed'
+        save()
+        log('已设置崩溃标记：下次继续时会停在当前步骤之前')
+      })
+      document.getElementById('reset').addEventListener('click', () => {
+        journal = { steps: {}, cursor: 0, state: 'idle' }
+        save()
+        render()
+        statusEl.textContent = '已清空'
+        statusEl.className = 'status'
+        log('记录已清空')
+      })
+
+      reconcile()
+      render()
+      log(`已载入记录：state=${journal.state}，cursor=${journal.cursor}`)
+      window.__NW_MOCK__ = { name: 'task', journal: () => journal, STEPS }
+    </script>
+  </body>
+</html>
