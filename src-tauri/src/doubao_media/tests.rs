@@ -695,3 +695,42 @@ fn boot_log_rotates_and_request_logs_skip_blanks_with_short_file_tag() {
     assert!(entries[3].message.contains("api_out/clip.mp4"));
     assert!(entries[4].message.contains("api_out/hero.png"));
 }
+
+#[test]
+fn 工位异常自动重启护栏_滚动窗口限次与冷却() {
+    use crate::doubao_media::alerts::{
+        record_worker_auto_restart, worker_auto_restart_allowed, AUTO_RESTART_COOLDOWN_UNTIL_MS,
+        AUTO_RESTART_COUNT, AUTO_RESTART_LAST_MS,
+    };
+    use std::sync::atomic::Ordering;
+
+    const MIN: u64 = 60_000;
+
+    // 重置护栏状态
+    AUTO_RESTART_LAST_MS.store(0, Ordering::SeqCst);
+    AUTO_RESTART_COUNT.store(0, Ordering::SeqCst);
+    AUTO_RESTART_COOLDOWN_UNTIL_MS.store(0, Ordering::SeqCst);
+
+    let t0: u64 = 1_800_000_000_000;
+    // 第 1 次：允许并记录；随后 10 分钟内因最小间隔被拒
+    assert!(worker_auto_restart_allowed(t0));
+    record_worker_auto_restart(t0);
+    assert!(!worker_auto_restart_allowed(t0 + 5 * MIN));
+    // 第 2 次：11 分钟后允许；窗口内累计 2 次
+    assert!(worker_auto_restart_allowed(t0 + 11 * MIN));
+    record_worker_auto_restart(t0 + 11 * MIN);
+    // 第 3 次：再过 11 分钟（累计 22 分钟，仍在 30 分钟窗口内）允许；累计 3 次
+    assert!(worker_auto_restart_allowed(t0 + 22 * MIN));
+    record_worker_auto_restart(t0 + 22 * MIN);
+    // 达到 3 次上限 → 进入冷却，窗口剩余时间内一律拒绝
+    assert!(!worker_auto_restart_allowed(t0 + 23 * MIN));
+    assert!(!worker_auto_restart_allowed(t0 + 29 * MIN));
+    // 冷却过期（重启窗口 30 分钟从最后一条记录起算 + 冷却 30 分钟）
+    assert!(worker_auto_restart_allowed(t0 + 53 * MIN));
+
+    // 滚动窗口过期清零计数：伪造"很久以前"有 3 次记录，现在应视为从零开始
+    AUTO_RESTART_COUNT.store(3, Ordering::SeqCst);
+    AUTO_RESTART_LAST_MS.store(t0, Ordering::SeqCst);
+    AUTO_RESTART_COOLDOWN_UNTIL_MS.store(0, Ordering::SeqCst);
+    assert!(worker_auto_restart_allowed(t0 + 61 * MIN));
+}

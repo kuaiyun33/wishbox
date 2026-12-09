@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,16 @@ const LIVE_PROBE_INTERVAL: Duration = Duration::from_secs(8);
 const BOOT_GRACE_DURATION: Duration = Duration::from_secs(15);
 /// 瞬态离线类告警（网关离线 / 工位离线）的连续独立探活去抖阈值。
 const OFFLINE_DEBOUNCE_STREAK: u8 = 2;
+/// 工位异常自动重启：同一账号两次自动重启的最小间隔（毫秒）。
+const WORKER_AUTO_RESTART_MIN_INTERVAL_MS: u64 = 10 * 60 * 1000;
+/// 工位异常自动重启：滚动窗口内最多自动重启次数（超过则停手等人处理）。
+const WORKER_AUTO_RESTART_WINDOW_MAX: u32 = 3;
+/// 工位异常自动重启：滚动窗口长度（毫秒）。
+const WORKER_AUTO_RESTART_WINDOW_MS: u64 = 30 * 60 * 1000;
+
+pub(crate) static AUTO_RESTART_LAST_MS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static AUTO_RESTART_COUNT: AtomicU32 = AtomicU32::new(0);
+pub(crate) static AUTO_RESTART_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 豆包媒体异常告警分类（每种分类绑定独立 MCP 音效文件与循环间隔）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -728,6 +738,101 @@ fn now_iso() -> String {
 }
 
 /// 标记进入短暂启动/重启宽限期（避免重启期间误报离线告警，并清空残留的离线防抖计数）。
+/// 工位异常自动重启护栏状态是否允许本次重启（滚动窗口限次 + 最小间隔）。
+pub(crate) fn worker_auto_restart_allowed(now_ms: u64) -> bool {
+    let window_start = now_ms.saturating_sub(WORKER_AUTO_RESTART_WINDOW_MS);
+    // 窗口过期则清零计数
+    let last = AUTO_RESTART_LAST_MS.load(Ordering::SeqCst);
+    if last != 0 && last < window_start {
+        AUTO_RESTART_COUNT.store(0, Ordering::SeqCst);
+    }
+    let cooldown_until = AUTO_RESTART_COOLDOWN_UNTIL_MS.load(Ordering::SeqCst);
+    if now_ms < cooldown_until {
+        return false;
+    }
+    let since_last = now_ms.saturating_sub(last);
+    if last != 0 && since_last < WORKER_AUTO_RESTART_MIN_INTERVAL_MS {
+        return false;
+    }
+    AUTO_RESTART_COUNT.load(Ordering::SeqCst) < WORKER_AUTO_RESTART_WINDOW_MAX
+}
+
+pub(crate) fn record_worker_auto_restart(now_ms: u64) {
+    AUTO_RESTART_LAST_MS.store(now_ms, Ordering::SeqCst);
+    AUTO_RESTART_COUNT.fetch_add(1, Ordering::SeqCst);
+    if AUTO_RESTART_COUNT.load(Ordering::SeqCst) >= WORKER_AUTO_RESTART_WINDOW_MAX {
+        // 达到上限：本窗口内停手，等人处理；用户下次手动操作或窗口过期后恢复
+        AUTO_RESTART_COOLDOWN_UNTIL_MS
+            .store(now_ms + WORKER_AUTO_RESTART_WINDOW_MS, Ordering::SeqCst);
+    }
+}
+
+/// 账号工位异常自动重启：只针对本应用自管工位的离线/异常告警，带限次护栏，
+/// 避免异常风暴时无限重启。成功与否都写活动日志，方便排查。
+fn try_auto_restart_worker(app: &AppHandle, alert: &ActiveDoubaoAlert) {
+    // 只自动处理"豆包工位离线或异常"，其它类型（验证/登录/额度/限流）各有专属处理链路
+    if alert.title != "豆包工位离线或异常" {
+        return;
+    }
+    // 候选构造里 target_id 就是纯账号 ID（前缀在 alert_key 上），直接使用
+    let account_id = alert.target_id.clone();
+    if account_id.trim().is_empty() {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if !worker_auto_restart_allowed(now_ms) {
+        runtime::push_activity(
+            "info",
+            "alert",
+            format!(
+                "工位异常自动重启已跳过（限流护栏：30 分钟窗口内最多 {} 次），等待人工处理：{}",
+                WORKER_AUTO_RESTART_WINDOW_MAX, alert.target_label
+            ),
+            None,
+        );
+        return;
+    }
+    record_worker_auto_restart(now_ms);
+    let app_handle = app.clone();
+    let target_label = alert.target_label.clone();
+    // 重启动作放到独立线程：apply_reconcile 持有告警锁，不能在这里同步等重启完成
+    std::thread::spawn(move || {
+        // 稍等片刻，让本条告警的通知先发出去；也给瞬时抖动留出自愈时间
+        std::thread::sleep(Duration::from_secs(3));
+        runtime::push_activity(
+            "info",
+            "worker",
+            format!("工位异常，自动重启工位：{}", target_label),
+            None,
+        );
+        // 重启窗口内（stop→start 数秒）CDP 必然瞬断，进入宽限期避免误报二次离线
+        mark_boot_grace();
+        let result = runtime::stop_account_worker(&app_handle, &account_id)
+            .and_then(|_| runtime::start_account_worker(&app_handle, Some(&account_id), false));
+        match result {
+            Ok(()) => {
+                runtime::push_activity(
+                    "success",
+                    "worker",
+                    format!("工位异常自动重启完成：{}", target_label),
+                    None,
+                );
+            }
+            Err(error) => {
+                runtime::push_activity(
+                    "error",
+                    "worker",
+                    format!("工位异常自动重启失败（{}）：{}，请人工处理", target_label, error),
+                    None,
+                );
+            }
+        }
+    });
+}
+
 pub(crate) fn mark_boot_grace() {
     {
         let mut guard = boot_grace_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1105,6 +1210,7 @@ fn apply_reconcile(
                 format!("触发异常警告：{} — {}{}", alert.title, alert.message, replaced_note),
                 None,
             );
+            try_auto_restart_worker(app, &alert);
             let _ = app
                 .notification()
                 .builder()
