@@ -1730,18 +1730,62 @@ pub(crate) fn parse_retry_after_header_ms(raw: &str, now_ms: i64) -> Option<i64>
     None
 }
 
-fn json_retry_delay_ms(obj: &serde_json::Map<String, Value>, now_ms: i64) -> Option<i64> {
-    if let Some(val) = obj
-        .get("resets_in_seconds")
-        .or_else(|| obj.get("retry_after_seconds"))
-        .or_else(|| obj.get("retry_after"))
+fn parse_positive_ms_value(val: &Value) -> Option<i64> {
+    let ms = val
+        .as_f64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    if ms.is_finite() && ms > 0.0 {
+        Some((ms.ceil() as i64).clamp(1, MAX_RETRY_AFTER_HINT_MS))
+    } else {
+        None
+    }
+}
+
+fn parse_retry_after_value_ms(val: &Value, now_ms: i64) -> Option<i64> {
+    if let Some(secs) = val.as_f64()
+        && secs.is_finite()
+        && secs > 0.0
     {
-        let secs = val
-            .as_f64()
-            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
-        if let Some(secs) = secs.filter(|v| v.is_finite() && *v > 0.0) {
-            return Some(((secs * 1000.0).ceil() as i64).clamp(1, MAX_RETRY_AFTER_HINT_MS));
+        return Some(((secs * 1000.0).ceil() as i64).clamp(1, MAX_RETRY_AFTER_HINT_MS));
+    }
+    val.as_str()
+        .and_then(|s| parse_retry_after_header_ms(s, now_ms))
+}
+
+fn json_retry_delay_ms(obj: &serde_json::Map<String, Value>, now_ms: i64) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    let mut consider = |candidate: Option<i64>| {
+        if let Some(ms) = candidate.filter(|v| *v > 0) {
+            best = Some(best.map_or(ms, |cur| cur.max(ms)));
         }
+    };
+    for key in ["retry_after_ms", "retry-after-ms"] {
+        if let Some(val) = obj.get(key) {
+            consider(parse_positive_ms_value(val));
+        }
+    }
+    for key in [
+        "resets_in_seconds",
+        "retry_after_seconds",
+        "retry_after",
+        "retry-after",
+    ] {
+        if let Some(val) = obj.get(key) {
+            consider(parse_retry_after_value_ms(val, now_ms));
+        }
+    }
+    // 兼容 OpenAI SSE `event: error` 将退避时间放在 `error.headers.{retry-after,retry-after-ms}` 中的结构
+    if let Some(hdrs) = obj.get("headers").and_then(Value::as_object) {
+        for (k, val) in hdrs {
+            if k.eq_ignore_ascii_case("retry-after-ms") {
+                consider(parse_positive_ms_value(val));
+            } else if k.eq_ignore_ascii_case("retry-after") {
+                consider(parse_retry_after_value_ms(val, now_ms));
+            }
+        }
+    }
+    if best.is_some() {
+        return best;
     }
     if let Some(val) = obj.get("resets_at").or_else(|| obj.get("reset_at")) {
         if let Some(epoch) = val
@@ -1893,12 +1937,136 @@ pub(crate) fn classify_stream_error_failure(
     let opts = classify_upstream_failure_cooldown(429, None, body, now_ms);
     if opts.confirmed_quota {
         Some((429, "quota_exhausted", opts))
-    } else if opts.transient_rate_limit && opts.retry_after_ms.is_some() {
-        Some((429, "rate_limited", opts))
     } else if opts.transient_rate_limit {
-        Some((503, "upstream_overloaded", opts))
+        let lower_body = String::from_utf8_lossy(body).to_ascii_lowercase();
+        let lower_msg = message.to_ascii_lowercase();
+        let is_overload = ["overloaded", "at capacity", "capacity_exceeded", "high demand", "service_unavailable"]
+            .iter()
+            .any(|needle| lower_body.contains(needle) || lower_msg.contains(needle));
+        if !is_overload && opts.retry_after_ms.is_some() {
+            Some((429, "rate_limited", opts))
+        } else {
+            Some((503, "upstream_overloaded", opts))
+        }
     } else {
         None
+    }
+}
+
+const MAX_SSE_PEEK_BYTES: usize = 256 * 1024;
+
+pub(crate) enum SsePeekOutcome {
+    Ready {
+        prefix: Vec<u8>,
+        deferred_error: Option<std::io::Error>,
+        reason: &'static str,
+    },
+    RetryableFailure {
+        status: u16,
+        category: &'static str,
+        message: String,
+        cooldown_opts: FailureCooldownOptions,
+    },
+}
+
+struct OnceErrorReader(Option<std::io::Error>);
+
+impl Read for OnceErrorReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.take() {
+            Some(err) => Err(err),
+            None => Ok(0),
+        }
+    }
+}
+
+/// 在向客户端提交 HTTP 200 响应头前预读上游 Responses SSE 前导帧（如 `response.created` / `in_progress` / `metadata`）。
+/// 若在首条实际输出（或非 reasoning 输出项、完成事件）前收到可重试流内错误（如 `server_is_overloaded`）或空 EOF，
+/// 返回 `RetryableFailure` 供 `handle_proxy_request` 在当次请求内透明切换账号；否则保留全部已读字节原样回放。
+pub(crate) fn peek_upstream_sse_before_commit(
+    reader: &mut dyn Read,
+    started: Instant,
+    now_fn: impl Fn() -> i64,
+) -> SsePeekOutcome {
+    let mut prefix = Vec::new();
+    let mut probe = StreamUsageProbe::new(started, false);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                probe.finish();
+                if let Some(msg) = probe.error.as_deref() {
+                    if let Some((status, category, cooldown_opts)) =
+                        classify_stream_error_failure(probe.error_payload.as_deref(), msg, now_fn())
+                    {
+                        return SsePeekOutcome::RetryableFailure {
+                            status,
+                            category,
+                            message: msg.to_string(),
+                            cooldown_opts,
+                        };
+                    }
+                } else if probe.usage.total_tokens == 0 && !probe.has_started_output() {
+                    return SsePeekOutcome::RetryableFailure {
+                        status: 502,
+                        category: "empty_completion",
+                        message: "上游返回空响应（HTTP 200，无输出增量、无 token 用量）".to_string(),
+                        cooldown_opts: FailureCooldownOptions::default(),
+                    };
+                }
+                return SsePeekOutcome::Ready {
+                    prefix,
+                    deferred_error: None,
+                    reason: "eof",
+                };
+            }
+            Ok(n) => {
+                let slice = &chunk[..n];
+                prefix.extend_from_slice(slice);
+                probe.observe(slice);
+                if let Some(msg) = probe.error.as_deref() {
+                    if let Some((status, category, cooldown_opts)) =
+                        classify_stream_error_failure(probe.error_payload.as_deref(), msg, now_fn())
+                    {
+                        return SsePeekOutcome::RetryableFailure {
+                            status,
+                            category,
+                            message: msg.to_string(),
+                            cooldown_opts,
+                        };
+                    }
+                    return SsePeekOutcome::Ready {
+                        prefix,
+                        deferred_error: None,
+                        reason: "non_retryable_error",
+                    };
+                }
+                let ready_reason = if probe.has_started_output() {
+                    Some("output")
+                } else if probe.usage.total_tokens > 0 {
+                    Some("usage")
+                } else if prefix.len() >= MAX_SSE_PEEK_BYTES {
+                    Some("buffer_cap")
+                } else {
+                    None
+                };
+                if let Some(reason) = ready_reason {
+                    return SsePeekOutcome::Ready {
+                        prefix,
+                        deferred_error: None,
+                        reason,
+                    };
+                }
+            }
+            Err(err) => {
+                // 预读阶段遇到网络 IO 错误不误冷账号，保留原始错误透传给下游响应流收尾逻辑
+                return SsePeekOutcome::Ready {
+                    prefix,
+                    deferred_error: Some(err),
+                    reason: "io_error",
+                };
+            }
+        }
     }
 }
 
@@ -2266,7 +2434,7 @@ fn handle_proxy_request(
             strip_turn_state,
         );
 
-        let (upstream_resp, upstream_protocol, actual_upstream_model) = match send_outcome {
+        let (mut upstream_resp, upstream_protocol, actual_upstream_model) = match send_outcome {
             Ok(tuple) => tuple,
             Err(err_msg) => {
                 // 对齐 cockpit-tools：共享网络/传输/连接超时不是坏凭据，绝不把账号打进冷却！
@@ -2484,6 +2652,121 @@ fn handle_proxy_request(
             continue;
         }
 
+        let upstream_headers = upstream_resp.headers().clone();
+        let upstream_ct_raw = upstream_headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let upstream_is_sse = upstream_ct_raw.to_ascii_lowercase().contains("text/event-stream");
+        let expect_responses_sse = (upstream_protocol == "codex_oauth_responses"
+            && client_protocol != ClientProtocol::ResponsesCompact)
+            || (upstream_protocol == "provider_responses" && upstream_is_sse);
+        let peek_skip_reason: Option<String> = if status >= 400 {
+            Some("http_error".to_string())
+        } else if is_image {
+            Some("image".to_string())
+        } else if collection.immediate_sse_response {
+            Some("immediate_sse".to_string())
+        } else if !expect_responses_sse {
+            Some(format!("non_sse:{upstream_protocol}:{upstream_ct_raw}"))
+        } else if credential_attempts + 1 >= max_attempts {
+            Some(format!("retry_budget:{credential_attempts}/{max_attempts}"))
+        } else if select_upstream_account(
+            collection,
+            api_key,
+            &current_store.profiles,
+            &upstream_model,
+            session_id.as_deref(),
+            None,
+            &attempted,
+            is_image,
+        )
+        .is_err()
+        {
+            Some("no_alternate".to_string())
+        } else {
+            None
+        };
+        let mut peek_trace: Option<String> = None;
+        let upstream_body: Box<dyn Read + Send> = if peek_skip_reason.is_none() {
+            match peek_upstream_sse_before_commit(&mut upstream_resp, attempt_started, now_ms) {
+                SsePeekOutcome::RetryableFailure {
+                    status: synth_status,
+                    category,
+                    message,
+                    cooldown_opts,
+                } => {
+                    if mark_account_failure(
+                        &selected.id,
+                        Some(synth_status),
+                        category,
+                        &message,
+                        collection.disable_cooling,
+                        cooldown_opts,
+                    ) {
+                        let _ = app.emit("codex-service://updated", ());
+                    }
+                    if cooldown_opts.confirmed_quota && selected.api_config.is_none() {
+                        trigger_quota_probe_for_account_debounced(app.clone(), selected.id.clone());
+                    }
+                    if let Some(ref key) = session_id {
+                        clear_session_affinity_if_owner(Some(key), &selected.id);
+                        delete_session_affinity_if_owner(&app, key, &selected.id);
+                    }
+                    let mut entry = json!({
+                        "sequence": sequence,
+                        "accountId": selected.id,
+                        "alias": selected.alias,
+                        "status": synth_status,
+                        "httpStatus": status,
+                        "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                        "success": false,
+                        "error": message,
+                        "note": "pre_output_sse_failover"
+                    });
+                    if let Some(ms) = cooldown_opts.retry_after_ms {
+                        entry["cooldownMs"] = json!(ms);
+                    }
+                    attempt_records.push(entry);
+                    last_failure = Some(ProxyFailure {
+                        status: synth_status,
+                        category: category.to_string(),
+                        message,
+                        account_id: selected.id.clone(),
+                        account_alias: selected.alias.clone(),
+                        account_email: selected.summary.email.clone().unwrap_or_default(),
+                        requested_model: requested_model.clone(),
+                        upstream_model: actual_upstream_model,
+                        session_id: session_id.clone(),
+                        thread_id: thread_id.clone(),
+                        attempts_json: None,
+                    });
+                    credential_attempts = credential_attempts.saturating_add(1);
+                    drop(conn_guard);
+                    continue;
+                }
+                SsePeekOutcome::Ready {
+                    prefix,
+                    deferred_error: Some(err),
+                    reason,
+                } => {
+                    peek_trace = Some(format!("ready:{reason}:{}B", prefix.len()));
+                    Box::new(Cursor::new(prefix).chain(OnceErrorReader(Some(err))))
+                }
+                SsePeekOutcome::Ready {
+                    prefix,
+                    deferred_error: None,
+                    reason,
+                } => {
+                    peek_trace = Some(format!("ready:{reason}:{}B", prefix.len()));
+                    Box::new(Cursor::new(prefix).chain(upstream_resp))
+                }
+            }
+        } else {
+            peek_trace = peek_skip_reason.map(|r| format!("skip:{r}"));
+            Box::new(upstream_resp)
+        };
+
         // 成功或不可重试的确定响应 -> 绑定并持久化会话亲和、记录上游 x-codex-turn-state 归属并构建返回流
         if status < 400 && !is_image {
             if collection.session_affinity
@@ -2496,7 +2779,7 @@ fn handle_proxy_request(
             {
                 save_session_affinity(&app, key, &selected.id, expires_at_ms);
             }
-            for value in upstream_resp.headers().get_all(TURN_STATE_HEADER) {
+            for value in upstream_headers.get_all(TURN_STATE_HEADER) {
                 if let Ok(token) = value.to_str() {
                     record_turn_state_owner(token, &selected.id);
                 }
@@ -2510,14 +2793,18 @@ fn handle_proxy_request(
                 format!("重试恢复（第 {sequence} 次尝试）")
             }
         });
-        attempt_records.push(json!({
+        let mut final_attempt = json!({
             "sequence": sequence,
             "accountId": selected.id,
             "alias": selected.alias,
             "status": status,
             "latencyMs": attempt_started.elapsed().as_millis() as u64,
             "success": status < 400
-        }));
+        });
+        if let Some(trace) = peek_trace {
+            final_attempt["peek"] = json!(trace);
+        }
+        attempt_records.push(final_attempt);
 
         let estimated_input_tokens = (!is_image)
             .then(|| estimate_request_input_tokens(raw_body))
@@ -2529,7 +2816,9 @@ fn handle_proxy_request(
             api_key.clone(),
             selected,
             conn_guard,
-            upstream_resp,
+            status,
+            upstream_headers,
+            upstream_body,
             client_protocol,
             upstream_protocol,
             requested_model,
@@ -2827,7 +3116,9 @@ fn build_client_response(
     api_key: ServiceApiKey,
     profile: AccountProfile,
     conn_guard: ConnectionGuard,
-    mut upstream: reqwest::blocking::Response,
+    status: u16,
+    upstream_headers: reqwest::header::HeaderMap,
+    mut upstream: Box<dyn Read + Send>,
     client_protocol: ClientProtocol,
     upstream_protocol: String,
     requested_model: String,
@@ -2845,9 +3136,7 @@ fn build_client_response(
     estimated_input_tokens: Option<u64>,
     started: Instant,
 ) -> Result<Response<Box<dyn Read + Send>>, ProxyFailure> {
-    let status = upstream.status().as_u16();
-    let upstream_ct = upstream
-        .headers()
+    let upstream_ct = upstream_headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string)
@@ -2855,7 +3144,7 @@ fn build_client_response(
 
     let mut headers = cors_headers(None);
     // 透传上游非 hop-by-hop 响应头（关键：包含 x-codex-turn-state 粘性路由令牌、x-request-id、retry-after 等）
-    headers.extend(collect_downstream_response_headers(upstream.headers()));
+    headers.extend(collect_downstream_response_headers(&upstream_headers));
     for (k, v) in [
         ("x-wishbox-request-id", request_id.as_str()),
         ("x-wishbox-account-id", profile.id.as_str()),
@@ -2869,7 +3158,7 @@ fn build_client_response(
 
     // 上游返回错误状态码：仅真实账号/上游状态码（401/402/403/408/429/5xx）写入冷却；400/普通 404/409/413/422 等请求级错误不冷却账号。
     if status >= 400 {
-        let retry_after_hdr = header_retry_after_str(upstream.headers());
+        let retry_after_hdr = header_retry_after_str(&upstream_headers);
         let mut body = Vec::new();
         let _ = (&mut upstream)
             .take(MAX_ERROR_BODY_BYTES as u64)
@@ -2956,16 +3245,16 @@ fn build_client_response(
         } else {
             "application/json; charset=utf-8"
         };
-        (Box::new(upstream), ct)
+        (upstream, ct)
     } else if upstream_protocol == "provider_chat_completions"
         || upstream_protocol == "provider_anthropic_messages"
     {
         // 先转换成标准 Responses 格式
         let responses_reader: Box<dyn Read + Send> = if upstream_is_sse {
             if upstream_protocol == "provider_chat_completions" {
-                routing_protocol::chat_sse_reader(Box::new(upstream))
+                routing_protocol::chat_sse_reader(upstream)
             } else {
-                routing_anthropic::anthropic_sse_reader(Box::new(upstream))
+                routing_anthropic::anthropic_sse_reader(upstream)
             }
         } else {
             let mut raw = Vec::new();
@@ -2992,7 +3281,7 @@ fn build_client_response(
     } else {
         // ChatGPT OAuth / Responses 上游（始终返回 Responses SSE 或 JSON）
         convert_responses_stream_for_client(
-            Box::new(upstream),
+            upstream,
             client_protocol,
             client_streaming,
             &requested_model,

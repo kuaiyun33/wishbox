@@ -1349,6 +1349,33 @@ impl Read for ResponsesToAnthropicSseReader {
 const MAX_PROBE_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROBE_TURN_STATES: usize = 8;
 
+fn json_value_has_retry_hint(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    for key in [
+        "retry_after_ms",
+        "retry-after-ms",
+        "retry_after_seconds",
+        "retry_after",
+        "retry-after",
+        "resets_in_seconds",
+        "resets_at",
+        "reset_at",
+    ] {
+        if obj.get(key).is_some_and(|v| !v.is_null()) {
+            return true;
+        }
+    }
+    obj.get("headers")
+        .and_then(Value::as_object)
+        .is_some_and(|hdrs| {
+            hdrs.keys().any(|k| {
+                k.eq_ignore_ascii_case("retry-after") || k.eq_ignore_ascii_case("retry-after-ms")
+            })
+        })
+}
+
 /// 实时观测客户端响应流，提取首字延迟、流式输出时长、Token 用量、错误事件与 `x-codex-turn-state`。
 #[derive(Debug)]
 pub(crate) struct StreamUsageProbe {
@@ -1356,6 +1383,7 @@ pub(crate) struct StreamUsageProbe {
     first_response_at: Option<Instant>,
     first_output_at: Option<Instant>,
     last_output_at: Option<Instant>,
+    output_started: bool,
     pending: Vec<u8>,
     skipping_oversized_line: bool,
     pub(crate) usage: ObservedUsage,
@@ -1373,6 +1401,7 @@ impl StreamUsageProbe {
             first_response_at: None,
             first_output_at: None,
             last_output_at: None,
+            output_started: false,
             pending: Vec::new(),
             skipping_oversized_line: false,
             usage: ObservedUsage::default(),
@@ -1507,6 +1536,18 @@ impl StreamUsageProbe {
                 self.first_output_at = Some(now);
             }
             self.last_output_at = Some(now);
+            self.output_started = true;
+        } else if matches!(
+            event_type,
+            "response.content_part.added"
+                | "response.completed"
+                | "response.done"
+                | "content_block_start"
+                | "message_stop"
+        ) || (event_type == "response.output_item.added"
+            && val.pointer("/item/type").and_then(Value::as_str) != Some("reasoning"))
+        {
+            self.output_started = true;
         }
 
         if let Some(usage) = val
@@ -1521,19 +1562,31 @@ impl StreamUsageProbe {
             || val.get("error").is_some_and(|v| !v.is_null())
             || val.pointer("/response/error").is_some_and(|v| !v.is_null())
         {
-            self.error = val
+            let msg_opt = val
                 .pointer("/error/message")
                 .or_else(|| val.pointer("/response/error/message"))
                 .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .or_else(|| Some("上游响应流返回错误事件".to_string()));
+                .map(ToString::to_string);
+            if let Some(msg) = msg_opt {
+                self.error = Some(msg);
+            } else if self.error.is_none() {
+                self.error = Some("上游响应流返回错误事件".to_string());
+            }
             let err_val = val
                 .pointer("/error")
                 .filter(|v| v.is_object())
                 .or_else(|| val.pointer("/response/error").filter(|v| v.is_object()))
                 .or_else(|| (event_type == "error").then_some(val));
-            self.error_payload = err_val.and_then(|v| serde_json::to_vec(v).ok());
+            // 避免后续不带 headers.retry-after 的 response.failed 覆盖前面 event: error 中的精确冷却载荷
+            if self.error_payload.is_none() || err_val.is_some_and(json_value_has_retry_hint) {
+                self.error_payload = err_val.and_then(|v| serde_json::to_vec(v).ok());
+            }
         }
+    }
+
+    /// 是否已观测到实际输出开始（输出增量、非 reasoning 输出项或完成事件），用于提交 HTTP 200 前的 SSE 预读判定。
+    pub(crate) fn has_started_output(&self) -> bool {
+        self.output_started
     }
 
     /// 是否观测到任何有效输出增量（文本/推理/工具参数）。

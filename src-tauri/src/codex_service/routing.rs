@@ -53,7 +53,7 @@ const MIN_CONFIRMED_QUOTA_HINT_MS: i64 = 10_000;
 const AUTH_FAILURE_COOLDOWN_MS: i64 = 60_000;
 const TRANSIENT_STREAK_FLOOR_MS: i64 = 15_000;
 const DEFAULT_TRANSIENT_RATE_LIMIT_MS: i64 = 1_000;
-const MAX_TRANSIENT_RATE_LIMIT_MS: i64 = 60_000;
+const MAX_TRANSIENT_RATE_LIMIT_MS: i64 = 10 * 60 * 1000;
 
 /// 清空条目的活跃冷却与对外失败字段。`reset_backoff` 为 true 时同步清零退避阶梯。
 fn clear_entry_failure_state(entry: &mut RuntimeHealthEntry, reset_backoff: bool) {
@@ -284,14 +284,20 @@ pub(crate) fn mark_account_failure_at(
         backoff_level = 0;
         (CooldownKind::Soft, now.saturating_add(AUTH_FAILURE_COOLDOWN_MS))
     } else {
-        // 408 / 500..=599 瞬时上游故障：3s -> 8s -> 15s -> 30s，连续 3 次非配额失败保底 15s。
+        // 408 / 500..=599 瞬时上游故障：默认 3s -> 8s -> 15s -> 30s，连续 3 次非配额失败保底 15s；
+        // 若上游显式给出 retry-after（如 SSE server_is_overloaded 携带 323s~360s），按该提示延长软冷却，避免双号乒乓。
         let idx = usize::from(backoff_level.min(3));
         let mut delay = TRANSIENT_UPSTREAM_DELAYS_MS[idx];
         backoff_level = backoff_level.saturating_add(1).min(3);
         if entry.non_quota_failures >= 3 {
             delay = delay.max(TRANSIENT_STREAK_FLOOR_MS);
         }
-        (CooldownKind::Soft, now.saturating_add(delay))
+        if let Some(hint) = hint_ms {
+            delay = delay.max(hint.min(MAX_TRANSIENT_RATE_LIMIT_MS));
+        }
+        let candidate = now.saturating_add(delay);
+        let merged = prev_until.map_or(candidate, |cur| cur.max(candidate));
+        (CooldownKind::Soft, merged)
     };
     entry.backoff_level = backoff_level;
 

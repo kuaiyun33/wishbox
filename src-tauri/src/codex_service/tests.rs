@@ -2104,3 +2104,133 @@ fn stream_overload_and_empty_200_cool_and_clear_owned_session_affinity() {
     assert!(find_health(&acc_invalid).available);
     assert!(find_health(&acc_io).available);
 }
+
+#[test]
+fn peek_upstream_sse_and_nested_retry_after_headers_work() {
+    use super::gateway::{SsePeekOutcome, peek_upstream_sse_before_commit};
+    use super::protocol::StreamUsageProbe;
+    use super::routing::mark_account_failure;
+    use std::io::{Cursor, Read};
+
+    let now = 1_796_824_900_000_i64;
+    // 1. 复现 OpenAI 真实 SSE：event: error 含 nested headers.retry-after-ms，紧跟的 response.failed 不含 headers
+    let overloaded_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.in_progress\n",
+        "data: {\"type\":\"response.in_progress\",\"sequence_number\":1,\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.metadata\n",
+        "data: {\"type\":\"response.metadata\",\"sequence_number\":2}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"sequence_number\":3,\"error\":{\"message\":\"Our servers are currently overloaded. Please try again later.\",\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"headers\":{\"retry-after\":\"323\",\"retry-after-ms\":\"323000\"}}}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"sequence_number\":4,\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}}\n\n",
+    );
+
+    // 验证 StreamUsageProbe 不会用无 headers 的 response.failed 覆盖前面 event: error 的冷却载荷
+    let mut probe = StreamUsageProbe::new(std::time::Instant::now(), false);
+    probe.observe(overloaded_stream.as_bytes());
+    probe.finish();
+    let payload_str = String::from_utf8(probe.error_payload.expect("error payload")).expect("utf8");
+    assert!(payload_str.contains("323000"), "lost retry-after-ms: {payload_str}");
+
+    let mut cur = Cursor::new(overloaded_stream.as_bytes());
+    match peek_upstream_sse_before_commit(&mut cur, std::time::Instant::now(), || now) {
+        SsePeekOutcome::RetryableFailure {
+            status,
+            category,
+            cooldown_opts,
+            ..
+        } => {
+            assert_eq!(status, 503);
+            assert_eq!(category, "upstream_overloaded");
+            assert_eq!(cooldown_opts.retry_after_ms, Some(323_000));
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut col = load_collection_in_dir(dir.path()).expect("load col");
+            let acc_id = format!("acc-retry-after-{}", uuid::Uuid::new_v4().simple());
+            col.account_ids = vec![acc_id.clone()];
+            let profile = mock_quota_profile(&acc_id, "plus", Some(90), Some(90), false);
+            assert!(mark_account_failure(
+                &acc_id,
+                Some(status),
+                category,
+                "Our servers are currently overloaded. Please try again later.",
+                false,
+                cooldown_opts,
+            ));
+            let health = build_account_health_list(&col, &[profile]);
+            let remaining = health[0].cooldown_remaining_ms;
+            assert!(
+                remaining >= 310_000 && remaining <= 325_000,
+                "expected ~323s cooldown, got {remaining}ms"
+            );
+        }
+        SsePeekOutcome::Ready { .. } => panic!("expected retryable failure for overloaded SSE"),
+    }
+
+    // 2. 正常响应流命中非 reasoning output_item.added 时立刻放行，且字节无损
+    let ok_stream = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\"}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+    );
+    let mut ok_cur = Cursor::new(ok_stream.as_bytes());
+    match peek_upstream_sse_before_commit(&mut ok_cur, std::time::Instant::now(), || now) {
+        SsePeekOutcome::Ready {
+            mut prefix,
+            deferred_error,
+            ..
+        } => {
+            assert!(deferred_error.is_none());
+            ok_cur.read_to_end(&mut prefix).expect("drain remainder");
+            assert_eq!(prefix, ok_stream.as_bytes());
+        }
+        SsePeekOutcome::RetryableFailure { .. } => panic!("unexpected failover for healthy stream"),
+    }
+
+    // 3. 空 200 EOF 触发 empty_completion 透明故障转移
+    let mut empty_cur = Cursor::new(Vec::<u8>::new());
+    match peek_upstream_sse_before_commit(&mut empty_cur, std::time::Instant::now(), || now) {
+        SsePeekOutcome::RetryableFailure {
+            status, category, ..
+        } => {
+            assert_eq!(status, 502);
+            assert_eq!(category, "empty_completion");
+        }
+        SsePeekOutcome::Ready { .. } => panic!("expected failover for empty 200 SSE"),
+    }
+
+    // 4. 非重试客户端错误与 IO 错误原样放行（保留 IO 错误供下游不惩罚收尾）
+    let invalid_stream = b"data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_request_error\",\"message\":\"bad\"}}\n\n";
+    let mut inv_cur = Cursor::new(invalid_stream.as_slice());
+    assert!(matches!(
+        peek_upstream_sse_before_commit(&mut inv_cur, std::time::Instant::now(), || now),
+        SsePeekOutcome::Ready {
+            deferred_error: None,
+            reason: "non_retryable_error",
+            ..
+        }
+    ));
+
+    struct ResetReader;
+    impl Read for ResetReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))
+        }
+    }
+    let mut err_reader = ResetReader;
+    assert!(matches!(
+        peek_upstream_sse_before_commit(&mut err_reader, std::time::Instant::now(), || now),
+        SsePeekOutcome::Ready {
+            deferred_error: Some(_),
+            reason: "io_error",
+            ..
+        }
+    ));
+}
