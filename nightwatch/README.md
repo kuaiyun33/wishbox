@@ -26,7 +26,7 @@
 | 网络 | 挂钩 `fetch` / XHR / `PerformanceObserver` | 3 | UI 还没画出来就能先发现 |
 | 遮罩 | 全屏遮挡 + 焦点异常 | 1 | 弱信号，只做加权，单独不够 |
 
-分数达到 `detection.triggerScore`（默认 3）才动作。
+分数达到 `detection.triggerScore`（默认 4）才动作。
 **单独一个"全屏遮罩"永远不会触发**（1 分 < 3 分），这样就不会因为正常弹窗误操作。
 
 判定逻辑在 `extension/background/lib/signals.mjs`，是纯函数，可以单独测。
@@ -114,7 +114,7 @@ AI 只接收题目和带编号的九格图片，返回逐格观察与答案编�
 
 三条硬规矩：
 
-1. **有界**：最多 `retry.maxAttemptsPerChallenge` 次（默认 3），退避递增，用尽就停。
+1. **有界**：最多 `retry.maxAttemptsPerChallenge` 次（默认 4），退避递增，用尽就停。
    无限重试在风控眼里等于自曝。
 2. **不假装成功**：没配 AI、没会话、被 `NIGHTWATCH_AUTOPASS=0` 关掉，
    一律走"记失败 + 暂停"，绝不谎报通过。

@@ -1513,8 +1513,9 @@ pub(crate) fn get_or_build_upstream_client(
         .connect_timeout(Duration::from_millis(key.connect_timeout_ms))
         .timeout(Duration::from_millis(key.total_timeout_ms))
         .pool_max_idle_per_host(8)
-        .pool_idle_timeout(Duration::from_secs(60))
-        .tcp_keepalive(Duration::from_secs(30));
+        .pool_idle_timeout(Duration::from_secs(45))
+        .tcp_keepalive(Duration::from_secs(20))
+        .tcp_keepalive_interval(Duration::from_secs(10));
 
     if key.http1_only {
         builder = builder.http1_only();
@@ -1629,6 +1630,81 @@ const MAX_SAME_ACCOUNT_NETWORK_RETRIES: u8 = 2;
 const SAME_ACCOUNT_NETWORK_RETRY_DELAYS_MS: [u64; 2] = [500, 1_500];
 const MAX_RETRY_AFTER_HINT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const QUOTA_PROBE_DEBOUNCE_MS: i64 = 30_000;
+
+/// 判断网络/传输错误发生时是否应优先在原亲和账号上重建连接重试一次。
+/// 目的：偶发连接断开或 HTTP/2 传输抖动并非坏凭据，直接切号会导致 100K+ Prompt Cache 冷启动失效并引发双号乒乓。
+pub(crate) fn should_retry_same_affinity_account_on_network_error(
+    selected_id: &str,
+    session_bound_account: Option<&str>,
+    turn_state_owner: Option<&str>,
+    tried_other_account: bool,
+    same_account_network_retries: u8,
+) -> bool {
+    if tried_other_account || same_account_network_retries > 0 {
+        return false;
+    }
+    session_bound_account == Some(selected_id) || turn_state_owner == Some(selected_id)
+}
+
+/// 粗估请求体输入 Token 数，用于在 HTTP 200 流提前中断且上游未返回 usage 时给出日志提示。
+/// 遇到 `data:image/...;base64,...` 图像载荷按单张约 1,200 tokens 估算，避免按 base64 长度虚高。
+pub(crate) fn estimate_request_input_tokens(raw_body: &[u8]) -> Option<u64> {
+    if raw_body.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(raw_body).ok()?;
+    let mut image_count: u64 = 0;
+    let mut ascii_chars: u64 = 0;
+    let mut non_ascii_chars: u64 = 0;
+    let mut rest = text;
+    while let Some(pos) = rest.find("data:image/") {
+        let prefix = &rest[..pos];
+        for ch in prefix.chars() {
+            if ch.is_ascii() {
+                ascii_chars += 1;
+            } else {
+                non_ascii_chars += 1;
+            }
+        }
+        let after = &rest[pos..];
+        if let Some(end_quote) = after.find('"') {
+            let slice = &after[..end_quote];
+            if slice.contains(";base64,") {
+                image_count += 1;
+                rest = &after[end_quote..];
+                continue;
+            }
+        }
+        ascii_chars += "data:image/".len() as u64;
+        rest = &after["data:image/".len()..];
+    }
+    for ch in rest.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    // JSON 结构开销约占 20%，ASCII 按 ~4.5 chars/token，非 ASCII（中文等）按 ~1.5 chars/token 估算
+    let text_tokens = (ascii_chars / 5).saturating_add((non_ascii_chars.saturating_mul(2)) / 3);
+    let total = text_tokens.saturating_add(image_count.saturating_mul(1_200));
+    (total > 0).then_some(total)
+}
+
+fn append_interrupted_input_hint(
+    message: String,
+    http_status: u16,
+    estimated_input_tokens: Option<u64>,
+) -> String {
+    if let Some(est) = estimated_input_tokens
+        && est > 0
+        && http_status < 400
+    {
+        format!("{message}（上游已返回 HTTP {http_status}，可能已消耗约 ~{est} 输入 Token）")
+    } else {
+        message
+    }
+}
 
 static LAST_QUOTA_PROBE_TRIGGER: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 
@@ -2165,16 +2241,28 @@ fn handle_proxy_request(
             Ok(tuple) => tuple,
             Err(err_msg) => {
                 // 对齐 cockpit-tools：共享网络/传输/连接超时不是坏凭据，绝不把账号打进冷却！
-                // 若池中有其他可用账号则优先切换；若无其他账号则重建连接并对同账号做有界退避重试。
+                // 若当前命中的是会话亲和账号，先重建连接并在原账号重试 1 次以保住 Prompt Cache，
+                // 失败后再切换到池中其他可用账号；若无其他账号则继续对同账号做有界退避重试。
                 invalidate_upstream_client(&client_key, is_probable_h2_transport_error(&err_msg));
-                attempt_records.push(json!({
+                let prefer_affinity_retry = should_retry_same_affinity_account_on_network_error(
+                    &selected.id,
+                    session_bound_account.as_deref(),
+                    turn_state_owner.as_deref(),
+                    tried_other_account,
+                    same_account_network_retries,
+                );
+                let mut attempt_entry = json!({
                     "sequence": sequence,
                     "accountId": selected.id,
                     "alias": selected.alias,
                     "latencyMs": attempt_started.elapsed().as_millis() as u64,
                     "success": false,
                     "error": err_msg
-                }));
+                });
+                if prefer_affinity_retry {
+                    attempt_entry["note"] = json!("affinity_same_account_retry");
+                }
+                attempt_records.push(attempt_entry);
                 last_failure = Some(ProxyFailure {
                     status: 502,
                     category: "network_error".to_string(),
@@ -2188,6 +2276,16 @@ fn handle_proxy_request(
                     thread_id: thread_id.clone(),
                     attempts_json: None,
                 });
+                if prefer_affinity_retry {
+                    let delay_ms = SAME_ACCOUNT_NETWORK_RETRY_DELAYS_MS
+                        [usize::from(same_account_network_retries)];
+                    same_account_network_retries = same_account_network_retries.saturating_add(1);
+                    attempted.remove(&selected.id);
+                    drop(conn_guard);
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    skip_next_retry_sleep = true;
+                    continue;
+                }
                 let has_alternate = credential_attempts + 1 < max_attempts
                     && select_upstream_account(
                         collection,
@@ -2392,6 +2490,10 @@ fn handle_proxy_request(
             "success": status < 400
         }));
 
+        let estimated_input_tokens = (!is_image)
+            .then(|| estimate_request_input_tokens(raw_body))
+            .flatten();
+
         return build_client_response(
             app,
             collection.clone(),
@@ -2415,6 +2517,7 @@ fn handle_proxy_request(
                 .request_payload_logging
                 .then(|| String::from_utf8_lossy(raw_body).into_owned()),
             serde_json::to_string(&attempt_records).ok(),
+            estimated_input_tokens,
             started,
         );
     }
@@ -2710,6 +2813,7 @@ fn build_client_response(
     fallback_note: Option<String>,
     request_payload: Option<String>,
     attempts_json: Option<String>,
+    estimated_input_tokens: Option<u64>,
     started: Instant,
 ) -> Result<Response<Box<dyn Read + Send>>, ProxyFailure> {
     let status = upstream.status().as_u16();
@@ -2796,6 +2900,7 @@ fn build_client_response(
             fallback_note,
             request_payload,
             attempts_json,
+            None,
             started,
             status,
             Some(err_msg),
@@ -2896,6 +3001,7 @@ fn build_client_response(
         fallback_note,
         request_payload,
         attempts_json,
+        estimated_input_tokens,
         started,
         status,
         None,
@@ -3278,6 +3384,7 @@ pub(crate) struct ObservedResponseReader {
     fallback_note: Option<String>,
     request_payload: Option<String>,
     attempts_json: Option<String>,
+    estimated_input_tokens: Option<u64>,
     started: Instant,
     http_status: u16,
     initial_error: Option<String>,
@@ -3309,6 +3416,7 @@ impl ObservedResponseReader {
         fallback_note: Option<String>,
         request_payload: Option<String>,
         attempts_json: Option<String>,
+        estimated_input_tokens: Option<u64>,
         started: Instant,
         http_status: u16,
         initial_error: Option<String>,
@@ -3333,6 +3441,7 @@ impl ObservedResponseReader {
             fallback_note,
             request_payload,
             attempts_json,
+            estimated_input_tokens,
             started,
             http_status,
             initial_error,
@@ -3351,6 +3460,38 @@ impl ObservedResponseReader {
         client_protocol: ClientProtocol,
         request_id: String,
         client_request_id: Option<String>,
+        http_status: u16,
+        initial_error: Option<String>,
+    ) -> Self {
+        Self::new_for_test_with_estimated_input(
+            inner,
+            dir,
+            collection,
+            api_key,
+            profile,
+            conn_guard,
+            client_protocol,
+            request_id,
+            client_request_id,
+            None,
+            http_status,
+            initial_error,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_test_with_estimated_input(
+        inner: Box<dyn Read + Send>,
+        dir: std::path::PathBuf,
+        collection: CodexServiceCollection,
+        api_key: ServiceApiKey,
+        profile: AccountProfile,
+        conn_guard: ConnectionGuard,
+        client_protocol: ClientProtocol,
+        request_id: String,
+        client_request_id: Option<String>,
+        estimated_input_tokens: Option<u64>,
         http_status: u16,
         initial_error: Option<String>,
     ) -> Self {
@@ -3374,6 +3515,7 @@ impl ObservedResponseReader {
             None,
             None,
             None,
+            estimated_input_tokens,
             Instant::now(),
             http_status,
             initial_error,
@@ -3401,6 +3543,7 @@ impl ObservedResponseReader {
         fallback_note: Option<String>,
         request_payload: Option<String>,
         attempts_json: Option<String>,
+        estimated_input_tokens: Option<u64>,
         started: Instant,
         http_status: u16,
         initial_error: Option<String>,
@@ -3426,6 +3569,7 @@ impl ObservedResponseReader {
             fallback_note,
             request_payload,
             attempts_json,
+            estimated_input_tokens,
             started,
             http_status,
             initial_error,
@@ -3465,13 +3609,47 @@ impl ObservedResponseReader {
             || self.probe.usage.total_tokens > 0;
         let client_aborted =
             dropped && self.http_status < 400 && existing_err.is_none() && !stream_completed;
+        // HTTP 200 不等于成功：上游过载时可能返回空流（无输出增量、usage 全 0）。
+        // 只要没有错误事件、没有输出、也没有 token 用量，就按失败落日志并触发换号。
+        let empty_completion = self.http_status < 400
+            && existing_err.is_none()
+            && !client_aborted
+            && self.probe.usage.total_tokens == 0
+            && !self.probe.has_output();
 
         let err = if client_aborted {
-            Some(CLIENT_ABORTED_ERROR_MESSAGE.to_string())
+            Some(append_interrupted_input_hint(
+                CLIENT_ABORTED_ERROR_MESSAGE.to_string(),
+                self.http_status,
+                self.estimated_input_tokens,
+            ))
+        } else if empty_completion {
+            Some(append_interrupted_input_hint(
+                "上游返回空响应（HTTP 200，无输出增量、无 token 用量），已按失败处理"
+                    .to_string(),
+                self.http_status,
+                self.estimated_input_tokens,
+            ))
+        } else if self.probe.usage.total_tokens == 0 {
+            existing_err.map(|msg| {
+                append_interrupted_input_hint(msg, self.http_status, self.estimated_input_tokens)
+            })
         } else {
             existing_err
         };
         let success = self.http_status < 400 && err.is_none();
+        if empty_completion {
+            // 空 200 必须等同于坏网关：把该账号按 502 语义冷却，
+            // 否则下一次模型调用仍会被粘在同一账号上，三层兜底全部拿到空串。
+            let _ = mark_account_failure(
+                &self.profile.id,
+                Some(502),
+                "empty_completion",
+                "上游返回空响应（HTTP 200，无输出增量、无 token 用量）",
+                self.collection.disable_cooling,
+                FailureCooldownOptions::default(),
+            );
+        }
         if success {
             mark_account_success(&self.profile.id);
         }
@@ -3518,6 +3696,8 @@ impl ObservedResponseReader {
                 String::new()
             } else if client_aborted {
                 CLIENT_ABORTED_ERROR_CATEGORY.to_string()
+            } else if empty_completion {
+                "empty_completion".to_string()
             } else if self.http_status >= 400 {
                 format!("http_{}", self.http_status)
             } else {

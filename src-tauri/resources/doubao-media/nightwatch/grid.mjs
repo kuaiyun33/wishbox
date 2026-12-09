@@ -19,14 +19,14 @@ export function validateGridAnswer(answer) {
   const cells = answer?.selectedCells
   if (!answer?.ok || answer.type !== 'grid' || !Array.isArray(cells) || cells.length < 1 || cells.length > 9
     || cells.some((n) => !Number.isInteger(n) || n < 1 || n > 9) || new Set(cells).size !== cells.length
-    || !Number.isFinite(answer.confidence) || answer.confidence < 0.85) {
-    throw new GridActionError('answer_uncertain', '九宫格答案编号不完整或置信度不足，停止操作')
+    || !Number.isFinite(answer.confidence) || answer.confidence < 0.80) {
+    throw new GridActionError('answer_uncertain', '九宫格答案编号不完整或置信度不足，刷新换题后重试')
   }
   const observations = answer.cells
   if (!Array.isArray(observations) || observations.length !== 9
     || observations.some((cell, i) => cell.index !== i + 1 || !cell.label?.trim() || typeof cell.match !== 'boolean')
     || !same(cells, observations.filter((cell) => cell.match).map((cell) => cell.index))) {
-    throw new GridActionError('answer_uncertain', '九格观察不完整、存在不确定项或与答案编号矛盾，停止操作')
+    throw new GridActionError('answer_uncertain', '九格观察不完整、存在不确定项或与答案编号矛盾，刷新换题后重试')
   }
   return [...cells].sort((a, b) => a - b)
 }
@@ -50,11 +50,36 @@ export function gridDragPath(state, index) {
 
 /** 执行一次题目；所有回执均取自浏览器，不能以发送成功代替。 */
 export async function executeGridPlan({ initial, selectedCells, read, mouse, domSubmit, isClear, readResult = async () => null, armSubmission = async () => ({ ok: true }), prepare = async () => {}, emit = async () => {}, pause = sleep }) {
-  const challengeId = initial.challengeId
+  let challengeId = initial.challengeId
+  const stablePrompt = (value) => String(value || '')
+    .replace(/\b[0-9a-f]{16,}\b/gi, ' ')
+    .replace(/(下方|拖拽到这里)\s*\d{1,2}\s*$/, '$1')
+    .replace(/已选(?:择)?\s*\d+\s*(?:个|张)?/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const sameRect = (a, b) => Boolean(a && b)
+    && Math.abs(a.x - b.x) <= 1 && Math.abs(a.y - b.y) <= 1
+    && Math.abs(a.width - b.width) <= 1 && Math.abs(a.height - b.height) <= 1
   const checked = async () => {
     const state = await read()
     if (!state?.ok) throw new GridActionError('probe_unavailable', state?.reason || '无法读取九宫格状态')
-    if (state.challengeId !== challengeId) throw new GridActionError('challenge_changed', '题目已刷新，旧答案作废')
+    if (state.challengeId !== challengeId) {
+      // 兼容旧版元素探针：它把“已选数量”算进题目指纹，第一次选中就会让
+      // challengeId 变一次。只要题面（去掉计数）和九格布局完全没变，就把
+      // challengeId 重新绑定到当前题，继续本轮；真正换题仍然立即中止。
+      const sameChallenge = state.cells?.length === 9
+        && initial.cells?.length === 9
+        && stablePrompt(state.prompt) === stablePrompt(initial.prompt)
+        && state.cells.every((cell, i) => sameRect(cell.rect, initial.cells[i]?.rect))
+      if (!sameChallenge) throw new GridActionError('challenge_changed', '题目已刷新，旧答案作废')
+      const from = challengeId
+      challengeId = state.challengeId
+      initial.challengeId = state.challengeId
+      await emit({
+        stage: 'challenge_id_rebased', from, to: challengeId,
+        prompt: state.prompt, reason: '仅选中计数变化，题面与九格布局未变',
+      })
+    }
     if (state.cells?.length !== 9 || !state.viewport?.width) throw new GridActionError('layout_unsafe', '九宫格结构已变化')
     return state
   }
@@ -68,6 +93,11 @@ export async function executeGridPlan({ initial, selectedCells, read, mouse, dom
   }
   await prepare()
   let state = await checked()
+  await emit({
+    stage: 'grid_start', challengeId, selectedCells, mode: state.mode,
+    prompt: state.prompt, viewport: state.viewport, cells: state.cells,
+    dropZone: state.dropZone, submit: state.submit,
+  })
   if (state.submit.clicks > 0) throw new GridActionError('submission_pending', '此题已收到提交点击，禁止重复提交，等待结果或人工检查')
   if (chosen(state).some((n) => !selectedCells.includes(n))) {
     throw new GridActionError('selection_mismatch', '页面已有不属于本次答案的选中项，停止自动操作')
@@ -76,7 +106,10 @@ export async function executeGridPlan({ initial, selectedCells, read, mouse, dom
   for (const index of selectedCells) {
     await prepare()
     state = await checked()
-    if (state.cells[index - 1].selected) continue
+    if (state.cells[index - 1].selected) {
+      await emit({ stage: 'selection_skipped', index, selected: chosen(state), challengeId })
+      continue
+    }
     const before = chosen(state)
     if (!state.cells[index - 1].hit) throw new GridActionError('cell_blocked', `第 ${index} 格被遮挡，停止操作`)
     if (state.mode === 'drag') {
@@ -125,7 +158,8 @@ export async function executeGridPlan({ initial, selectedCells, read, mouse, dom
       await click(point)
     }
     let changed = false
-    for (let tick = 0; tick < 8; tick++) {
+    let sawUnreadable = false
+    for (let tick = 0; tick < 20; tick++) {
       await pause(150)
       const receipt = await readResult(challengeId)
       if (receipt?.ok && receipt.challengeId === challengeId && receipt.status === 'success' && receipt.source === 'provider_message') {
@@ -134,16 +168,44 @@ export async function executeGridPlan({ initial, selectedCells, read, mouse, dom
       }
       if (await isClear()) return { acknowledged: true, cleared: true, method }
       const after = await read()
-      if (!after?.ok) throw new GridActionError('submit_state_unknown', '提交后的元素状态不可读取，停止重复点击')
+      // 点击后站点会先显示 loading 再换题，此时九宫格探测必然短暂失败。
+      // 这不是“状态未知”的停机条件，继续等下一拍，让新题加载出来。
+      if (!after?.ok) { sawUnreadable = true; continue }
       // 成功动画可能先改变题面再移除弹窗，等候回执后再判换题，期间不重复提交。
       if (after.challengeId !== challengeId) { changed = true; continue }
-      if (after?.ok && after.submit.clicks > state.submit.clicks) {
+      if (after.submit.clicks > state.submit.clicks) {
         await emit({ stage: 'submit_received', method, clicks: after.submit.clicks, trustedClicks: after.submit.trustedClicks, challengeId })
         return { acknowledged: true, method }
       }
     }
-    if (changed) throw new GridActionError('challenge_changed', '提交后题目已刷新且无成功回执，需重新识别')
+    if (sawUnreadable && !changed) {
+      // loading 结束后再看一眼：能读到新 challengeId 就按换题处理，
+      // 仍然读不到才报“状态未知”，由 guard 作为可重试错误继续下一轮。
+      try {
+        const latestState = await read()
+        if (latestState?.ok && latestState.challengeId !== challengeId) changed = true
+      } catch {}
+    }
+    if (changed) {
+      // 提交后题目可能因成功动画先换题；在判失败前再读一次“最新回执”，
+      // 只要站点明确返回 success 就认，避免把已成功误判成刷新。
+      try {
+        const latest = await readResult(null)
+        if (latest?.ok && latest.status === 'success' && latest.source === 'provider_message') {
+          await emit({ stage: 'verification_received_latest', challengeId: latest.challengeId || null, receipt: latest })
+          return { acknowledged: true, method: 'latest_receipt', receipt: latest }
+        }
+      } catch {}
+      throw new GridActionError('challenge_changed', '提交后题目已刷新且无成功回执，需重新识别')
+    }
     await emit({ stage: 'submit_not_received', method, challengeId })
   }
+  try {
+    const latest = await readResult(null)
+    if (latest?.ok && latest.status === 'success' && latest.source === 'provider_message') {
+      await emit({ stage: 'verification_received_latest', challengeId: latest.challengeId || null, receipt: latest })
+      return { acknowledged: true, method: 'latest_receipt', receipt: latest }
+    }
+  } catch {}
   throw new GridActionError('submit_not_received', '三种提交方式均无点击回执，停止操作并保留现场')
 }

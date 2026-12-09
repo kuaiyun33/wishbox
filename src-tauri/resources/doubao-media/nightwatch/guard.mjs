@@ -21,11 +21,27 @@
  */
 
 import { createVisionClient } from './lib/vision.mjs'
+import { resolveModelChain } from './lib/config.mjs'
 import { matchSignal, fuseSignals, guessTypeFromText } from './lib/signals.mjs'
 import { buildDragTrajectory, delayForStep, toViewportPoint } from './lib/geometry.mjs'
 import { createRetryBudget, createCircuitBreaker } from './lib/retry.mjs'
 import { maskSecret, sanitizeDeep } from './lib/mask.mjs'
 import { executeGridPlan, validateGridAnswer, GridActionError } from './grid.mjs'
+import { captureChallengeShot } from './lib/screenshot.mjs'
+import { installPageHud, pushPageHud, setPageHudState, setPageHudHidden } from './page_hud.mjs'
+
+/** 九宫格阶段 → 页面 HUD 文案：让用户在验证窗口上直接看到当前动作。 */
+const GRID_STAGE_HUD = {
+  challenge_id_rebased: () => '题目已刷新，重新绑定当前题',
+  grid_start: (d) => `开始执行：${d.mode === 'drag' ? '拖拽' : '点选'} [${(d.selectedCells || []).join(',')}]`,
+  selection_skipped: (d) => `第 ${d.index} 格已是选中状态，跳过`,
+  selection_confirmed: (d) => `第 ${d.index} 格已点中并复核 [${(d.selected || []).join(',')}]`,
+  submit_attempt: (d) => `点击提交（${d.method === 'native' ? '原生点击' : d.method === 'dom' ? 'DOM 兜底' : d.method || '页面点击'}）`,
+  verification_received: () => '验证服务已确认收到提交',
+  submit_received: () => '提交已送达，等待验证结果…',
+  verification_received_latest: () => '已读到最新提交回执',
+  submit_not_received: () => '提交点击未生效，准备重试',
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -118,6 +134,31 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     debug: (e, m, d) => logger?.debug?.(e, m, sanitizeDeep(d)),
   }
 
+  // ---- 页面 HUD：把执行过程实时画到验证弹窗所在页面，用户不用干等 ----
+  let hudReady = false
+  async function ensureHud() {
+    if (hudReady) return true
+    try {
+      const installed = await installPageHud(session)
+      hudReady = Boolean(installed?.ok)
+    } catch { hudReady = false }
+    return hudReady
+  }
+  async function hudLine(text, { level = 'info', state = null, busy = false } = {}) {
+    try {
+      if (!(await ensureHud())) return
+      const out = await pushPageHud(session, text, { level, state, busy })
+      if (!out) hudReady = false
+    } catch { hudReady = false }
+  }
+  async function hudState(state, busy = true) {
+    try {
+      if (!(await ensureHud())) return
+      const out = await setPageHudState(session, state, busy)
+      if (!out) hudReady = false
+    } catch { hudReady = false }
+  }
+
   let probeInstalled = false
   let lastHandledAt = 0
   // 是否使用原生鼠标事件（跨域 iframe 验证码必须用它）
@@ -172,16 +213,52 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     try {
       const details = await session.evaluate("window.__WISHBOX_GRID__ ? window.__WISHBOX_GRID__.request('diagnostics') : ({ok:false,reason:'未安装 frame 探针'})")
       await onStep?.({ type: 'diagnostics', attempt, stage, details })
-      const shot = await session.send('Page.captureScreenshot', { format: 'png' })
-      await onStep?.({ type: 'screenshot', attempt, stage, base64: shot.data })
+      const shotData = await capture()
+      await onStep?.({ type: 'screenshot', attempt, stage, base64: shotData })
     } catch (error) { log.warn('nightwatch.diagnostics_failed', String(error?.message || error), { attempt, stage }) }
+  }
+
+  /** 点击验证码自带的“刷新”，换一道题继续重试；不绕过验证。 */
+  async function refreshChallenge(reason = 'unknown') {
+    try {
+      const result = await transport.evaluate("window.__WISHBOX_GRID__.request('refresh')")
+      log.info('nightwatch.challenge_refresh', `答案/识别异常，点击刷新换题：${reason}`, {
+        reason, result: result || null,
+      })
+      await onStep?.({ type: 'challenge_refresh', reason, result: result || null })
+      await hudLine(result?.ok
+        ? `已点击“刷新”换题（${reason}），等新题加载…`
+        : `没找到刷新按钮，继续用当前题重试`, { level: result?.ok ? 'info' : 'warn', state: '换题中', busy: true })
+      if (result?.ok) await sleep(700)
+      return result || { ok: false, reason: 'empty' }
+    } catch (error) {
+      const result = { ok: false, error: String(error?.message || error) }
+      log.warn('nightwatch.challenge_refresh_failed', `刷新换题失败：${result.error}`, { reason })
+      await onStep?.({ type: 'challenge_refresh', reason, result })
+      await hudLine(`刷新换题失败（${result.error}），继续用当前题重试`, { level: 'warn' })
+      return result
+    }
   }
 
   /** 截图，返回 base64（不带 data URL 前缀）。 */
   async function capture() {
-    const r = await transport.send('Page.captureScreenshot', { format: 'png' })
-    if (!r?.data) throw new Error('截图返回为空')
-    return r.data
+    // HUD 只给人看，不能混进发给视觉模型的截图里；拍前隐藏，拍后恢复。
+    await setPageHudHidden(session, true).catch(() => {})
+    let shot = null
+    try {
+      shot = await captureChallengeShot(transport)
+    } finally {
+      await setPageHudHidden(session, false).catch(() => {})
+    }
+    if (!shot?.data) throw new Error('截图返回为空')
+    if (shot.crop) {
+      log.info('nightwatch.capture_cropped', '已裁剪到验证弹窗区域', {
+        crop: shot.crop, error: shot.error || null,
+      })
+    } else if (shot.error) {
+      log.debug('nightwatch.capture_crop_skipped', shot.error, { error: shot.error })
+    }
+    return shot.data
   }
 
   /**
@@ -235,14 +312,17 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
    *
    * @returns {{ok:boolean, fatal?:boolean, error?:string, [key:string]:any}}
    */
-  async function recognizeWithRetry(opts, { maxAttempts = 3, baseMs = 900 } = {}) {
+  async function recognizeWithRetry(opts, { maxAttempts = 2, baseMs = 900 } = {}) {
     let last = null
     for (let i = 1; i <= maxAttempts; i += 1) {
       let r
+      const retryExtra = i > 1
+        ? `${opts.extra || ''}\n【第 ${i}/${maxAttempts} 次复核】请重新逐格查看，不要沿用上一次答案；特别核对“不/非/没有/所有”等限定词。`
+        : opts.extra
       try {
-        r = await vision.recognize({ ...opts, signal: runSignal })
+        r = await vision.recognize({ ...opts, extra: retryExtra, signal: runSignal })
       } catch (e) {
-        r = { ok: false, error: `视觉调用异常：${String(e?.message || e)}` }
+        r = { ok: false, error: `视觉调用异常：${String(e?.message || e)}`, stack: String(e?.stack || '') }
       }
 
       runSignal?.throwIfAborted()
@@ -255,6 +335,9 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       const isBadModel = status === 400 && /model|unsupported|not support/i.test(String(r?.error || ''))
       const transient = status === 0 || status === 408 || status === 429 || status >= 500
       const parseFail = !status && /解析|JSON/i.test(String(r?.error || ''))
+      // HTTP 200 空流：不是配置错误，也不是立即重试就能好；但网关已按 502
+      // 冷却坏账号，等一轮退避后再试很可能换到健康账号，所以必须可重试。
+      const emptyCompletion = Boolean(r?.emptyCompletion) || /空响应|empty completion|no content/i.test(String(r?.error || ''))
 
       // 配置问题：不重试，直接上报，让上层停止烧重试次数
       if (isAuth || isNotFound || isBadModel) {
@@ -270,20 +353,30 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       }
 
       last = r
-      const retriable = transient || parseFail
+      const retriable = transient || parseFail || emptyCompletion
+      const waitMs = retriable && i < maxAttempts ? baseMs * 2 ** (i - 1) : 0
+      try {
+        await onStep?.({
+          type: 'vision_retry', attempt: i, maxAttempts, status,
+          error: String(r?.error || '').slice(0, 500), emptyCompletion,
+          transient, parseFail, retriable, waitMs,
+          attemptedModels: r?.attemptedModels || [], usage: r?.usage || null,
+        })
+      } catch {}
       if (!retriable || i === maxAttempts) break
 
-      const waitMs = baseMs * 2 ** (i - 1)
-      logger_debug(`视觉调用失败（${r?.error || '未知'}），${waitMs}ms 后重试 ${i}/${maxAttempts - 1}`)
+      logger_debug(`视觉调用失败（${r?.error || '未知'}），${waitMs}ms 后重试 ${i}/${maxAttempts - 1}`, {
+        status, emptyCompletion, transient, parseFail, attemptedModels: r?.attemptedModels || [],
+      })
       await sleep(waitMs)
     }
     return last || { ok: false, error: '视觉调用失败' }
   }
 
-  /** 内部调试输出，避免和主日志器耦合。 */
-  function logger_debug(msg) {
+  /** 内部调试输出：走统一 logger，集成层会把它写进 trace 与 nightwatch.log。 */
+  function logger_debug(msg, data = null) {
     try {
-      getConfig()?.__debugLog?.(msg)
+      log.debug('nightwatch.retry_debug', msg, data)
     } catch {}
   }
 
@@ -462,7 +555,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
           for (const f of document.querySelectorAll('iframe')) {
             const src = String(f.src || '')
             if (!/rmc\.bytedance|verifycenter|captcha|verify/i.test(src)) continue
-            if (isVisible(f, 120, 80)) return JSON.stringify({ present: true, via: 'iframe', src: src.slice(0, 80) })
+            if (isVisible(f, 120, 80)) return JSON.stringify({ present: true, via: 'iframe', src: src.split('?')[0].slice(0, 120) })
           }
           // 2) 同源容器/弹层
           const widgets = document.querySelectorAll('[id*="captcha" i],[class*="captcha" i],[class*="secsdk" i],[class*="tt-verify" i],[class*="verify-modal" i]')
@@ -486,7 +579,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
     }
   }
 
-  async function waitForClear({ windowMs = 8000, stableTicks = 3, challengeId = null } = {}) {
+  async function waitForClear({ windowMs = 8000, stableTicks = 3, challengeId = null, onTick = null } = {}) {
     const started = Date.now()
     let ok = 0
     let ticks = 0
@@ -498,21 +591,54 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       // present === false 才算"确实没了"；null（读不到）一律不算通过——
       // 宁可判失败交回人工，也不能再出现"没通过却标正常"。
       const cleared = st?.present === false
-      lastState = { present: st?.present, via: st?.via || null, cleared }
+      const tick = {
+        tick: ticks, present: st?.present, via: st?.via || null, cleared,
+        stable: cleared ? ok + 1 : 0, elapsedMs: Date.now() - started,
+      }
+      lastState = tick
+      log.debug('nightwatch.clear_tick', '复检 tick', tick)
+      try { await onTick?.(tick) } catch {}
       if (cleared) {
         ok += 1
         if (ok >= stableTicks) {
-          const receipt = challengeId ? await transport.evaluate(`window.__WISHBOX_GRID__.request('result', ${JSON.stringify({ challengeId })})`) : null
-          if (receipt?.ok && receipt.challengeId === challengeId && receipt.status === 'success' && receipt.source === 'provider_message') {
-            log.info('nightwatch.clear_confirmed', '站点成功回执与弹窗消失均已确认', { waitedMs: Date.now() - started, ticks, receipt })
-            return { passed: true, waitedMs: Date.now() - started, receipt }
+          let receipt = null
+          let receiptSource = 'challenge'
+          try {
+            receipt = challengeId
+              ? await transport.evaluate(`window.__WISHBOX_GRID__.request('result', ${JSON.stringify({ challengeId })})`)
+              : null
+          } catch (error) {
+            log.warn('nightwatch.clear_receipt_failed', '读取指定题目回执失败', { challengeId, error: String(error?.message || error) })
           }
+          // 兜底：challengeId 可能因为“已选数量”变化被重新绑定，或站点在成功
+          // 动画里换了 id。再读一次“当前最新回执”，只要站点明确返回 success 就认。
+          if (!receipt?.ok || receipt.status !== 'success') {
+            try {
+              const latest = await transport.evaluate("window.__WISHBOX_GRID__.request('result')")
+              if (latest?.ok) { receipt = latest; receiptSource = 'latest' }
+            } catch (error) {
+              log.warn('nightwatch.clear_latest_receipt_failed', '读取最新回执失败', { error: String(error?.message || error) })
+            }
+          }
+          const accepted = receipt?.ok && receipt.status === 'success' && receipt.source === 'provider_message'
+            && (!challengeId || receipt.challengeId === challengeId || receiptSource === 'latest')
+          if (accepted) {
+            log.info('nightwatch.clear_confirmed', '站点成功回执与弹窗消失均已确认', {
+              waitedMs: Date.now() - started, ticks, receiptSource, receipt, lastState: tick,
+            })
+            try { await onTick?.({ ...tick, receipt, receiptSource, final: true }) } catch {}
+            return { passed: true, waitedMs: Date.now() - started, receipt, receiptSource }
+          }
+          log.warn('nightwatch.clear_without_receipt', '弹窗已消失但未拿到站点 success 回执，保持暂停', {
+            waitedMs: Date.now() - started, ticks, challengeId, receiptSource, receipt, lastState: tick,
+          })
         }
       } else {
         ok = 0
       }
     }
     log.warn('nightwatch.clear_failed', '复检未通过：验证仍在（或无法确认）', { waitedMs: Date.now() - started, ticks, lastState })
+    try { await onTick?.({ ...(lastState || {}), final: true, cleared: false }) } catch {}
     return { passed: false, waitedMs: Date.now() - started, lastState }
   }
 
@@ -645,14 +771,30 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       })
     }
 
+    await hudState(verdict.triggered ? '检测到验证' : '开始处理验证', true)
+    await hudLine(verdict.triggered
+      ? '检测到验证弹窗，开始自动处理'
+      : '外部已确认是验证（页面特征未命中），直接开始处理')
     const budget = createRetryBudget({
-      maxAttempts: cfg?.retry?.maxAttemptsPerChallenge ?? 3,
+      maxAttempts: cfg?.retry?.maxAttemptsPerChallenge ?? 4,
       baseMs: cfg?.retry?.backoffBaseMs ?? 2000,
       factor: cfg?.retry?.backoffFactor ?? 2.2,
       maxMs: cfg?.retry?.backoffMaxMs ?? 45000,
     })
 
     let lastError = null
+    let lastChallengeId = null
+    let challengeStartedAt = 0
+
+    // 提交后页面刷新/加载下一题时，旧实现会把“读不到元素”当硬错误停机。
+    // 这些错误都可能是站点在换题或成功动画，允许用新题重新识别。
+    const retryableGridCodes = new Set([
+      'challenge_changed', 'submit_state_unknown', 'submit_precondition_changed',
+      'submission_unconfirmed', 'submit_not_received',
+    ])
+    // 0 = 不按“题目停留时长”提前放弃。实测豆包弹窗可以停留数分钟，
+    // 真正过期会在提交时返回换题/无回执，由 challenge_changed 重试处理。
+    const maxChallengeAgeMs = Number(cfg?.verify?.maxChallengeAgeMs ?? 0)
 
     while (budget.canRetry) {
       runSignal?.throwIfAborted()
@@ -675,15 +817,52 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
       } while (Date.now() - probeStartedAt < 8000)
       await onStep?.({ type: 'grid', stage: 'layout_ready', attempt, elapsedMs: Date.now() - probeStartedAt,
         ok: layoutReady, timedOut: !layoutReady, reason: gridState?.reason || null, state: gridState })
+      await hudLine(layoutReady
+        ? '题目元素就绪，开始截图识别'
+        : `题目元素未就绪（${gridState?.reason || '布局被遮挡'}），等待页面稳定…`,
+      { level: layoutReady ? 'info' : 'warn' })
+      await onStep?.({
+        type: 'challenge', attempt, layoutReady, gridState: gridState || null,
+        probe: {
+          url: String(probe?.url || '').split('?')[0], viewport: probe?.viewport || null,
+          candidates: (probe?.candidates || []).length, texts: (probe?.texts || []).slice(0, 20),
+        },
+      })
+      const maxAttemptsShown = cfg?.retry?.maxAttemptsPerChallenge ?? 4
+      await onStep?.({ type: 'attempt_start', attempt, maxAttempts: maxAttemptsShown,
+        gridStateOk: Boolean(gridState?.ok), layoutReady, nativeMode })
+      await hudState(`第 ${attempt}/${maxAttemptsShown} 次尝试`, true)
+      if (gridState?.ok && gridState.challengeId !== lastChallengeId) {
+        lastChallengeId = gridState.challengeId
+        challengeStartedAt = Date.now()
+        log.info('nightwatch.challenge_timer_start', '开始计算当前题目停留时间', {
+          attempt, challengeId: gridState.challengeId, prompt: gridState.prompt,
+        })
+      }
+      // 同一道题已经停留超时：先别浪费一次视觉调用，直接等下一轮/下一题。
+      if (maxChallengeAgeMs > 0 && gridState?.ok && challengeStartedAt && Date.now() - challengeStartedAt > maxChallengeAgeMs) {
+        const ageMs = Date.now() - challengeStartedAt
+        lastError = `题目已停留 ${ageMs}ms，超过安全时限 ${maxChallengeAgeMs}ms，放弃旧答案`
+        log.warn('nightwatch.challenge_stale_before_vision', lastError, {
+          attempt, challengeId: gridState.challengeId, ageMs, maxChallengeAgeMs,
+        })
+        try { await onStep?.({ type: 'challenge_stale', attempt, challengeId: gridState.challengeId, ageMs, maxChallengeAgeMs, beforeVision: true }) } catch {}
+        const st = budget.recordFailure()
+        if (st.exhausted) break
+        await sleep(st.delayMs)
+        continue
+      }
       await recordDiagnostics(attempt, 'elements_before')
 
       // 验证消失或布局仍被遮挡时，不把业务页面发给模型，也不猜测答案。
       if ((await challengeStillPresent())?.present !== true) {
+        await hudLine('验证已不在页面上，结束本轮处理', { level: 'warn', state: '检查中', busy: false })
         return { status: GUARD_RESULT.ERROR, code: 'verification_unconfirmed', error: '验证已不可见但没有成功凭证，保持暂停' }
       }
       if (gridState?.ok && !layoutReady) return { status: GUARD_RESULT.ERROR, code: 'layout_not_ready', error: '九宫格仍被遮挡，停止识别和操作' }
 
       // 1) 截图
+      await hudLine('正在截图，发给 AI 识别…', { state: '识别中', busy: true })
       let imageDataUrl = null
       try {
         const b64 = await capture()
@@ -719,10 +898,103 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
 
       // 视觉明确说"画面里没有验证"时，不再重复截图重试——
       // 页面不会因为我们多试两次就长出验证弹窗，继续试只会白烧时间与额度。
-      if (ident && ident.ok === false && /没有验证|未看到任何验证|不可能|not.*captcha/i.test(String(ident.error || ''))) {
+      if (!gridState?.ok && ident && ident.ok === false && /没有验证|未看到任何验证|不可能|not.*captcha/i.test(String(ident.error || ''))) {
         log.warn('nightwatch.no_challenge', `视觉未在画面中找到验证界面：${ident.error}`, { attempt })
         breaker.recordSuccess()
         return { status: GUARD_RESULT.NOT_DETECTED, error: ident.error, attempt }
+      }
+
+      // 题目停留太久：视觉重试/上游空流会把答案拖到验证码超时之后。
+      // 这时绝不能把旧答案提交到新题上，直接放弃本轮、等下一题重新识别。
+      if (maxChallengeAgeMs > 0 && gridState?.ok && challengeStartedAt && Date.now() - challengeStartedAt > maxChallengeAgeMs) {
+        const ageMs = Date.now() - challengeStartedAt
+        lastError = `题目已停留 ${ageMs}ms，超过安全时限 ${maxChallengeAgeMs}ms，放弃旧答案`
+        log.warn('nightwatch.challenge_stale', lastError, {
+          attempt, challengeId: gridState.challengeId, ageMs, maxChallengeAgeMs, prompt: gridState.prompt,
+        })
+        try { await onStep?.({ type: 'challenge_stale', attempt, challengeId: gridState.challengeId, ageMs, maxChallengeAgeMs }) } catch {}
+        const st = budget.recordFailure()
+        if (st.exhausted) break
+        await sleep(st.delayMs)
+        continue
+      }
+
+      // 交叉复核：首次识别可能把小图看成题面里的类别（例如把室内健身器材看成鸟）。
+      // 只在时间还充裕时，用另一个模型看放大图做独立复核；复核失败不阻断主流程。
+      const primaryVisionMs = Number(ident?.elapsedMs) || 0
+      const challengeAgeMs = challengeStartedAt ? Date.now() - challengeStartedAt : 0
+      if (ident?.ok && ident.type === 'grid' && gridState?.ok &&
+          Array.isArray(ident.selectedCells) && ident.selectedCells.length &&
+          challengeAgeMs < 90_000 && primaryVisionMs < 60_000) {
+        try {
+          const large = await transport.evaluate(
+            `window.__WISHBOX_GRID__.request('image', ${JSON.stringify({ challengeId: gridState.challengeId, large: true })})`,
+          )
+          if (large?.ok && large.data && large.challengeId === gridState.challengeId) {
+            const chain = resolveModelChain(cfg?.ai)
+            const verifyModels = chain.filter((m) => m !== ident.model)
+            const verifier = await vision.verifyGrid({
+              imageDataUrl: `data:image/png;base64,${large.data}`,
+              question: gridState.prompt,
+              selectedCells: ident.selectedCells,
+              // 复核只用一个备用模型，避免一次复核又把整条模型链全等一遍。
+              models: verifyModels.length ? verifyModels.slice(0, 1) : chain.slice(0, 1),
+              ctx: { attempt, challengeId: gridState.challengeId },
+            })
+            const primarySelected = [...ident.selectedCells]
+            if (verifier?.ok) {
+              const verdicts = new Map((verifier.cells || []).map((c) => [c.index, c.match]))
+              const dropped = []
+              const next = new Set(primarySelected)
+              const confident = (verifier.confidence ?? 0) >= 0.5
+              for (const [index, match] of verdicts.entries()) {
+                if (match === false && confident) { next.delete(index); dropped.push(index) }
+              }
+              const added = []
+              for (const index of verifier.missed || []) {
+                if (confident && !next.has(index)) { next.add(index); added.push(index) }
+              }
+              if (dropped.length || added.length) {
+                ident.selectedCells = [...next].sort((a, b) => a - b)
+                for (const cell of ident.cells || []) {
+                  if (verdicts.has(cell.index) && verdicts.get(cell.index) !== null) cell.match = verdicts.get(cell.index)
+                  if (added.includes(cell.index)) cell.match = true
+                }
+                ident.verify = { model: verifier.model, dropped, added, confidence: verifier.confidence, changed: true }
+                log.warn('nightwatch.vision_verify_changed', '二次复核修正了首次选择', {
+                  attempt, challengeId: gridState.challengeId, primarySelected,
+                  selectedCells: ident.selectedCells, dropped, added,
+                  verifyModel: verifier.model, verifyConfidence: verifier.confidence,
+                  primaryModel: ident.model, primaryConfidence: ident.confidence,
+                })
+                await hudLine(`二次复核修正选择：去掉 [${dropped.join(',') || '无'}]，补上 [${added.join(',') || '无'}]`, { level: 'warn' })
+              } else {
+                await hudLine(`二次复核一致（${verifier.model}）`, { level: 'ok' })
+                ident.verify = { model: verifier.model, dropped: [], added: [], confidence: verifier.confidence, changed: false }
+                log.info('nightwatch.vision_verify_agree', '二次复核与首次选择一致', {
+                  attempt, challengeId: gridState.challengeId, selectedCells: ident.selectedCells,
+                  verifyModel: verifier.model, verifyConfidence: verifier.confidence,
+                })
+              }
+              await onStep?.({
+                type: 'vision_verify', attempt, ok: true, changed: Boolean(ident.verify?.changed),
+                primarySelected, selectedCells: ident.selectedCells,
+                dropped, added, model: verifier.model, confidence: verifier.confidence,
+                rawText: verifier.rawText, usage: verifier.usage, elapsedMs: verifier.elapsedMs,
+              })
+            } else {
+              log.warn('nightwatch.vision_verify_unavailable', '二次复核不可用，保留首次识别', {
+                attempt, challengeId: gridState.challengeId, error: verifier?.error || '无结果',
+                status: verifier?.status || null, emptyCompletion: Boolean(verifier?.emptyCompletion),
+              })
+              await hudLine(`二次复核不可用（${verifier?.error || '无结果'}），按首次识别执行`, { level: 'warn' })
+              await onStep?.({ type: 'vision_verify', attempt, ok: false, error: verifier?.error || '无结果', status: verifier?.status || null })
+            }
+          }
+        } catch (verifyError) {
+          log.warn('nightwatch.vision_verify_error', `二次复核异常，保留首次识别：${String(verifyError?.message || verifyError)}`, { attempt })
+          await onStep?.({ type: 'vision_verify', attempt, ok: false, error: String(verifyError?.message || verifyError) })
+        }
       }
 
       // 配置类错误：重试没有意义，立刻停下并把话说清楚
@@ -753,12 +1025,30 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
           elapsedMs: ident?.elapsedMs || null,
           answer: ident?.answer || null,
           error: ident?.error || null,
+          status: ident?.status ?? null,
+          fallbackUsed: ident?.fallbackUsed ?? null,
+          attemptedModels: ident?.attemptedModels || [],
+          usage: ident?.usage || null,
+          emptyCompletion: Boolean(ident?.emptyCompletion),
+          rawText: ident?.rawText || null,
         })
       } catch {}
+      {
+        const typeTxt = ident?.type === 'grid' ? `九宫格${ident?.mode === 'drag' ? '拖拽' : '点选'}`
+          : ident?.type === 'slide' ? '滑块' : ident?.type === 'text' ? '文本题' : String(ident?.type || '未知类型')
+        const confTxt = Number.isFinite(ident?.confidence) ? `（置信度 ${ident.confidence.toFixed(2)}）` : ''
+        if (ident?.ok) {
+          const cellsTxt = Array.isArray(ident?.selectedCells) && ident.selectedCells.length
+            ? `，选中 [${ident.selectedCells.join(',')}]` : ''
+          await hudLine(`AI 识别成功：${typeTxt}${cellsTxt}${confTxt}`, { level: 'ok' })
+        } else if (ident) {
+          await hudLine(`AI 识别失败：${ident?.error || '未知原因'}`, { level: 'warn' })
+        }
+      }
 
       // 3) 视觉失败 → DOM 几何兜底
       let planSource = 'vision'
-      if (!ident?.ok) {
+      if (!ident?.ok && !gridState?.ok) {
         const geoRaw = await transport.evaluate(
           '(() => { try { return JSON.stringify(window.__NIGHTWATCH_PROBE__.findSliderGeometry()) } catch (e) { return "null" } })()',
         )
@@ -779,11 +1069,58 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
         }
       }
 
-      if (gridState?.ok && ident?.type !== 'grid') return { status: GUARD_RESULT.ERROR, code: 'answer_uncertain', error: '模型类型与九宫格元素不一致，停止操作' }
+      // DOM 已确认规则九宫格时，九宫格是事实来源：模型说“没有验证/不是九宫格”
+      // 不能反过来否定 DOM。若模型给了 9 格观察和选中格，按 grid 继续；
+      // 否则明确记成视觉失败并重试，不再报误导性的“模型类型不一致”。
+      if (gridState?.ok && ident?.ok && ident.type !== 'grid') {
+        const cells = Array.isArray(ident.cells) ? ident.cells : []
+        const selectedCells = Array.isArray(ident.selectedCells) ? ident.selectedCells : []
+        if (cells.length === 9 && selectedCells.length > 0) {
+          const originalType = ident.type
+          ident = {
+            ...ident,
+            type: 'grid',
+            mode: gridState.mode,
+            reason: `${ident.reason || ''}（DOM 已确认九宫格，按视觉 cells 继续）`,
+          }
+          planSource = 'dom+vision'
+          log.info('nightwatch.grid_authority', 'DOM 已确认九宫格，按视觉 cells 继续执行', {
+            attempt, originalType, selectedCells,
+          })
+        } else {
+          const message = `模型类型与九宫格元素不一致，且没有可用单元格：${ident.error || ident.type}`
+          log.warn('nightwatch.answer_uncertain', message, { attempt, type: ident.type })
+          await hudLine(`识别结果与页面不符（${ident.type}），刷新换题后重试`, { level: 'warn' })
+          await refreshChallenge('type_mismatch')
+          const st = budget.recordFailure()
+          if (st.exhausted) break
+          await sleep(st.delayMs)
+          continue
+        }
+      }
+      if (gridState?.ok && !ident?.ok) {
+        lastError = `视觉识别失败：${ident?.error || '未知错误'}`
+        log.warn('nightwatch.vision_failed', lastError, { attempt })
+        // 模型空响应不一定换题就好，但换一张更清晰的题能排除“题目本身太难”；
+        // 刷新失败也无妨，下一轮会继续用原题重试。
+        await refreshChallenge('vision_failed')
+      }
       let plan
       try { plan = buildPlan(ident, fresh || probe) }
       catch (error) {
         if (!(error instanceof GridActionError)) throw error
+        if (error.code === 'answer_uncertain') {
+          log.warn('nightwatch.answer_uncertain', error.message, {
+            attempt, confidence: ident?.confidence ?? null, selectedCells: ident?.selectedCells || [],
+          })
+          await hudLine(`AI 对答案把握不足（置信度 ${Number.isFinite(ident?.confidence) ? ident.confidence.toFixed(2) : '?'}），刷新换题重试`, { level: 'warn' })
+          await recordDiagnostics(attempt, 'answer_uncertain')
+          await refreshChallenge('answer_uncertain')
+          const st = budget.recordFailure()
+          if (st.exhausted) break
+          await sleep(st.delayMs)
+          continue
+        }
         return { status: GUARD_RESULT.ERROR, error: error.message, code: error.code }
       }
       if (plan?.kind === 'grid' && !gridState?.ok) {
@@ -800,6 +1137,24 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
 
       // 4) 执行
       try {
+        await onStep?.({
+          type: 'plan', attempt, planSource, kind: plan.kind,
+          selectedCells: plan.selectedCells || [], points: plan.points || [],
+          dropZone: plan.dropZone || null, submitTarget: plan.submitTarget || null,
+          mode: ident?.mode || null, visionType: ident?.type || null,
+          confidence: ident?.confidence ?? null, reason: ident?.reason || null,
+          answer: ident?.answer || null,
+        })
+        if (plan.kind === 'grid') {
+          await hudLine(`开始操作：${ident?.mode === 'drag' ? '拖拽' : '点选'}格子 [${(plan.selectedCells || []).join(',')}] → 提交`,
+            { state: '执行动作中', busy: true })
+        } else if (plan.kind === 'slide') {
+          await hudLine('开始操作：拖动滑块到缺口', { state: '执行动作中', busy: true })
+        } else if (plan.kind === 'click') {
+          await hudLine(`开始操作：点击坐标点选 ${plan.points?.length || 0} 处`, { state: '执行动作中', busy: true })
+        } else if (plan.kind === 'text') {
+          await hudLine('开始操作：输入文本答案', { state: '执行动作中', busy: true })
+        }
         if (plan.kind === 'grid') {
           plan.submission = await executeGridPlan({
             initial: gridState, selectedCells: plan.selectedCells,
@@ -812,11 +1167,21 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
             mouse: mouseEvent,
             domSubmit: (expected) => transport.evaluate(`window.__WISHBOX_GRID__.request('submit', ${JSON.stringify(expected)})`),
             isClear: async () => (await challengeStillPresent())?.present === false,
-            readResult: (challengeId) => transport.evaluate(`window.__WISHBOX_GRID__.request('result', ${JSON.stringify({ challengeId })})`),
+            readResult: (challengeId) => transport.evaluate(challengeId
+              ? `window.__WISHBOX_GRID__.request('result', ${JSON.stringify({ challengeId })})`
+              : "window.__WISHBOX_GRID__.request('result')"),
             armSubmission: (challengeId) => transport.evaluate(`window.__WISHBOX_GRID__.request('arm', ${JSON.stringify({ challengeId })})`),
             emit: async (detail) => {
               log.info(`nightwatch.${detail.stage}`, '九宫格状态回执', detail)
               if (detail.stage === 'submit_received') stats.clicks += 1
+              try {
+                const hudText = GRID_STAGE_HUD[detail.stage]?.(detail)
+                if (hudText) await hudLine(hudText, {
+                  level: ['submit_not_received', 'challenge_id_rebased'].includes(detail.stage) ? 'warn' : 'info',
+                  state: detail.stage === 'submit_received' ? '等待验证结果…' : null,
+                  busy: detail.stage !== 'submit_not_received',
+                })
+              } catch {}
               await onStep?.({ type: 'grid', attempt, ...detail })
               if (['selection_confirmed', 'submit_received', 'submit_not_received'].includes(detail.stage)) await recordDiagnostics(attempt, `${detail.stage}${detail.index ? '-' + detail.index : ''}`)
             },
@@ -848,14 +1213,20 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
         }
       } catch (e) {
         runSignal?.throwIfAborted()
-        if (plan.kind === 'grid' && e.code !== 'challenge_changed') {
+        if (plan.kind === 'grid' && !retryableGridCodes.has(e.code)) {
           log.warn('nightwatch.grid_blocked', e.message, { code: e.code, attempt })
+          await hudLine(`停止：${e.message}`, { level: 'error', state: '需人工', busy: false })
           await recordDiagnostics(attempt, 'blocked')
           await onStep?.({ type: 'grid', stage: 'blocked', attempt, code: e.code, error: e.message })
           return { status: GUARD_RESULT.ERROR, code: e.code, error: e.message }
         }
-        lastError = `动作执行失败：${String(e?.message || e)}`
-        log.warn('nightwatch.action_failed', lastError)
+        lastError = `动作执行失败（可重试 ${e.code || 'unknown'}）：${String(e?.message || e)}`
+        log.warn('nightwatch.action_retry', lastError, {
+          code: e.code || null, attempt, retryable: true,
+        })
+        await hudLine(`动作失败可重试（${e.code || 'unknown'}），稍后自动重试…`, { level: 'warn', state: '重试等待中', busy: true })
+        await recordDiagnostics(attempt, `retry-${e.code || 'unknown'}`)
+        await onStep?.({ type: 'grid', stage: 'retry', attempt, code: e.code || null, error: e.message })
         const st = budget.recordFailure()
         if (st.exhausted) break
         await sleep(st.delayMs)
@@ -882,6 +1253,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
         kind: plan.kind, attempt,
         stats: { events: stats.events, drags: stats.drags, slowestEventMs: stats.slowestEventMs },
       })
+      await hudLine('动作完成，正在复检页面…', { state: '复检中', busy: true })
       // 动作后立刻看一眼弹窗还在不在（不等 settle），这样日志能区分
       // "动作生效但复检太早" 与 "动作完全没生效"
       {
@@ -901,6 +1273,7 @@ export function createGuard({ session, getConfig, probeSource, logger = null, on
         windowMs: cfg?.verify?.passWindowMs ?? 8000,
         stableTicks: cfg?.verify?.passStableTicks ?? 3,
         challengeId: gridState?.challengeId || null,
+        onTick: async (tick) => { try { await onStep?.({ type: 'clear_tick', attempt, ...tick }) } catch {} },
       })
 
       if (cleared.passed) {

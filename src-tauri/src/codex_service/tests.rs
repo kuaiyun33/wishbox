@@ -190,6 +190,15 @@ fn stream_probe_and_capsule_scripts_are_valid() {
     assert_eq!(probe.usage.cached_tokens, 100);
     assert_eq!(probe.usage.output_tokens, 40);
     assert!(probe.first_response_ms().is_some());
+    assert!(probe.has_output());
+
+    // HTTP 200 空流：只有空的 delta，没有文本/推理/工具输出，usage 全 0。
+    let mut empty = StreamUsageProbe::new(Instant::now(), false);
+    empty.observe(b"data: {\"choices\":[{\"delta\":{}}]}\n\n");
+    empty.observe(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n");
+    empty.finish();
+    assert!(!empty.has_output());
+    assert_eq!(empty.usage.total_tokens, 0);
 
     let render_script = build_injection_script(&json!({ "action": "render", "fiveHourPercent": 88 }));
     assert!(render_script.contains("fiveHourPercent"));
@@ -1754,4 +1763,118 @@ fn proxy_failure_respects_request_payload_logging_flag() {
         Some("{\"model\":\"gpt-5.4\",\"input\":\"sensitive prompt\"}")
     );
     assert_eq!(enabled.response_payload.as_deref(), Some("没有可用的上游账号"));
+}
+
+#[test]
+fn affinity_account_retries_same_account_once_on_network_error() {
+    use super::gateway::should_retry_same_affinity_account_on_network_error;
+    assert!(should_retry_same_affinity_account_on_network_error(
+        "acc-1",
+        Some("acc-1"),
+        None,
+        false,
+        0,
+    ));
+    assert!(should_retry_same_affinity_account_on_network_error(
+        "acc-1",
+        None,
+        Some("acc-1"),
+        false,
+        0,
+    ));
+    // 已在原账号重试过一次后应允许故障转移到备用账号
+    assert!(!should_retry_same_affinity_account_on_network_error(
+        "acc-1",
+        Some("acc-1"),
+        None,
+        false,
+        1,
+    ));
+    // 非亲和账号或已切过其他账号时不触发原号优先重试
+    assert!(!should_retry_same_affinity_account_on_network_error(
+        "acc-2",
+        Some("acc-1"),
+        None,
+        false,
+        0,
+    ));
+    assert!(!should_retry_same_affinity_account_on_network_error(
+        "acc-1",
+        Some("acc-1"),
+        None,
+        true,
+        0,
+    ));
+}
+
+#[test]
+fn estimate_request_input_tokens_and_abort_hint_work() {
+    use super::gateway::{
+        ClientProtocol, ObservedResponseReader, estimate_request_input_tokens,
+    };
+    use super::routing::acquire_connection;
+
+    let huge_b64 = "A".repeat(400_000);
+    let body = format!(
+        r#"{{"model":"gpt-6.2-sol","input":[{{"type":"input_text","text":"{}"}},{{"type":"input_image","image_url":"data:image/png;base64,{}"}}]}}"#,
+        "hello world ".repeat(100),
+        huge_b64
+    );
+    let est = estimate_request_input_tokens(body.as_bytes()).expect("estimated tokens");
+    // 图片按 1,200 tokens 估算，不会被 400KB base64 拉到 80,000+
+    assert!(est >= 1_300 && est < 3_000, "unexpected estimate: {est}");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load col");
+    let api_key = col.api_keys[0].clone();
+    let acc_id = format!("test-abort-hint-{}", uuid::Uuid::new_v4().simple());
+    col.account_ids = vec![acc_id.clone()];
+    let profile = mock_quota_profile(&acc_id, "plus", Some(90), Some(90), false);
+    {
+        let mut r = ObservedResponseReader::new_for_test_with_estimated_input(
+            Box::new(std::io::Cursor::new(
+                b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n".to_vec(),
+            )),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key,
+            profile,
+            acquire_connection(&acc_id, false),
+            ClientProtocol::Responses,
+            "req_case_abort_hint".to_string(),
+            None,
+            Some(128_000),
+            200,
+            None,
+        );
+        let mut buf = [0u8; 16];
+        let _ = std::io::Read::read(&mut r, &mut buf);
+    }
+    let row = get_request_detail_in_dir(dir.path(), "req_case_abort_hint")
+        .expect("query")
+        .expect("row")
+        .log;
+    assert_eq!(row.error_category, "client_aborted");
+    assert!(row.error_message.contains("客户端提前断开连接，响应流未完成"));
+    assert!(row.error_message.contains("~128000"));
+}
+
+#[test]
+fn gpt6_default_pricing_matches_models_dev_seed() {
+    let list = default_model_pricing_presets();
+    let find = |id: &str| list.iter().find(|m| m.model_id == id).expect(id);
+    let astra = find("gpt-6-astra");
+    assert_eq!(astra.input_usd_per_million, 10.0);
+    assert_eq!(astra.output_usd_per_million, 50.0);
+    assert_eq!(astra.cached_input_usd_per_million, Some(1.0));
+    let sol = find("gpt-6.2-sol");
+    assert_eq!(sol.input_usd_per_million, 2.0);
+    assert_eq!(sol.output_usd_per_million, 10.0);
+    assert_eq!(sol.cached_input_usd_per_million, Some(0.10));
+    let astra62 = find("gpt-6.2-astra");
+    assert_eq!(astra62.input_usd_per_million, 8.0);
+    assert_eq!(astra62.cached_input_usd_per_million, Some(0.40));
+    let terra = find("gpt-6.1-terra");
+    assert_eq!(terra.input_usd_per_million, 1.0);
+    assert_eq!(terra.cached_input_usd_per_million, Some(0.05));
 }

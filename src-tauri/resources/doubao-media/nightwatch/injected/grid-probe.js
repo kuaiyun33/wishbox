@@ -150,7 +150,16 @@
     if (zones.length > 1) return { ok: false, reason: '投放区不唯一' }
     const zone = zones[0]?.closest('.drag-area') || zones[0] || null
     const text = (document.body.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean)
-    const prompt = text.filter((s) => !/^(提交|确认|确定|刷新|反馈|拖拽到这里|[\da-f]{16,})$/i.test(s)).slice(0, 4).join(' ').slice(0, 400)
+    const rawPrompt = text.filter((s) => !/^(提交|确认|确定|刷新|反馈|拖拽到这里|[\da-f]{16,})$/i.test(s)).slice(0, 4).join(' ').slice(0, 400)
+    // 题目指纹只应包含“题目本身”。豆包在每次选中后会把“已选数量”拼到题目末尾
+    // （例如“…并拖拽到下方 1”），如果把它算进指纹，选第 1 格就会让 challengeId 变化，
+    // 随后 guard 会误判为“题目已刷新”并放弃本轮。这里剔除所有动态计数/会话串。
+    const prompt = rawPrompt
+      .replace(/\b[0-9a-f]{16,}\b/gi, ' ')
+      .replace(/(下方|拖拽到这里)\s*\d{1,2}\s*$/, '$1')
+      .replace(/已选(?:择)?\s*\d+\s*(?:个|张)?/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
     let nextIdentity
     try { nextIdentity = JSON.stringify([prompt, grid.map((c) => imageIdentity(c.img))]) }
     catch { return { ok: false, reason: '无法读取题目图片指纹，不能确认是否换题' } }
@@ -181,6 +190,26 @@
 
   /** DOM 提交兜底只允许在题目与选中集合仍完全一致、按钮可点击时执行。 */
   function execute(request) {
+    // 兜底换题：答案不确定、题面看错或模型空响应时，点击站点自带的“刷新”。
+    // 这是站点自己的按钮，不绕过验证，只是换一张更容易识别的题。
+    if (request.op === 'refresh') {
+      const candidates = [...document.querySelectorAll('button,[role="button"],a,span,div')]
+        .map((el) => {
+          let rect
+          try { rect = el.getBoundingClientRect() } catch { return null }
+          const text = String(el.innerText || el.textContent || el.getAttribute?.('aria-label') || el.getAttribute?.('title') || '').replace(/\s+/g, ' ').trim()
+          return { el, text, rect }
+        })
+        .filter((item) => item && item.text && item.rect.width > 10 && item.rect.height > 10
+          && item.rect.width < 240 && item.rect.height < 80
+          && /^(刷新|换一张|换一题|刷新验证码|重新加载)$/.test(item.text))
+      const hit = candidates[0]
+      if (!hit) return { ok: false, reason: '未找到可见的刷新按钮' }
+      const target = hit.el.closest('button,[role="button"],a') || hit.el
+      const current = snapshot()
+      target.click()
+      return { ok: true, action: 'click', label: hit.text, challengeId: current?.challengeId || null }
+    }
     const state = snapshot()
     if (request.op === 'read') return state
     // 只从当前题目的九个可见图块生成编号图，避免整页截图缩小后难以辨认。
@@ -188,17 +217,22 @@
       if (!state.ok || state.challengeId !== request.challengeId) return { ok: false, reason: '题目已变化，取消图块采集' }
       const cells = gridImages()
       const sheet = document.createElement('canvas')
-      sheet.width = 720
-      sheet.height = 810
+      // 复核图默认放大到 300px/格，便于第二个模型看清室内器材、家具等小主体。
+      const tile = request.large ? 340 : 300
+      const gap = 20
+      const labelH = 34
+      sheet.width = tile * 3 + gap * 4
+      sheet.height = (tile + labelH) * 3 + gap * 4
       const context = sheet.getContext('2d')
       context.fillStyle = '#ffffff'
       context.fillRect(0, 0, sheet.width, sheet.height)
-      context.font = 'bold 20px sans-serif'
+      context.font = `bold ${request.large ? 26 : 20}px sans-serif`
       for (const [index, cell] of cells.entries()) {
-        const x = index % 3 * 240 + 10, y = Math.floor(index / 3) * 270
+        const x = (index % 3) * (tile + gap) + gap
+        const y = Math.floor(index / 3) * (tile + labelH + gap) + gap
         context.fillStyle = '#111111'
-        context.fillText(String(index + 1), x, y + 24)
-        context.drawImage(cell.img, x, y + 34, 220, 220)
+        context.fillText(String(index + 1), x, y + (request.large ? 26 : 22))
+        context.drawImage(cell.img, x, y + labelH, tile, tile)
       }
       return { ok: true, challengeId: state.challengeId, data: sheet.toDataURL('image/png').split(',')[1] }
     }

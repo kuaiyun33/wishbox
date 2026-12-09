@@ -1226,6 +1226,33 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: false, error: `测试失败：${String(e?.message || e)}` })
       }
     }
+    if (req.method === 'POST' && url.pathname === '/v1/nightwatch/mock-verify') {
+      // 模拟验证：往指定工位页面注入一个假的九宫格弹窗，完整演练
+      // "截图 → AI 识别 → 点选 → 提交 → 复检 → HUD" 整条链路。不碰真实账号状态。
+      let body = {}
+      try {
+        body = (await readJsonBody(req)) || {}
+      } catch (e) {
+        return sendJson(res, 400, { ok: false, error: `请求体不是合法 JSON：${String(e?.message || e)}` })
+      }
+      try {
+        const pool = loadAccountPool()
+        const accounts = Array.isArray(pool?.accounts) ? pool.accounts : []
+        let target = null
+        if (body.accountId) target = accounts.find((a) => a.id === body.accountId)
+        if (!target && body.cdpPort) target = accounts.find((a) => Number(a.cdpPort) === Number(body.cdpPort))
+        if (!target) target = accounts.find((a) => a.enabled !== false && Number(a.cdpPort) > 0)
+        if (!target) return sendJson(res, 200, { ok: false, error: '没有可用工位账号（先在工位里登录并启用账号）' })
+        const { runMockVerification } = await import('./nightwatch/mock_challenge.mjs')
+        const result = await runMockVerification({
+          cdpPort: Number(target.cdpPort), accountId: target.id,
+          log: (level, message, data) => console.log(`[mock-verify][${level}] ${message}`),
+        })
+        return sendJson(res, 200, { ok: Boolean(result?.passed), ...result })
+      } catch (e) {
+        return sendJson(res, 200, { ok: false, error: `模拟验证失败：${String(e?.message || e)}` })
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/v1/images/generations') {
       return await handleImageGeneration(req, res)
     }

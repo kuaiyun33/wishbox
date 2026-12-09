@@ -30,9 +30,13 @@ npm run tauri -- build --bundles app
 
 真实框选须在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中授权。若旧应用也在运行，先退出冲突应用或在截图偏好中修改快捷键。在线测试只发送仓库中的合成样图文字，不读取屏幕或剪贴板。浏览器预览不模拟系统权限。账号 UI 验证脚本使用独立 Chrome 配置和模拟 IPC，只加载本地构建，可用 `CHROME_BIN` 指定 Chrome 位置。审核范围与服务依赖的验证边界见 [验收记录](docs/acceptance.md)。
 
-### macOS 发布签名
+### macOS 快速打包与发布签名
 
-正式包沿用本机的 `ZiYong Local Signing` 证书，证书指纹固定在 `src-tauri/tauri.macos.conf.json`。打包前不要用 `APPLE_SIGNING_IDENTITY` 或临时签名覆盖此配置。若该证书不可用，停止发布，不覆盖已安装版本。安装前用 `codesign -d -r- <应用包>` 核对签名要求：Bundle ID 为 `app.wishbox.desktop`，且叶证书指纹与配置一致。
+完整打包、缓存复用、验签与安装到 `/Applications/随心百宝.app` 的标准流程见 [打包与安装规范](docs/packaging.md)（所有 AI Agent 打包前必读）。
+
+- **日常快速打包**：在仓库根目录直接运行 `npm run tauri -- build --bundles app`（已开启 Rust 增量并行编译、移除桌面端无用的 `staticlib`/`cdylib` 并开启 `vue-tsc` 增量检查，缓存预热后单次增量打包约 12～14 秒）。不要无故执行 `cargo clean`、更换 `CARGO_TARGET_DIR` 或拷贝到临时目录打包。
+- **极限压缩包（可选）**：仅对外分发需减少约 1 MB 体积时，追加 `-- --profile release-dist`（会执行 Fat LTO，耗时约 3～5 分钟）。
+- **固定签名要求**：正式包沿用本机的 `ZiYong Local Signing` 证书，证书指纹固定在 `src-tauri/tauri.macos.conf.json`。打包前不要用 `APPLE_SIGNING_IDENTITY` 或临时签名覆盖此配置。若该证书不可用，停止发布，不覆盖已安装版本。安装前用 `codesign --verify --deep --strict <应用包>` 与 `codesign -d -r- <应用包>` 核对签名要求：Bundle ID 为 `app.wishbox.desktop`，且叶证书指纹与配置一致。
 
 ## UI 组件来源
 

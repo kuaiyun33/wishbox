@@ -1528,6 +1528,12 @@ impl StreamUsageProbe {
         }
     }
 
+    /// 是否观测到任何有效输出增量（文本/推理/工具参数）。
+    /// 用于区分“上游真的产出了内容但没给 usage”和“HTTP 200 空流”。
+    pub(crate) fn has_output(&self) -> bool {
+        self.first_output_at.is_some()
+    }
+
     pub(crate) fn first_response_ms(&self) -> Option<u64> {
         self.first_response_at
             .map(|t| t.saturating_duration_since(self.started).as_millis() as u64)

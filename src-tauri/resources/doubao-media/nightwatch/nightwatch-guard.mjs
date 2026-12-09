@@ -45,7 +45,7 @@ function loadConfig() {
     ? {
         ai: liveAi,
         detection: { triggerScore: 3, cooldownMs: 3000, pollIntervalMs: 2000 },
-        retry: { maxAttemptsPerChallenge: 3, backoffBaseMs: 1500, backoffFactor: 2.0, backoffMaxMs: 20_000 },
+        retry: { maxAttemptsPerChallenge: 4, backoffBaseMs: 1500, backoffFactor: 2.0, backoffMaxMs: 20_000 },
         action: { settleAfterReleaseMs: 1200, maxTrajectorySteps: 32, preferTrustedInput: true },
         verify: { passWindowMs: 8000, passStableTicks: 3 },
       }

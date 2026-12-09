@@ -133,7 +133,7 @@ function updateBackoffPreview() {
   const base = Number($('backoffBaseMs').value) || 2000
   const factor = Number($('backoffFactor').value) || 2.2
   const max = Number($('backoffMaxMs').value) || 45000
-  const attempts = Number($('maxAttemptsPerChallenge').value) || 3
+  const attempts = Number($('maxAttemptsPerChallenge').value) || 4
   const lines = []
   for (let i = 1; i < attempts; i += 1) {
     const d = Math.round(Math.min(max, base * Math.pow(factor, i - 1)))

@@ -228,6 +228,7 @@ pub(crate) fn import_accounts_bundle(
 
     let mut restored = 0usize;
     let mut skipped_conversations = 0usize;
+    let mut skipped_cross_platform_config = false;
     for file in payload.files {
         if is_conversation_path(&file.path) && !restore_conversations {
             skipped_conversations += 1;
@@ -241,10 +242,43 @@ pub(crate) fn import_accounts_bundle(
         if sha != file.sha256 {
             return Err(format!("迁移包文件校验失败: {}", file.path));
         }
-        let out = target_codex_home.join(safe_relative_path(&file.path)?);
+        let rel = safe_relative_path(&file.path)?;
+        let out = target_codex_home.join(&rel);
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("无法创建导入目录 {}：{}", parent.display(), error))?;
+        }
+        let is_root_config = rel == Path::new("config.toml");
+        if is_root_config {
+            if let Ok(incoming_text) = std::str::from_utf8(&bytes)
+                && is_cross_platform_codex_config(incoming_text, cfg!(target_os = "windows"))
+            {
+                let sidecar = target_codex_home.join("config.toml.imported-cross-platform.backup");
+                if fs::write(&sidecar, &bytes).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600));
+                    }
+                }
+                skipped_cross_platform_config = true;
+                append_app_log(
+                    &app,
+                    "warn",
+                    &format!(
+                        "migration_import_skip_cross_platform_config saved_to={}",
+                        sidecar.display()
+                    ),
+                );
+                continue;
+            }
+            if out.exists() {
+                let backup_dir = target_codex_home.join(".account-switcher-backups");
+                let _ = fs::create_dir_all(&backup_dir);
+                let stamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+                let backup_path = backup_dir.join(format!("config-before-import-{stamp}.toml"));
+                let _ = fs::copy(&out, &backup_path);
+            }
         }
         fs::write(&out, bytes)
             .map_err(|error| format!("无法写入导入文件 {}：{}", out.display(), error))?;
@@ -277,26 +311,82 @@ pub(crate) fn import_accounts_bundle(
             ),
         );
     }
+    if skipped_cross_platform_config {
+        push_event(
+            &mut store,
+            "warn",
+            "检测到迁移包中的 config.toml 来自其他操作系统，已跳过覆盖本机配置并另存为 config.toml.imported-cross-platform.backup",
+        );
+    }
     save_store(&app, &store)?;
     append_app_log(
         &app,
         "info",
         &format!(
-            "migration_import_complete imported_profiles={} skipped_expired={} restored_files={} after={}",
+            "migration_import_complete imported_profiles={} skipped_expired={} restored_files={} skipped_cross_platform_config={} after={}",
             imported,
             skipped_expired_profiles,
             restored,
+            skipped_cross_platform_config,
             store_snapshot_summary(&store)
         ),
     );
+
+    let message = if skipped_cross_platform_config {
+        "迁移包已导入（已跳过跨平台 config.toml 覆盖并保留备份）；选择账号后可写入当前机器的 auth.json"
+            .to_string()
+    } else {
+        "迁移包已导入；选择账号后可写入当前机器的 auth.json".to_string()
+    };
 
     Ok(ImportResult {
         imported_profiles: imported,
         restored_files: restored,
         skipped_conversation_files: skipped_conversations,
         skipped_expired_profiles,
-        message: "迁移包已导入；选择账号后可写入当前机器的 auth.json".to_string(),
+        message,
     })
+}
+
+/// 检测待导入的 `config.toml` 是否明显来自另一操作系统，避免跨平台导入污染本机路径与 MCP 配置。
+pub(crate) fn is_cross_platform_codex_config(raw: &str, target_is_windows: bool) -> bool {
+    if target_is_windows {
+        let lower_hits = [
+            "\"/Users/",
+            "'/Users/",
+            "\"/Applications/",
+            "'/Applications/",
+            "\"/Volumes/",
+            "'/Volumes/",
+            "\"/Library/",
+            "'/Library/",
+        ];
+        return lower_hits.iter().any(|needle| raw.contains(needle));
+    }
+    if raw.lines().any(|line| line.trim() == "[windows]")
+        || raw.contains("\\\\?\\")
+        || raw.contains("\\\\.\\pipe\\")
+        || raw.contains(".exe\"")
+        || raw.contains(".exe'")
+    {
+        return true;
+    }
+    // 匹配常见 Windows 盘符路径（例如 'C:\...'、"C:\\..."、[projects.'H:\...']、'C:/...'）
+    let bytes = raw.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if bytes[i] == b':' && bytes[i - 1].is_ascii_alphabetic() {
+            let prev_is_delim = i == 1
+                || matches!(
+                    bytes[i - 2],
+                    b'"' | b'\'' | b' ' | b'\t' | b'=' | b'[' | b',' | b';'
+                );
+            let next_is_sep = bytes[i + 1] == b'\\' || bytes[i + 1] == b'/';
+            if prev_is_delim && next_is_sep {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn collect_bundle_files(

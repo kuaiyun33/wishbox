@@ -56,6 +56,7 @@ export function buildVisionPrompt({ typeHint = '', viewport = null, extra = '' }
     '     - 固定编号：第一行 1,2,3；第二行 4,5,6；第三行 7,8,9。只编号原始九格，不把下方投放区缩略图或蓝框当作额外图片。',
     '     - 逐格独立检查九张图，先识别主体及关键特征，再判断是否满足完整题意；相似图片也要逐一核对，不能从一格推断其它格。',
     '     - 注意相似外形与局部裁切、物品本身与背景、用途与摆放场景的区别。背景里出现相关物体不等于主体符合条件；不要把模糊形状补成想象中的物品。',
+    '     - label 必须写你实际看清的主体，不能根据题面反推。室内健身器材、家具、车辆等不要误写成鸟/动物/植物；主体不确定时 match 用 null，绝不为了凑答案猜成题目类别。',
     '     - 蓝框、叉号、已拖入或当前选中只表示操作状态，不是正确答案提示。不要照抄上一次答案，换题必须重新查看。',
     '     - 输出 cells 数组恰好九项，依次包含 index、label（简短可见物体名称）、match（true/false/null）；看不清或语义有歧义时用 null 并降低 confidence。',
     '     - 最后复核 selectedCells 恰好等于 cells 中 match=true 的编号，不能遗漏或额外选择；无需输出长篇推理，只保留可核对的观察。',
@@ -502,14 +503,50 @@ export function createVisionClient({ getConfig, logger = null, fetchImpl = null,
         maxTokens,
         protocol,
       })
+      logger?.debug?.('vision.model_request', `请求视觉模型 ${modelId}`, {
+        model: modelId, protocol, promptChars: prompt.length,
+        imageBytesApprox: Math.round(String(imageDataUrl || '').length * 0.75),
+        maxTokens, timeoutMs,
+      })
       const res = await call(body, { model: modelId, signal, timeoutMs })
+      logger?.debug?.('vision.model_response', `视觉模型 ${modelId} 返回`, {
+        model: modelId, status: res.status, elapsedMs: res.elapsedMs,
+        usage: res.json?.usage || null, error: res.error || null,
+      })
       if (res.ok) {
-        return {
+        const content = extractContent(res.json, protocol)
+        if (content.trim()) {
+          return {
+            ...res,
+            content,
+            model: modelId,
+            fallbackUsed: i > 0,
+            attemptedModels: attempted,
+          }
+        }
+        // HTTP 200 + 空内容不是成功：上游过载/空流时网关仍会回 200。
+        // 继续尝试备用模型；全部为空时返回 ok:false，绝不能把空串交给上层当答案。
+        logger?.warn(
+          'vision.empty_completion',
+          `模型 ${modelId} 返回 HTTP ${res.status} 但内容为空，尝试下一个模型`,
+          {
+            status: res.status, elapsedMs: res.elapsedMs,
+            usage: res.json?.usage || null, attemptedModels: attempted,
+            contentLength: content.length, responseHead: String(res.text || '').slice(0, 200),
+          },
+        )
+        lastRes = {
           ...res,
+          ok: false,
+          content: '',
+          emptyCompletion: true,
+          error: `上游返回空响应（模型 ${modelId}，HTTP ${res.status}，无文本内容）`,
           model: modelId,
           fallbackUsed: i > 0,
           attemptedModels: attempted,
         }
+        if (signal?.aborted) break
+        continue
       }
       lastRes = {
         ...res,
@@ -558,11 +595,19 @@ export function createVisionClient({ getConfig, logger = null, fetchImpl = null,
         signal,
       })
       if (!res.ok) {
-        logger?.warn('vision.response', '视觉模型调用失败', { status: res.status, elapsedMs: res.elapsedMs, error: res.error, attemptedModels: res.attemptedModels }, ctx)
-        return { ok: false, type: 'unknown', error: res.error, status: res.status, elapsedMs: res.elapsedMs, attemptedModels: res.attemptedModels }
+        logger?.warn('vision.response', '视觉模型调用失败', {
+          status: res.status, elapsedMs: res.elapsedMs, error: res.error,
+          attemptedModels: res.attemptedModels, fallbackUsed: res.fallbackUsed,
+          emptyCompletion: Boolean(res.emptyCompletion), usage: res.json?.usage || null,
+        }, ctx)
+        return {
+          ok: false, type: 'unknown', error: res.error, status: res.status,
+          elapsedMs: res.elapsedMs, attemptedModels: res.attemptedModels,
+          fallbackUsed: res.fallbackUsed, emptyCompletion: Boolean(res.emptyCompletion),
+        }
       }
 
-      const content = extractContent(res.json, protocol)
+      const content = res.content ?? extractContent(res.json, protocol)
       const parsed = parseJsonLoose(content)
       if (!parsed) {
         logger?.warn('vision.parse_fail', '模型返回无法解析为 JSON', { model: res.model, elapsedMs: res.elapsedMs, head: content.slice(0, 300) }, ctx)
@@ -580,8 +625,11 @@ export function createVisionClient({ getConfig, logger = null, fetchImpl = null,
       result.elapsedMs = res.elapsedMs
       result.model = res.model
       result.fallbackUsed = res.fallbackUsed
+      result.attemptedModels = res.attemptedModels || []
+      result.status = res.status
       result.usage = res.json?.usage || null
-      logger[result.ok ? 'info' : 'warn'](
+      result.rawText = content.slice(0, 4000)
+      logger?.[result.ok ? 'info' : 'warn'](
         'vision.response',
         result.ok ? `识别完成：${result.type}（${res.model}）` : `识别结果不可用：${result.error}`,
         {
@@ -596,6 +644,70 @@ export function createVisionClient({ getConfig, logger = null, fetchImpl = null,
         },
         ctx,
       )
+      return result
+    },
+
+    /**
+     * 二次复核九宫格：用另一个模型只看放大后的九格图，专门核对已选/漏选。
+     * 这是独立于首次识别的冗余层；复核失败不阻断主流程。
+     */
+    async verifyGrid({ imageDataUrl, question = '', selectedCells = [], models = [], signal = null, ctx = {}, timeoutMs = 20_000 } = {}) {
+      const config = getConfig()
+      const protocol = normalizeProtocol(config.ai.protocol)
+      if (!imageDataUrl) return { ok: false, error: '缺少复核图' }
+      const chain = Array.isArray(models) && models.length ? models : resolveModelChain(config.ai)
+      if (!chain.length) return { ok: false, error: '没有可用的复核模型' }
+      const selected = (Array.isArray(selectedCells) ? selectedCells : []).filter((n) => Number.isInteger(n) && n >= 1 && n <= 9)
+      const prompt = [
+        '你是验证码复核员。只根据附图做独立核对，不要相信任何既有答案。',
+        `题目：${question || '（题面未提供）'}`,
+        `首次识别选择的编号：${selected.length ? selected.join(',') : '无'}。`,
+        '请逐格重新观察附图（每格上方有 1~9 编号）：',
+        '1) 对首次选择中的每一格，写出你实际看到的主体 label，并判断是否真的符合题目 match；',
+        '2) 再扫一遍未选格，凡明显符合题目但被漏掉的，写入 missed；',
+        '3) 不要因为题面类别去猜图；看不清就 match=null，不能把室内器材/家具/车辆猜成动物或植物。',
+        '只输出 JSON，不要 markdown：',
+        '{"cells":[{"index":3,"label":"花","match":true}],"missed":[6],"confidence":0.0}',
+      ].join('\n')
+      const res = await callModelChain({
+        models: chain,
+        prompt,
+        imageDataUrl,
+        temperature: 0,
+        maxTokens: 500,
+        signal,
+        timeoutMs,
+      })
+      if (!res.ok) {
+        logger?.warn('vision.verify_failed', '九宫格复核调用失败', {
+          status: res.status, elapsedMs: res.elapsedMs, error: res.error,
+          emptyCompletion: Boolean(res.emptyCompletion), attemptedModels: res.attemptedModels,
+        }, ctx)
+        return { ok: false, error: res.error, status: res.status, emptyCompletion: Boolean(res.emptyCompletion), attemptedModels: res.attemptedModels }
+      }
+      const content = res.content ?? extractContent(res.json, protocol)
+      const parsed = parseJsonLoose(content)
+      if (!parsed || !Array.isArray(parsed.cells)) {
+        logger?.warn('vision.verify_parse_fail', '九宫格复核返回无法解析', { model: res.model, head: content.slice(0, 300) }, ctx)
+        return { ok: false, error: '复核返回不是 JSON', rawText: content.slice(0, 1000), model: res.model }
+      }
+      const cells = parsed.cells
+        .map((item) => ({
+          index: Number(item?.index),
+          label: typeof item?.label === 'string' ? item.label.slice(0, 40) : null,
+          match: typeof item?.match === 'boolean' ? item.match : null,
+        }))
+        .filter((item) => Number.isInteger(item.index) && item.index >= 1 && item.index <= 9)
+      const missed = (Array.isArray(parsed.missed) ? parsed.missed : [])
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= 9 && !selected.includes(n))
+      const confidence = Number.isFinite(Number(parsed.confidence)) ? Math.max(0, Math.min(1, Number(parsed.confidence))) : null
+      const result = {
+        ok: cells.length > 0, cells, missed, confidence,
+        model: res.model, status: res.status, elapsedMs: res.elapsedMs,
+        usage: res.json?.usage || null, rawText: content.slice(0, 2000),
+      }
+      logger?.info('vision.verify_result', '九宫格二次复核完成', result, ctx)
       return result
     },
 
@@ -630,9 +742,9 @@ export function createVisionClient({ getConfig, logger = null, fetchImpl = null,
         signal,
         timeoutMs: Math.min(config.ai.timeoutMs || 60_000, 30_000),
       })
-      const content = res.ok ? extractContent(res.json, protocol) : ''
+      const content = res.ok ? (res.content ?? extractContent(res.json, protocol)).trim() : ''
       const verdict = {
-        ok: Boolean(res.ok),
+        ok: Boolean(res.ok && content),
         status: res.status,
         elapsedMs: now() - started,
         model: res.model || targetModels[0],
@@ -641,7 +753,7 @@ export function createVisionClient({ getConfig, logger = null, fetchImpl = null,
         fallbackUsed: Boolean(res.fallbackUsed),
         attemptedModels: res.attemptedModels || targetModels,
         reply: content.slice(0, 120),
-        error: res.ok ? null : res.error,
+        error: res.ok ? (content ? null : '上游返回空响应') : res.error,
       }
       logger?.[res.ok ? 'info' : 'warn'](
         'connection.test',

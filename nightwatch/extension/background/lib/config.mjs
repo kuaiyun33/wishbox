@@ -40,7 +40,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   },
   /** 有界重试 */
   retry: {
-    maxAttemptsPerChallenge: 3,
+    maxAttemptsPerChallenge: 4,
     /** 指数退避基数（毫秒） */
     backoffBaseMs: 2_000,
     backoffFactor: 2.2,

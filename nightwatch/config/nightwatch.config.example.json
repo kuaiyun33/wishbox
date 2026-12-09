@@ -29,7 +29,7 @@
     "passStableTicks": 3
   },
   "retry": {
-    "maxAttemptsPerChallenge": 3,
+    "maxAttemptsPerChallenge": 4,
     "maxConsecutiveTaskFailures": 5,
     "backoffBaseMs": 2000,
     "backoffFactor": 2.2,

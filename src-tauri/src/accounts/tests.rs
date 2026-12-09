@@ -2219,4 +2219,31 @@ command = "demo-server"
         .unwrap();
         assert_eq!(missing.settings.auto_probe_interval_secs, 300);
     }
+
+    #[test]
+    fn cross_platform_codex_config_detection_works() {
+        let win_cfg = r#"
+model = "gpt-6.2-sol"
+[windows]
+sandbox = "elevated"
+[projects.'H:\taptap\TapGarden']
+trust_level = "trusted"
+"#;
+        let mac_cfg = r#"
+model = "gpt-6.2-sol"
+base_url = "http://127.0.0.1:1455/v1"
+source = "https://github.com/xiaoyinge/codex-purge.git"
+trusted_hash = "sha256:59a36501523d6a8b"
+[projects."/Users/admin/Desktop/cloud-en"]
+trust_level = "trusted"
+"#;
+        assert!(is_cross_platform_codex_config(win_cfg, false));
+        assert!(!is_cross_platform_codex_config(win_cfg, true));
+        assert!(!is_cross_platform_codex_config(mac_cfg, false));
+        assert!(is_cross_platform_codex_config(mac_cfg, true));
+        assert!(is_cross_platform_codex_config(
+            "command = 'C:\\Program Files\\nodejs\\node.exe'",
+            false
+        ));
+    }
 }

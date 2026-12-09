@@ -9,8 +9,11 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createGuard, GUARD_RESULT } from './guard.mjs'
+import { finishPageHud } from './page_hud.mjs'
+import { captureChallengeShot } from './lib/screenshot.mjs'
 import { readLiveAiConfig } from './settings.mjs'
 import { recordAccountFailure as defaultRecordFailure } from '../doubao_account_pool.mjs'
 import { getEnv, getDataDir } from '../env_loader.mjs'
@@ -143,6 +146,62 @@ function probeSource() {
   return cachedProbeSource
 }
 
+/** 只保留日志分析需要的字段；任何密钥、Cookie、验证 token 都不落盘。 */
+function sha256(text) {
+  return crypto.createHash('sha256').update(text).digest('hex')
+}
+
+function redactUrl(value) {
+  try {
+    const url = new URL(String(value))
+    return `${url.protocol}//${url.host}${url.pathname}`
+  } catch {
+    return String(value || '').slice(0, 200)
+  }
+}
+
+function safeDeep(value, depth = 0) {
+  if (value == null || depth > 4) return value
+  if (typeof value === 'string') return value.length > 4000 ? `${value.slice(0, 4000)}…` : value
+  if (typeof value === 'number' || typeof value === 'boolean') return value
+  if (Array.isArray(value)) return value.slice(0, 80).map((item) => safeDeep(item, depth + 1))
+  if (typeof value === 'object') {
+    const out = {}
+    for (const [key, item] of Object.entries(value)) {
+      // 只脱敏“字符串型密钥”。不要把 maxTokens / total_tokens 这类
+      // 纯计数也当成密钥，否则最需要分析的用量字段会消失。
+      const secretKey = /api.?key|secret|token|cookie|authorization|verify_data/i.test(key)
+      if (secretKey && typeof item === 'string') {
+        out[key] = item ? '<redacted>' : item
+      } else {
+        out[key] = safeDeep(item, depth + 1)
+      }
+    }
+    return out
+  }
+  return String(value)
+}
+
+function configSnapshot(config) {
+  const ai = config?.ai || {}
+  return safeDeep({
+    ai: {
+      baseUrl: redactUrl(ai.baseUrl),
+      model: ai.model || '',
+      fallbackModels: ai.fallbackModels || [],
+      protocol: ai.protocol || '',
+      temperature: ai.temperature,
+      maxTokens: ai.maxTokens,
+      timeoutMs: ai.timeoutMs,
+      hasApiKey: Boolean(ai.apiKey),
+    },
+    detection: config?.detection,
+    retry: config?.retry,
+    action: config?.action,
+    verify: config?.verify,
+  })
+}
+
 let cachedConfig = null
 function loadConfig() {
   // 注意：getEnv 的优先级是 **数据目录 .env.local 优先于 process.env**
@@ -153,7 +212,7 @@ function loadConfig() {
     return {
       ai: liveAi,
       detection: { triggerScore: 3, cooldownMs: 3000, pollIntervalMs: 2000 },
-      retry: { maxAttemptsPerChallenge: 3, backoffBaseMs: 1500, backoffFactor: 2.0, backoffMaxMs: 20_000 },
+      retry: { maxAttemptsPerChallenge: 4, backoffBaseMs: 1500, backoffFactor: 2.0, backoffMaxMs: 20_000 },
       action: { settleAfterReleaseMs: 1200, maxTrajectorySteps: 32, preferTrustedInput: true },
       verify: { passWindowMs: 8000, passStableTicks: 3 },
     }
@@ -248,7 +307,18 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
   backgroundRunning.add(accountId)
   // 每次验证建一个证据包目录：trace.json + 各阶段截图 + result.json
   const trace = createTrace({ accountId, cdpPort, trigger })
+  const probe = probeSource()
+  const gridProbePath = path.join(__dirname, 'injected', 'grid-probe.js')
+  const gridProbe = fs.existsSync(gridProbePath) ? fs.readFileSync(gridProbePath, 'utf8') : ''
+  const bootAt = Date.now()
   trace.add('background_start', { cdpPort, trigger, dir: trace.dir })
+  trace.add('run_start', {
+    accountId, cdpPort, trigger,
+    node: process.version, pid: process.pid, platform: process.platform, arch: process.arch,
+    probe: { bytes: Buffer.byteLength(probe), sha256: sha256(probe) },
+    gridProbe: { bytes: Buffer.byteLength(gridProbe), sha256: sha256(gridProbe) },
+    config: configSnapshot(loadConfig()),
+  })
 
   ;(async () => {
     let br = null
@@ -257,6 +327,31 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
       br = new DoubaoBridge({ port: cdpPort, autoLaunch: false })
       const connected = await withTimeout(br.connect(), 20_000, null)
       if (!connected && !br.session) throw new Error('后台连接工位失败')
+      trace.add('bridge_connected', { elapsedMs: Date.now() - bootAt, connected: Boolean(connected) })
+      try {
+        const raw = await br.session.send('Runtime.evaluate', {
+          expression: `JSON.stringify({
+            url: location.href.split('?')[0],
+            title: document.title,
+            viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio },
+            iframes: [...document.querySelectorAll('iframe')].map((f) => ({
+              src: String(f.src || '').split('?')[0],
+              width: f.offsetWidth, height: f.offsetHeight,
+              visible: Boolean(f.offsetWidth && f.offsetHeight),
+            })),
+          })`,
+          returnByValue: true,
+        })
+        const value = raw?.result?.value ?? raw?.value ?? null
+        trace.add('page_snapshot', value ? JSON.parse(value) : { ok: false, reason: 'empty' })
+      } catch (error) {
+        trace.add('page_snapshot_failed', { error: String(error?.message || error).slice(0, 300) })
+      }
+
+      const traceLog = (level, event, message, data) => {
+        trace.add('log', { level, event, message, data: safeDeep(data) })
+        try { log?.(level, `[nightwatch] ${event} ${message}`, data) } catch {}
+      }
 
       const guard = createGuard({
         session: br.session,
@@ -280,6 +375,10 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
               pointsCount: (step.points || []).length, points: step.points,
               answer: step.answer, selectedCells: step.selectedCells, cells: step.cells,
               model: step.model, elapsedMs: step.elapsedMs, error: step.error,
+              status: step.status, fallbackUsed: step.fallbackUsed,
+              attemptedModels: step.attemptedModels, usage: step.usage,
+              emptyCompletion: step.emptyCompletion,
+              rawText: safeDeep(step.rawText),
             })
           } else if (step.type === 'grid') {
             trace.add('grid_step', step)
@@ -290,19 +389,37 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
               dropZone: step.dropZone, submitTarget: step.submitTarget,
               stats: step.stats, selectedCells: step.selectedCells, submission: step.submission,
             })
+          } else if (step.type === 'challenge') {
+            trace.add('challenge_snapshot', step)
+          } else if (step.type === 'plan') {
+            trace.add('action_plan', step)
+          } else if (step.type === 'clear_tick') {
+            trace.add('clear_tick', step)
+          } else if (step.type === 'vision_retry') {
+            trace.add('vision_retry', step)
+          } else if (step.type === 'vision_verify') {
+            trace.add('vision_verify', step)
+          } else if (step.type === 'challenge_stale') {
+            trace.add('challenge_stale', step)
+          } else if (step.type === 'challenge_refresh') {
+            trace.add('challenge_refresh', step)
+          } else if (step.type === 'attempt_start') {
+            trace.add('attempt_start', step)
+          } else {
+            trace.add('step', step)
           }
         },
         logger: {
-          info: (e, m, d) => log?.('info', `[nightwatch] ${e} ${m}`, d),
-          warn: (e, m, d) => log?.('warn', `[nightwatch] ${e} ${m}`, d),
-          error: (e, m, d) => log?.('error', `[nightwatch] ${e} ${m}`, d),
-          debug: () => {},
+          info: (e, m, d) => traceLog('info', e, m, d),
+          warn: (e, m, d) => traceLog('warn', e, m, d),
+          error: (e, m, d) => traceLog('error', e, m, d),
+          debug: (e, m, d) => traceLog('debug', e, m, d),
         },
       })
 
       // 总时限：即便内部有界重试，也不允许无限期占着工位
       const controller = new AbortController()
-      const deadline = setTimeout(() => controller.abort(new Error('后台处理超时')), 150_000)
+      const deadline = setTimeout(() => controller.abort(new Error('后台处理超时')), 240_000)
       let result
       try {
         result = await guard.handleOnce({ force: true, signal: controller.signal })
@@ -314,16 +431,37 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
       const passed =
         (result?.status === GUARD_RESULT.PASSED || result?.status === GUARD_RESULT.PASSED_BY_DOM)
         && result?.receipt?.status === 'success' && result?.receipt?.source === 'provider_message'
-      trace.add('background_result', { status: result?.status, code: result?.code || null, passed, receipt: result?.receipt || null, error: result?.error || null })
+      trace.add('background_result', {
+        status: result?.status, code: result?.code || null, passed,
+        receipt: result?.receipt || null, error: result?.error || null,
+        attempts: result?.attempts ?? null, plan: result?.plan || null,
+        elapsedMs: Date.now() - bootAt,
+      })
       // 收尾时再抓一张，便于对比"动作前后画面差异"
       try {
-        const finalShot = await br.session.send('Page.captureScreenshot', { format: 'png' })
+        const finalShot = await captureChallengeShot(br.session)
         const f = trace.saveShot('final', finalShot?.data)
-        trace.add('final_screenshot_saved', { file: f })
+        trace.add('final_screenshot_saved', { file: f, bytes: Math.round((finalShot?.data?.length || 0) * 0.75), crop: finalShot?.crop || null })
       } catch (e) {
         trace.add('final_screenshot_failed', { error: String(e?.message || e).slice(0, 160) })
       }
-      trace.finish({ status: result?.status, code: result?.code || null, passed, receipt: result?.receipt || null, error: result?.error || null, dir: trace.dir })
+      try {
+        const raw = await br.session.send('Runtime.evaluate', {
+          expression: `JSON.stringify({
+            url: location.href.split('?')[0],
+            title: document.title,
+            viewport: { width: innerWidth, height: innerHeight },
+            iframes: [...document.querySelectorAll('iframe')].map((f) => String(f.src || '').split('?')[0]),
+          })`,
+          returnByValue: true,
+        })
+        const value = raw?.result?.value ?? raw?.value ?? null
+        trace.add('final_page_snapshot', value ? JSON.parse(value) : { ok: false, reason: 'empty' })
+      } catch (e) {
+        trace.add('final_page_snapshot_failed', { error: String(e?.message || e).slice(0, 200) })
+      }
+      trace.add('run_end', { elapsedMs: Date.now() - bootAt, status: result?.status || 'unknown', passed })
+      trace.finish({ status: result?.status, code: result?.code || null, passed, receipt: result?.receipt || null, error: result?.error || null, dir: trace.dir, elapsedMs: Date.now() - bootAt })
 
       if (passed) {
         // 自动通过成功 → 解除 needs_verify / autoPaused，让账号立刻回到可用池
@@ -335,15 +473,24 @@ export function startBackgroundAutoPass({ accountId, cdpPort, log = null, trigge
         } catch (e) {
           logEvent('account_restore_failed', { accountId, error: String(e?.message || e) })
         }
+        try { await finishPageHud(br.session, true, `，第 ${result?.attempts ?? '?'} 次尝试通过`) } catch {}
       } else {
         logEvent('manual_verification_required', {
           accountId, reason: result?.status || 'unknown_result', retryScheduled: false,
         })
         log?.('warn', `[nightwatch] 账号 ${accountId} 后台自动通过未成功（${result?.status}），保持暂停`)
+        try {
+          const detail = `${result?.status || '未知状态'}${result?.error ? '：' + String(result.error).slice(0, 80) : ''}`
+          await finishPageHud(br.session, false, `（${detail}），请人工处理验证`)
+        } catch {}
       }
     } catch (e) {
-      trace.add('background_error', { error: String(e?.message || e).slice(0, 300) })
-      trace.finish({ status: 'error', passed: false, error: String(e?.message || e).slice(0, 300) })
+      trace.add('background_error', {
+        error: String(e?.message || e).slice(0, 300),
+        stack: String(e?.stack || '').slice(0, 4000),
+        elapsedMs: Date.now() - bootAt,
+      })
+      trace.finish({ status: 'error', passed: false, error: String(e?.message || e).slice(0, 300), dir: trace.dir })
       logEvent('manual_verification_required', { accountId, reason: 'background_error', retryScheduled: false })
     } finally {
       try {

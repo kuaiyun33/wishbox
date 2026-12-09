@@ -10,8 +10,9 @@ edition = "2024"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+# 仅构建 macOS 桌面端，无需移动端 FFI 用的 staticlib / cdylib
 name = "wishbox_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -53,11 +54,31 @@ tauri-plugin-notification = "=2.3.3"
 objc2-vision = "0.3.2"
 
 [profile.release]
+# 主包开启增量并行编译并关闭跨 crate Fat LTO，避免单核重编全量依赖；
+# 保留 -O2 生产优化、abort 与 strip，不改变运行语义。
+opt-level = 2
+lto = "off"
+incremental = true
+panic = "abort"
+strip = true
+
+# 第三方依赖只编译一次并长期缓存，保持最高优化级别
+[profile.release.package."*"]
+opt-level = 3
+codegen-units = 16
+
+# 加速过程宏（tauri::generate_handler!、serde_derive、嵌入资源 brotli 压缩）
+[profile.release.build-override]
+opt-level = 2
+codegen-units = 16
+
+# 如需对外发布极致最小体积包，可显式使用 `-- --profile release-dist`
+[profile.release-dist]
+inherits = "release"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
-strip = true
+incremental = false
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-global-shortcut = "2.4.1"
