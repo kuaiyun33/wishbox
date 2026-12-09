@@ -1360,6 +1360,7 @@ pub(crate) struct StreamUsageProbe {
     skipping_oversized_line: bool,
     pub(crate) usage: ObservedUsage,
     pub(crate) error: Option<String>,
+    pub(crate) error_payload: Option<Vec<u8>>,
     pub(crate) observed_turn_states: Vec<String>,
     pub(crate) capture_payload: bool,
     pub(crate) payload_buf: Vec<u8>,
@@ -1376,6 +1377,7 @@ impl StreamUsageProbe {
             skipping_oversized_line: false,
             usage: ObservedUsage::default(),
             error: None,
+            error_payload: None,
             observed_turn_states: Vec::new(),
             capture_payload,
             payload_buf: Vec::new(),
@@ -1525,6 +1527,12 @@ impl StreamUsageProbe {
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .or_else(|| Some("上游响应流返回错误事件".to_string()));
+            let err_val = val
+                .pointer("/error")
+                .filter(|v| v.is_object())
+                .or_else(|| val.pointer("/response/error").filter(|v| v.is_object()))
+                .or_else(|| (event_type == "error").then_some(val));
+            self.error_payload = err_val.and_then(|v| serde_json::to_vec(v).ok());
         }
     }
 

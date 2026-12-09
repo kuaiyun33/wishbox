@@ -1878,3 +1878,229 @@ fn gpt6_default_pricing_matches_models_dev_seed() {
     assert_eq!(terra.input_usd_per_million, 1.0);
     assert_eq!(terra.cached_input_usd_per_million, Some(0.05));
 }
+
+#[test]
+fn classify_stream_error_failure_handles_overload_rate_limit_quota_and_client_errors() {
+    use super::gateway::{classify_stream_error_failure, classify_upstream_failure_cooldown};
+
+    let now = 1_796_820_905_000_i64;
+    let overloaded_body = br#"{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}"#;
+    let raw_opts = classify_upstream_failure_cooldown(429, None, overloaded_body, now);
+    assert!(raw_opts.transient_rate_limit);
+    assert!(!raw_opts.confirmed_quota);
+
+    let (status, category, opts) =
+        classify_stream_error_failure(Some(overloaded_body), "", now).expect("overloaded");
+    assert_eq!(status, 503);
+    assert_eq!(category, "upstream_overloaded");
+    assert!(opts.transient_rate_limit);
+
+    let (cap_status, cap_category, _) = classify_stream_error_failure(
+        None,
+        "Selected model is at capacity. Please try a different model.",
+        now,
+    )
+    .expect("at capacity");
+    assert_eq!(cap_status, 503);
+    assert_eq!(cap_category, "upstream_overloaded");
+
+    let rl_body = br#"{"code":"rate_limit_exceeded","message":"Too many requests","resets_in_seconds":12}"#;
+    let (rl_status, rl_category, rl_opts) =
+        classify_stream_error_failure(Some(rl_body), "Too many requests", now).expect("rate limit");
+    assert_eq!(rl_status, 429);
+    assert_eq!(rl_category, "rate_limited");
+    assert_eq!(rl_opts.retry_after_ms, Some(12_000));
+
+    let quota_body = br#"{"code":"usage_limit_reached","message":"You hit your usage limit"}"#;
+    let (q_status, q_category, q_opts) =
+        classify_stream_error_failure(Some(quota_body), "", now).expect("quota");
+    assert_eq!(q_status, 429);
+    assert_eq!(q_category, "quota_exhausted");
+    assert!(q_opts.confirmed_quota);
+
+    let invalid_body = br#"{"code":"invalid_request_error","message":"Unsupported parameter"}"#;
+    assert!(classify_stream_error_failure(Some(invalid_body), "Unsupported parameter", now).is_none());
+}
+
+#[test]
+fn stream_overload_and_empty_200_cool_and_clear_owned_session_affinity() {
+    use super::gateway::{ClientProtocol, ObservedResponseReader};
+    use super::routing::{acquire_connection, bind_session_affinity, lookup_session_affinity};
+    use super::store::{load_session_affinity_in_dir, now_ms, save_session_affinity_in_dir};
+    use std::io::Read;
+
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset by peer",
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load col");
+    let api_key = col.api_keys[0].clone();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let acc_overloaded = format!("acc-sse-overloaded-{suffix}");
+    let acc_empty = format!("acc-sse-empty-{suffix}");
+    let acc_other = format!("acc-sse-other-{suffix}");
+    let acc_invalid = format!("acc-sse-invalid-{suffix}");
+    let acc_io = format!("acc-sse-io-{suffix}");
+    col.account_ids = vec![
+        acc_overloaded.clone(),
+        acc_empty.clone(),
+        acc_other.clone(),
+        acc_invalid.clone(),
+        acc_io.clone(),
+    ];
+    let profiles = vec![
+        mock_quota_profile(&acc_overloaded, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_empty, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_other, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_invalid, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_io, "plus", Some(90), Some(90), false),
+    ];
+
+    let bind = |sess: &str, acc: &str| {
+        let exp = bind_session_affinity(Some(sess), acc, 3_600_000).expect("bind");
+        save_session_affinity_in_dir(dir.path(), sess, acc, exp);
+    };
+
+    // 1. HTTP 200 SSE 下发 server_is_overloaded -> 冷却账号（503）并解除当前会话亲和
+    let sess_overloaded = format!("sess-overloaded-{suffix}");
+    bind(&sess_overloaded, &acc_overloaded);
+    {
+        let payload = b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}}\n\n";
+        let mut r = ObservedResponseReader::new_for_test(
+            Box::new(std::io::Cursor::new(payload.to_vec())),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key.clone(),
+            profiles[0].clone(),
+            acquire_connection(&acc_overloaded, false),
+            ClientProtocol::Responses,
+            format!("req-overloaded-{suffix}"),
+            None,
+            200,
+            None,
+        )
+        .with_test_session_id(&sess_overloaded);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).expect("read overloaded sse");
+    }
+    assert_eq!(lookup_session_affinity(Some(&sess_overloaded)), None);
+    assert_eq!(load_session_affinity_in_dir(dir.path(), &sess_overloaded, now_ms()), None);
+    let log_overloaded = get_request_detail_in_dir(dir.path(), &format!("req-overloaded-{suffix}"))
+        .expect("query")
+        .expect("row")
+        .log;
+    assert!(!log_overloaded.success);
+    assert_eq!(log_overloaded.error_category, "stream_error");
+
+    // 2. 空 200 同样冷却账号并解绑；若会话已切到新账号，则不得误清
+    let sess_empty = format!("sess-empty-{suffix}");
+    let sess_rebound = format!("sess-rebound-{suffix}");
+    bind(&sess_empty, &acc_empty);
+    bind(&sess_rebound, &acc_other);
+    for (sess, req_id) in [
+        (sess_empty.as_str(), format!("req-empty-{suffix}")),
+        (sess_rebound.as_str(), format!("req-rebound-{suffix}")),
+    ] {
+        let mut r = ObservedResponseReader::new_for_test(
+            Box::new(std::io::Cursor::new(Vec::new())),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key.clone(),
+            profiles[1].clone(),
+            acquire_connection(&acc_empty, false),
+            ClientProtocol::Responses,
+            req_id,
+            None,
+            200,
+            None,
+        )
+        .with_test_session_id(sess);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).expect("read empty sse");
+    }
+    assert_eq!(lookup_session_affinity(Some(&sess_empty)), None);
+    assert_eq!(load_session_affinity_in_dir(dir.path(), &sess_empty, now_ms()), None);
+    assert_eq!(
+        lookup_session_affinity(Some(&sess_rebound)).as_deref(),
+        Some(acc_other.as_str())
+    );
+    assert_eq!(
+        load_session_affinity_in_dir(dir.path(), &sess_rebound, now_ms()).map(|v| v.0),
+        Some(acc_other.clone())
+    );
+
+    // 3. 普通客户端参数错误（invalid_request_error）与传输层 io_error 不冷却账号、不清除亲和
+    let sess_invalid = format!("sess-invalid-{suffix}");
+    bind(&sess_invalid, &acc_invalid);
+    {
+        let payload = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"Bad input\"}}}\n\n";
+        let mut r = ObservedResponseReader::new_for_test(
+            Box::new(std::io::Cursor::new(payload.to_vec())),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key.clone(),
+            profiles[3].clone(),
+            acquire_connection(&acc_invalid, false),
+            ClientProtocol::Responses,
+            format!("req-invalid-{suffix}"),
+            None,
+            200,
+            None,
+        )
+        .with_test_session_id(&sess_invalid);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).expect("read invalid sse");
+    }
+    let sess_io = format!("sess-io-{suffix}");
+    bind(&sess_io, &acc_io);
+    {
+        let mut r = ObservedResponseReader::new_for_test(
+            Box::new(FailingReader),
+            dir.path().to_path_buf(),
+            col.clone(),
+            api_key,
+            profiles[4].clone(),
+            acquire_connection(&acc_io, false),
+            ClientProtocol::Responses,
+            format!("req-io-{suffix}"),
+            None,
+            200,
+            None,
+        )
+        .with_test_session_id(&sess_io);
+        let mut out = Vec::new();
+        assert!(r.read_to_end(&mut out).is_err());
+    }
+    assert_eq!(
+        lookup_session_affinity(Some(&sess_invalid)).as_deref(),
+        Some(acc_invalid.as_str())
+    );
+    assert_eq!(
+        lookup_session_affinity(Some(&sess_io)).as_deref(),
+        Some(acc_io.as_str())
+    );
+
+    let health = build_account_health_list(&col, &profiles);
+    let find_health = |id: &str| health.iter().find(|h| h.account_id == id).expect(id);
+    let overloaded_health = find_health(&acc_overloaded);
+    assert!(!overloaded_health.available);
+    assert_eq!(overloaded_health.last_failure_status, Some(503));
+    assert_eq!(
+        overloaded_health.last_failure_category.as_deref(),
+        Some("upstream_overloaded")
+    );
+    assert_eq!(
+        overloaded_health.last_failure_message.as_deref(),
+        Some("Our servers are currently overloaded. Please try again later.")
+    );
+    assert!(!find_health(&acc_empty).available);
+    assert!(find_health(&acc_invalid).available);
+    assert!(find_health(&acc_io).available);
+}

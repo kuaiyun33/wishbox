@@ -447,6 +447,27 @@ pub(crate) fn lookup_session_affinity(session_key: Option<&str>) -> Option<Strin
     }
 }
 
+/// 仅当指定会话当前仍绑定到 `expected_account_id` 时移除内存中的亲和记录，避免误清并发切号后的新绑定。
+pub(crate) fn clear_session_affinity_if_owner(
+    session_key: Option<&str>,
+    expected_account_id: &str,
+) -> bool {
+    let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(mut map) = affinity_map().lock() else {
+        return false;
+    };
+    if map
+        .get(key)
+        .is_some_and(|entry| entry.account_id == expected_account_id)
+    {
+        map.remove(key);
+        return true;
+    }
+    false
+}
+
 /// 记录上游签发的 `x-codex-turn-state` 粘性路由令牌所属账号（仅存 SHA-256 摘要，避免常驻原始令牌）。
 pub(crate) fn record_turn_state_owner(turn_state: &str, account_id: &str) {
     let token = turn_state.trim();

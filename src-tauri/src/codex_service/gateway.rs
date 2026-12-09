@@ -1847,6 +1847,7 @@ pub(crate) fn classify_upstream_failure_cooldown(
                 | "too_many_requests"
                 | "model_overloaded"
                 | "server_overloaded"
+                | "server_is_overloaded"
                 | "capacity_exceeded"
         )
     });
@@ -1859,6 +1860,7 @@ pub(crate) fn classify_upstream_failure_cooldown(
     let transient_msg = messages.iter().any(|m| {
         m.contains("too many requests")
             || m.contains("overloaded")
+            || m.contains("at capacity")
             || m.contains("high demand")
             || m.contains("try again in a moment")
     });
@@ -1870,6 +1872,33 @@ pub(crate) fn classify_upstream_failure_cooldown(
         retry_after_ms,
         confirmed_quota,
         transient_rate_limit,
+    }
+}
+
+/// 复用上游失败分类器，判断 HTTP 200 SSE 流内显式下发的错误事件是否应冷却账号并解除会话亲和。
+/// 仅对额度耗尽、限流与过载/容量已满返回等效状态码（429/503）；普通请求错误或截断事件返回 `None`。
+pub(crate) fn classify_stream_error_failure(
+    payload: Option<&[u8]>,
+    message: &str,
+    now_ms: i64,
+) -> Option<(u16, &'static str, FailureCooldownOptions)> {
+    let fallback_body;
+    let body = match payload {
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            fallback_body = serde_json::to_vec(&json!({ "message": message })).ok()?;
+            &fallback_body
+        }
+    };
+    let opts = classify_upstream_failure_cooldown(429, None, body, now_ms);
+    if opts.confirmed_quota {
+        Some((429, "quota_exhausted", opts))
+    } else if opts.transient_rate_limit && opts.retry_after_ms.is_some() {
+        Some((429, "rate_limited", opts))
+    } else if opts.transient_rate_limit {
+        Some((503, "upstream_overloaded", opts))
+    } else {
+        None
     }
 }
 
@@ -3149,6 +3178,22 @@ impl ObservedLogSink {
             }
         }
     }
+
+    fn clear_session_affinity_if_owner(
+        &self,
+        session_key: Option<&str>,
+        expected_account_id: &str,
+    ) {
+        let Some(key) = session_key.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        clear_session_affinity_if_owner(Some(key), expected_account_id);
+        match self {
+            Self::App(app) => delete_session_affinity_if_owner(app, key, expected_account_id),
+            #[cfg(test)]
+            Self::Dir(dir) => delete_session_affinity_if_owner_in_dir(dir, key, expected_account_id),
+        }
+    }
 }
 
 /// 轻量级响应流完成事件追踪器（与 `StreamUsageProbe` 配合使用，避免对超大单行重复缓冲或解析）。
@@ -3580,6 +3625,12 @@ impl ObservedResponseReader {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
     fn flush_observed_turn_states(&mut self) {
         if self.http_status >= 400 {
             let _ = self.probe.take_observed_turn_states();
@@ -3597,10 +3648,12 @@ impl ObservedResponseReader {
         self.finished = true;
         self.probe.finish();
         self.completion.finish();
-        self.flush_observed_turn_states();
 
+        let has_io_error = io_error.is_some();
+        let probe_err = self.probe.error.clone();
+        let probe_err_payload = self.probe.error_payload.clone();
         let existing_err = io_error
-            .or_else(|| self.probe.error.clone())
+            .or_else(|| probe_err.clone())
             .or_else(|| self.initial_error.clone());
         // 若已读到上游 EOF，或已观测到结束事件（response.completed / message_stop / [DONE] 等）/ 有效 token 用量，
         // 即使客户端在收到完成事件后早于上游 EOF 主动关闭连接，仍按正常完成处理。
@@ -3637,9 +3690,19 @@ impl ObservedResponseReader {
         } else {
             existing_err
         };
+        let now = now_ms();
         let success = self.http_status < 400 && err.is_none();
+        let stream_failure_cooldown = if self.http_status < 400
+            && !has_io_error
+            && self.initial_error.is_none()
+            && let Some(ref msg) = probe_err
+        {
+            classify_stream_error_failure(probe_err_payload.as_deref(), msg, now)
+        } else {
+            None
+        };
         if empty_completion {
-            // 空 200 必须等同于坏网关：把该账号按 502 语义冷却，
+            // 空 200 必须等同于坏网关：把该账号按 502 语义冷却并解除会话亲和，
             // 否则下一次模型调用仍会被粘在同一账号上，三层兜底全部拿到空串。
             let _ = mark_account_failure(
                 &self.profile.id,
@@ -3649,9 +3712,27 @@ impl ObservedResponseReader {
                 self.collection.disable_cooling,
                 FailureCooldownOptions::default(),
             );
+            self.sink
+                .clear_session_affinity_if_owner(self.session_id.as_deref(), &self.profile.id);
+        } else if let Some((status, category, cooldown_opts)) = stream_failure_cooldown {
+            // 上游在 HTTP 200 SSE 流内明确下发过载/限流/额度耗尽事件时，按对应语义冷却并解除会话亲和，
+            // 避免重试与切换模型继续死锁在异常账号上；纯传输中断与 client_aborted 仍不冷却账号。
+            let _ = mark_account_failure(
+                &self.profile.id,
+                Some(status),
+                category,
+                probe_err.as_deref().unwrap_or("上游响应流返回错误事件"),
+                self.collection.disable_cooling,
+                cooldown_opts,
+            );
+            self.sink
+                .clear_session_affinity_if_owner(self.session_id.as_deref(), &self.profile.id);
         }
         if success {
+            self.flush_observed_turn_states();
             mark_account_success(&self.profile.id);
+        } else {
+            let _ = self.probe.take_observed_turn_states();
         }
         // 对齐 cockpit-tools：HTTP 200 建连后的流中断/客户端取消/读超时属于传输或调用方生命周期，不冷却或惩罚上游账号。
 
@@ -3662,7 +3743,6 @@ impl ObservedResponseReader {
             usage.cached_tokens,
             usage.output_tokens,
         );
-        let now = now_ms();
         let response_payload = if self.probe.capture_payload && !self.probe.payload_buf.is_empty() {
             Some(String::from_utf8_lossy(&self.probe.payload_buf).into_owned())
         } else {

@@ -452,6 +452,38 @@ pub(crate) fn load_session_affinity_in_dir(
     }
 }
 
+/// 仅当 SQLite 中该会话仍绑定到 `expected_account_id` 时删除持久化亲和记录，避免异常账号持续粘连。
+pub(crate) fn delete_session_affinity_if_owner(
+    app: &AppHandle,
+    session_key: &str,
+    expected_account_id: &str,
+) {
+    if let Ok(dir) = service_data_dir(app) {
+        delete_session_affinity_if_owner_in_dir(&dir, session_key, expected_account_id);
+    }
+}
+
+pub(crate) fn delete_session_affinity_if_owner_in_dir(
+    dir: &Path,
+    session_key: &str,
+    expected_account_id: &str,
+) {
+    let key = session_key.trim();
+    if key.is_empty() || expected_account_id.trim().is_empty() {
+        return;
+    }
+    let Ok(_guard) = db_lock().lock() else {
+        return;
+    };
+    let Ok(conn) = open_logs_db(dir) else {
+        return;
+    };
+    let _ = conn.execute(
+        "DELETE FROM session_affinity WHERE session_key = ?1 AND account_id = ?2",
+        params![key, expected_account_id],
+    );
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NewRequestLogRecord {
     pub(crate) timestamp: i64,
