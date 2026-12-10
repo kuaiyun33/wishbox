@@ -327,7 +327,7 @@ export function writeSettings(patch = {}) {
 // ---------------- 验证日志（trace）读取 ----------------
 
 /**
- * 列出一条验证记录。
+ * 按验证开始时间倒序列出最近的验证记录。
  *
  * 每次验证在 <数据目录>/nightwatch/<时间戳>_<账号>/ 下留一套证据：
  * trace.json（完整时间线）+ 各阶段截图 + result.json。
@@ -337,43 +337,54 @@ export function listTraces({ limit = 50 } = {}) {
   const root = path.join(getDataDir(), 'nightwatch')
   if (!fs.existsSync(root)) return { ok: true, root, items: [] }
 
-  let dirs = []
+  let dirs
   try {
     dirs = fs
       .readdirSync(root, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => d.name)
-      .sort()
-      .reverse()
-      .slice(0, limit)
   } catch {
     return { ok: true, root, items: [] }
   }
 
-  const items = dirs.map((name) => {
+  const records = dirs.map((name) => {
     const dir = path.join(root, name)
+    let trace
+    try {
+      trace = JSON.parse(fs.readFileSync(path.join(dir, 'trace.json'), 'utf8'))
+    } catch {}
+    // 验证记录的开始时间有 ISO 字符串和 Unix 毫秒两种格式。
+    const startedAt = trace?.startedAt
+    const ms = typeof startedAt === 'number' || typeof startedAt === 'string'
+      ? new Date(startedAt).getTime()
+      : NaN
+    const validTime = Number.isFinite(ms)
+    return {
+      name,
+      dir,
+      ms: validTime ? ms : -Infinity,
+      trace: trace ? {
+        startedAt: validTime ? new Date(ms).toISOString() : null,
+        accountId: trace.accountId || null,
+        cdpPort: trace.cdpPort || null,
+        trigger: trace.trigger || null,
+        steps: Array.isArray(trace.timeline) ? trace.timeline.length : 0,
+      } : null,
+    }
+  })
+  records.sort((a, b) => b.ms - a.ms || b.name.localeCompare(a.name))
+
+  const items = records.slice(0, limit).map(({ name, dir, trace }) => {
     let result = null
-    let trace = null
     try {
       result = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf8'))
     } catch {}
-    try {
-      const t = JSON.parse(fs.readFileSync(path.join(dir, 'trace.json'), 'utf8'))
-      trace = {
-        startedAt: t.startedAt || null,
-        accountId: t.accountId || null,
-        cdpPort: t.cdpPort || null,
-        trigger: t.trigger || null,
-        steps: Array.isArray(t.timeline) ? t.timeline.length : 0,
-      }
-    } catch {}
-
     let shots = []
     try {
       shots = fs
         .readdirSync(dir)
         .filter((f) => f.endsWith('.png'))
-        .sort()
+        .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
     } catch {}
 
     return {

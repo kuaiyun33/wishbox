@@ -60,14 +60,15 @@
   mask: url("../../assets/wishbox-mark.svg") center / contain no-repeat;
 }
 .wishbox-brand__name { font-weight: var(--vui-font-weight-medium); white-space: nowrap; }
-.wishbox-nav { display: grid; gap: 6px; min-height: 0; overflow: auto; align-content: start; }
+.wishbox-nav { display: grid; gap: 3px; min-height: 0; overflow: auto; align-content: start; }
+.wishbox-nav__divider { width: auto; margin: 3px 3px; border: 0; border-top: 1px solid var(--app-divider); }
 .wishbox-nav__pending { display: grid; gap: 2px; margin: 0; padding-top: 10px; border-top: 1px solid var(--app-divider); }
 .wishbox-nav__heading { padding: 0 9px 4px; color: var(--app-muted); font-size: var(--vui-font-size-s); }
 .wishbox-nav__item {
   display: flex;
   align-items: center;
   gap: 9px;
-  min-height: 37px;
+  min-height: 33px;
   padding: 0 9px;
   border-radius: var(--app-radius-sm);
   color: var(--app-text-2);
@@ -202,3 +203,11 @@
 @media (max-width: 900px) {
   .wishbox-shell:not(.wishbox-shell--folded) { grid-template-columns: 172px minmax(0, 1fr); }
 }
+@media (max-height: 600px) {
+  .wishbox-sidebar__header { margin-bottom: 8px; }
+  .wishbox-nav { gap: 2px; }
+  .wishbox-nav__item { min-height: 32px; }
+  .wishbox-nav__divider { margin-block: 2px; }
+}
+
+.wishbox-content--flush { padding: 0; scrollbar-gutter: auto; }

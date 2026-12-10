@@ -181,8 +181,11 @@ pub(crate) fn apply_codex_takeover(
     provider["wire_api"] = toml_edit::value("responses");
     provider["experimental_bearer_token"] = toml_edit::value(chosen_key.key.clone());
     provider["requires_openai_auth"] = toml_edit::value(false);
-    provider["request_max_retries"] = toml_edit::value(0);
-    provider["stream_max_retries"] = toml_edit::value(0);
+    // 建连与首包前重试主要由 Wishbox 网关内部完成，保留 1 次请求级兜底；
+    // 若 HTTP 200 SSE 已吐出部分内容后上游断流，网关无法替客户端重放半截轮次，开启流重试让 Codex 自动无感续试。
+    provider["request_max_retries"] = toml_edit::value(1);
+    provider["stream_max_retries"] = toml_edit::value(4);
+    provider["stream_idle_timeout_ms"] = toml_edit::value(600_000);
     provider["supports_websockets"] = toml_edit::value(false);
     provider[SERVICE_PROVIDER_MARKER] = toml_edit::value(true);
 

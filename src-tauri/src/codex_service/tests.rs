@@ -2168,7 +2168,7 @@ fn peek_upstream_sse_and_nested_retry_after_headers_work() {
                 "expected ~323s cooldown, got {remaining}ms"
             );
         }
-        SsePeekOutcome::Ready { .. } => panic!("expected retryable failure for overloaded SSE"),
+        _ => panic!("expected retryable failure for overloaded SSE"),
     }
 
     // 2. 正常响应流命中非 reasoning output_item.added 时立刻放行，且字节无损
@@ -2182,16 +2182,11 @@ fn peek_upstream_sse_and_nested_retry_after_headers_work() {
     );
     let mut ok_cur = Cursor::new(ok_stream.as_bytes());
     match peek_upstream_sse_before_commit(&mut ok_cur, std::time::Instant::now(), || now) {
-        SsePeekOutcome::Ready {
-            mut prefix,
-            deferred_error,
-            ..
-        } => {
-            assert!(deferred_error.is_none());
+        SsePeekOutcome::Ready { mut prefix, .. } => {
             ok_cur.read_to_end(&mut prefix).expect("drain remainder");
             assert_eq!(prefix, ok_stream.as_bytes());
         }
-        SsePeekOutcome::RetryableFailure { .. } => panic!("unexpected failover for healthy stream"),
+        _ => panic!("unexpected outcome for healthy stream"),
     }
 
     // 3. 空 200 EOF 触发 empty_completion 透明故障转移
@@ -2203,16 +2198,15 @@ fn peek_upstream_sse_and_nested_retry_after_headers_work() {
             assert_eq!(status, 502);
             assert_eq!(category, "empty_completion");
         }
-        SsePeekOutcome::Ready { .. } => panic!("expected failover for empty 200 SSE"),
+        _ => panic!("expected failover for empty 200 SSE"),
     }
 
-    // 4. 非重试客户端错误与 IO 错误原样放行（保留 IO 错误供下游不惩罚收尾）
+    // 4. 非重试客户端错误原样放行；预读阶段 IO 错误返回 TransportError 供网关驱逐坏连接并重试
     let invalid_stream = b"data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_request_error\",\"message\":\"bad\"}}\n\n";
     let mut inv_cur = Cursor::new(invalid_stream.as_slice());
     assert!(matches!(
         peek_upstream_sse_before_commit(&mut inv_cur, std::time::Instant::now(), || now),
         SsePeekOutcome::Ready {
-            deferred_error: None,
             reason: "non_retryable_error",
             ..
         }
@@ -2227,10 +2221,168 @@ fn peek_upstream_sse_and_nested_retry_after_headers_work() {
     let mut err_reader = ResetReader;
     assert!(matches!(
         peek_upstream_sse_before_commit(&mut err_reader, std::time::Instant::now(), || now),
-        SsePeekOutcome::Ready {
-            deferred_error: Some(_),
-            reason: "io_error",
-            ..
-        }
+        SsePeekOutcome::TransportError(msg) if msg.contains("reset")
     ));
+}
+
+#[test]
+fn chunked_stream_flushes_terminator_immediately_on_midstream_read_error() {
+    use super::gateway::stream_chunked_response_flushed;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    struct FailAfterFirstChunk {
+        step: u8,
+    }
+    impl Read for FailAfterFirstChunk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.step {
+                0 => {
+                    self.step = 1;
+                    let data = b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n";
+                    buf[..data.len()].copy_from_slice(data);
+                    Ok(data.len())
+                }
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "request or response body error",
+                )),
+            }
+        }
+    }
+
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind loopback");
+    let addr = server.server_addr().to_ip().expect("ip addr");
+    let handle = std::thread::spawn(move || {
+        // 请求 1：中途 Read 返回 Err，必须立刻 flush `0\r\n\r\n` 而不是挂死 keep-alive
+        let req1 = server.recv().expect("recv req1");
+        let resp1 = tiny_http::Response::new(
+            tiny_http::StatusCode(200),
+            vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/event-stream"[..]).unwrap()],
+            Box::new(FailAfterFirstChunk { step: 0 }) as Box<dyn Read + Send>,
+            None,
+            None,
+        );
+        stream_chunked_response_flushed(req1, resp1);
+
+        // 请求 2：复用同一条 keep-alive TCP 连接，验证帧边界未错位
+        let req2 = server.recv().expect("recv req2");
+        let resp2 = tiny_http::Response::new(
+            tiny_http::StatusCode(200),
+            vec![tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain"[..]).unwrap()],
+            Box::new(std::io::Cursor::new(b"OK".to_vec())) as Box<dyn Read + Send>,
+            None,
+            None,
+        );
+        stream_chunked_response_flushed(req2, resp2);
+    });
+
+    let mut sock = TcpStream::connect(addr).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+    let started = Instant::now();
+    sock.write_all(b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+        .expect("write req1");
+    let mut received1 = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while !received1.windows(5).any(|w| w == b"0\r\n\r\n") {
+        let n = sock.read(&mut tmp).expect("must flush terminator without timeout");
+        assert!(n > 0, "unexpected EOF before terminator");
+        received1.extend_from_slice(&tmp[..n]);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "terminator took too long: {:?}",
+        started.elapsed()
+    );
+    let text1 = String::from_utf8_lossy(&received1);
+    assert!(text1.contains("event: response.created"));
+
+    // 同一 keep-alive 连接立刻发第 2 个请求验证帧同步完好
+    sock.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write req2");
+    let mut received2 = Vec::new();
+    sock.read_to_end(&mut received2).expect("read req2");
+    let text2 = String::from_utf8_lossy(&received2);
+    assert!(text2.contains("HTTP/1.1 200 OK"), "req2={text2}");
+    assert!(text2.contains("2\r\nOK\r\n0\r\n\r\n"), "req2={text2}");
+    handle.join().expect("server thread");
+}
+
+#[test]
+fn idle_guarded_sse_reader_emits_boundary_keepalive_and_enforces_idle_timeout() {
+    use super::gateway::{
+        IdleGuardedSseReader, SSE_KEEPALIVE_FRAME, format_error_chain,
+        is_probable_h2_transport_error,
+    };
+    use std::io::Read;
+    use std::time::Duration;
+
+    struct SlowBoundaryReader {
+        step: u8,
+    }
+    impl Read for SlowBoundaryReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.step {
+                0 => {
+                    self.step = 1;
+                    let s = b"data: {\"a\":1}\n\n";
+                    buf[..s.len()].copy_from_slice(s);
+                    Ok(s.len())
+                }
+                1 => {
+                    self.step = 2;
+                    std::thread::sleep(Duration::from_millis(70));
+                    let s = b"data: {\"partial\":";
+                    buf[..s.len()].copy_from_slice(s);
+                    Ok(s.len())
+                }
+                _ => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    Ok(0)
+                }
+            }
+        }
+    }
+
+    let mut guarded = IdleGuardedSseReader::wrap(
+        Box::new(SlowBoundaryReader { step: 0 }),
+        Duration::from_millis(25),
+        Duration::from_millis(160),
+    );
+    let mut buf = [0u8; 256];
+    let n1 = guarded.read(&mut buf).expect("chunk 1");
+    assert_eq!(&buf[..n1], b"data: {\"a\":1}\n\n");
+
+    let n2 = guarded.read(&mut buf).expect("keepalive on boundary");
+    assert_eq!(&buf[..n2], SSE_KEEPALIVE_FRAME);
+
+    // 收到半截事件后等待超时期间绝不插入 keepalive 破坏 JSON，并最终触发 TimedOut
+    let mut saw_partial = false;
+    loop {
+        match guarded.read(&mut buf) {
+            Ok(n) if &buf[..n] == SSE_KEEPALIVE_FRAME => {
+                assert!(!saw_partial, "keepalive injected mid-event!");
+            }
+            Ok(n) if &buf[..n] == b"data: {\"partial\":" => {
+                saw_partial = true;
+            }
+            Ok(other) => panic!("unexpected chunk len {other}"),
+            Err(err) => {
+                assert!(saw_partial);
+                assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+                assert!(err.to_string().contains("空闲超时"));
+                break;
+            }
+        }
+    }
+
+    let inner = std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "stream error received: INTERNAL_ERROR",
+    );
+    let outer = std::io::Error::new(std::io::ErrorKind::Other, inner);
+    assert!(format_error_chain(&outer).contains("INTERNAL_ERROR"));
+    assert!(is_probable_h2_transport_error("request or response body error"));
+    assert!(is_probable_h2_transport_error("unexpected eof"));
 }

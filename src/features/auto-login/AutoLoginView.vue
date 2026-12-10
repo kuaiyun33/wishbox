@@ -68,7 +68,6 @@ const activeJobCount = computed(
       job.status === "queued" || job.status === "running" || job.status === "pending",
     ).length,
 );
-const reversedJobs = computed(() => [...state.value.jobs].reverse());
 
 const tabs = computed(() => [
   {
@@ -545,14 +544,14 @@ onMounted(async () => {
 
       <div v-else class="al-tab-panel">
         <Empty
-          v-if="!reversedJobs.length"
+          v-if="!state.jobs.length"
           description="本次会话暂无登录任务，点击“批量自动登录”或在已存密钥串中触发"
           class="al-empty-card"
         />
 
         <ul v-else class="al-list" data-testid="auto-login-job-list">
           <li
-            v-for="job in reversedJobs"
+            v-for="job in state.jobs"
             :key="job.id"
             class="al-row-card"
             :class="{ 'is-abnormal': job.status === 'failed' && job.errorCode !== 'cancelled' }"
@@ -565,7 +564,7 @@ onMounted(async () => {
               <div class="al-row-card__top">
                 <strong>{{ job.email }}</strong>
                 <Tag size="small" color="neutral">{{ job.reason === "reauth" ? "自动重授权" : "手动补号" }}</Tag>
-                <small v-if="job.finishedAt || job.startedAt">{{ formatTime(job.finishedAt || job.startedAt) }}</small>
+                <small>{{ formatTime(job.finishedAt ?? job.startedAt ?? job.queuedAt) }}</small>
               </div>
               <TypographyParagraph
                 v-if="job.status === 'failed'"

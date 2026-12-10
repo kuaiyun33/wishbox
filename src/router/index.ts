@@ -7,6 +7,8 @@ import {
   capturePath,
   codexServicePath,
   doubaoMediaPath,
+  memoPath,
+  nearbyPath,
   twofaPath,
 } from "../features/registry";
 
@@ -15,14 +17,18 @@ declare module "vue-router" {
     title?: string;
     /** 原生遮罩和钉图窗口不渲染导航。 */
     bare?: boolean;
+    /** 具有独立分栏的工具占满内容区。 */
+    flushContent?: boolean;
   }
 }
 
 const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    { path: "/", redirect: capturePath },
+    { path: "/", redirect: nearbyPath },
     { path: capturePath, component: () => import("../features/snaptrans/SnaptransView.vue"), meta: { title: "截图翻译" } },
+    { path: nearbyPath, component: () => import("../features/nearby/NearbyView.vue"), meta: { title: "局域网传输", flushContent: true } },
+    { path: memoPath, component: () => import("../features/memo/MemoView.vue"), meta: { title: "备忘录", flushContent: true } },
     { path: browserPath, component: () => import("../features/browser/BrowserView.vue"), meta: { title: "默认浏览器" } },
     { path: accountsPath, component: () => import("../features/accounts/AccountsView.vue"), meta: { title: "Codex 账号" } },
     { path: codexServicePath, component: () => import("../features/codex-service/CodexServiceView.vue"), meta: { title: "Codex 服务" } },
@@ -33,7 +39,7 @@ const router = createRouter({
     { path: "/settings", component: () => import("../features/settings/GeneralSettingsView.vue"), meta: { title: "通用设置" } },
     { path: "/snaptrans/overlay", component: () => import("../features/snaptrans/OverlayView.vue"), meta: { bare: true, title: "截图翻译" } },
     { path: "/snaptrans/pin", component: () => import("../features/snaptrans/PinView.vue"), meta: { bare: true, title: "钉图" } },
-    { path: "/:pathMatch(.*)*", redirect: capturePath },
+    { path: "/:pathMatch(.*)*", redirect: nearbyPath },
   ],
 });
 

@@ -29,28 +29,31 @@
       </VuiButton>
 
       <nav class="wishbox-nav" aria-label="工具">
-        <RouterLink v-for="tool in tools" :key="tool.path" :to="tool.path" class="wishbox-nav__item" :aria-label="tool.title" :title="tool.title">
-          <span
-            v-if="typeof tool.icon === 'string'"
-            class="wishbox-nav__glyph"
-            :style="{ '--wishbox-nav-glyph': `url(${JSON.stringify(tool.icon)})` }"
-            aria-hidden="true"
-          />
-          <component v-else :is="tool.icon" :size="17" aria-hidden="true" />
-          <span v-if="!folded">{{ tool.title }}</span>
-          <span
-            v-if="tool.path === autoLoginPath && (autoLoginPendingCount > 0 || autoLoginRunning)"
-            class="wishbox-nav__dot"
-            :class="{ 'is-warning': autoLoginPendingCount > 0 }"
-            :title="autoLoginPendingCount > 0 ? `${autoLoginPendingCount} 个账号等待邮箱验证码` : '自动登录运行中'"
-          />
-          <span
-            v-else-if="tool.path === doubaoMediaPath && doubaoAnomalyCount > 0"
-            class="wishbox-nav__dot"
-            :class="doubaoAnomalySeverity === 'critical' || doubaoAnomalySeverity === 'error' ? 'is-danger' : 'is-warning'"
-            :title="doubaoAnomalySummary || `豆包媒体当前有 ${doubaoAnomalyCount} 项异常`"
-          />
-        </RouterLink>
+        <template v-for="tool in tools" :key="tool.path">
+          <hr v-if="tool.dividerBefore" class="wishbox-nav__divider" />
+          <RouterLink :to="tool.path" class="wishbox-nav__item" :aria-label="tool.title" :title="tool.title">
+            <span
+              v-if="typeof tool.icon === 'string'"
+              class="wishbox-nav__glyph"
+              :style="{ '--wishbox-nav-glyph': `url(${JSON.stringify(tool.icon)})` }"
+              aria-hidden="true"
+            />
+            <component v-else :is="tool.icon" :size="17" aria-hidden="true" />
+            <span v-if="!folded">{{ tool.title }}</span>
+            <span
+              v-if="tool.path === autoLoginPath && (autoLoginPendingCount > 0 || autoLoginRunning)"
+              class="wishbox-nav__dot"
+              :class="{ 'is-warning': autoLoginPendingCount > 0 }"
+              :title="autoLoginPendingCount > 0 ? `${autoLoginPendingCount} 个账号等待邮箱验证码` : '自动登录运行中'"
+            />
+            <span
+              v-else-if="tool.path === doubaoMediaPath && doubaoAnomalyCount > 0"
+              class="wishbox-nav__dot"
+              :class="doubaoAnomalySeverity === 'critical' || doubaoAnomalySeverity === 'error' ? 'is-danger' : 'is-warning'"
+              :title="doubaoAnomalySummary || `豆包媒体当前有 ${doubaoAnomalyCount} 项异常`"
+            />
+          </RouterLink>
+        </template>
       </nav>
 
       <div class="wishbox-sidebar__footer">
@@ -68,7 +71,7 @@
       </div>
     </aside>
 
-    <main class="wishbox-content">
+    <main class="wishbox-content" :class="{ 'wishbox-content--flush': $route.meta.flushContent }">
       <section
         v-if="activeDoubaoAlert"
         class="wishbox-alert-banner"

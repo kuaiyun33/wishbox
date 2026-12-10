@@ -39,6 +39,8 @@ export interface AutoLoginJob {
   screenshotPath?: string | null;
   diagnosticSummary?: string | null;
   account: AutoLoginAccountSummary | null;
+  /** 任务入队时间（Unix 毫秒）。 */
+  queuedAt: number;
   startedAt: number | null;
   finishedAt: number | null;
 }

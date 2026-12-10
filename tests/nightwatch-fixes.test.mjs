@@ -1,9 +1,45 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 
 import { executeGridPlan, validateGridAnswer } from '../src-tauri/resources/doubao-media/nightwatch/grid.mjs'
 import { createVisionClient } from '../src-tauri/resources/doubao-media/nightwatch/lib/vision.mjs'
 import { installPageHud, pushPageHud, setPageHudState, setPageHudHidden, finishPageHud } from '../src-tauri/resources/doubao-media/nightwatch/page_hud.mjs'
+import { listTraces } from '../src-tauri/resources/doubao-media/nightwatch/settings.mjs'
+
+test('验证日志按实际开始时间截取，截图按序号排列', (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wishbox-traces-'))
+  const previousDataDir = process.env.DOUBAO_MEDIA_DATA_DIR
+  process.env.DOUBAO_MEDIA_DATA_DIR = dataDir
+  t.after(() => {
+    if (previousDataDir === undefined) delete process.env.DOUBAO_MEDIA_DATA_DIR
+    else process.env.DOUBAO_MEDIA_DATA_DIR = previousDataDir
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  const newest = '2026-12-09T144500Z_default'
+  for (const [name, startedAt] of [
+    [newest, Date.parse('2026-12-09T22:45:00+08:00')],
+    ['2026-12-09T150300_default', '2026-12-09T15:03:00+08:00'],
+    ['2026-12-10_invalid', 'invalid'],
+  ]) {
+    const dir = path.join(dataDir, 'nightwatch', name)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'trace.json'), JSON.stringify({ startedAt, timeline: [] }))
+  }
+  for (const name of ['100-final.png', '99-submit.png']) {
+    fs.writeFileSync(path.join(dataDir, 'nightwatch', newest, name), '')
+  }
+
+  const { items } = listTraces({ limit: 1 })
+  assert.equal(items.length, 1)
+  assert.equal(items[0].id, newest)
+  assert.equal(items[0].trace.startedAt, '2026-12-09T14:45:00.000Z')
+  assert.deepEqual(items[0].shots, ['99-submit.png', '100-final.png'])
+  assert.equal(listTraces().items.at(-1).trace.startedAt, null)
+})
 
 function makeCells() {
   return Array.from({ length: 9 }, (_, i) => ({

@@ -63,6 +63,8 @@ pub(crate) struct AutoLoginJob {
     #[serde(default)]
     pub(crate) diagnostic_summary: Option<String>,
     pub(crate) account: Option<AutoLoginAccountSummary>,
+    /// 任务入队时间（Unix 毫秒）。
+    pub(crate) queued_at: i64,
     pub(crate) started_at: Option<i64>,
     pub(crate) finished_at: Option<i64>,
 }
@@ -587,6 +589,7 @@ impl AutoLoginManager {
                 screenshot_path: None,
                 diagnostic_summary: None,
                 account: None,
+                queued_at: Utc::now().timestamp_millis(),
                 started_at: None,
                 finished_at: None,
             });
@@ -1021,11 +1024,17 @@ fn has_active_locked(guard: &ManagerInner, email: &str) -> bool {
 }
 
 fn snapshot_from(guard: &ManagerInner) -> AutoLoginState {
-    let start = guard.jobs.len().saturating_sub(SNAPSHOT_JOB_LIMIT);
+    // 和列表显示的时间一致，先按完成、开始或入队时间排好，再截取快照。
+    let mut jobs: Vec<_> = guard.jobs.iter().rev().collect();
+    jobs.sort_by_key(|job| {
+        std::cmp::Reverse(job.finished_at.or(job.started_at).unwrap_or(job.queued_at))
+    });
+    let mut pending: Vec<_> = guard.pending.iter().rev().cloned().collect();
+    pending.sort_by_key(|request| std::cmp::Reverse(request.requested_at));
     AutoLoginState {
         running: guard.active > 0 || !guard.queue.is_empty() || !guard.pending.is_empty(),
         settings: guard.settings.clone(),
-        jobs: guard.jobs[start..].to_vec(),
-        pending: guard.pending.clone(),
+        jobs: jobs.into_iter().take(SNAPSHOT_JOB_LIMIT).cloned().collect(),
+        pending,
     }
 }

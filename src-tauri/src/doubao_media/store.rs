@@ -571,35 +571,89 @@ pub(crate) fn mark_doubao_account_healthy_in(
     }
 }
 
-/// 统计 `doubao_sessions.json` 中每个账号绑定的会话数（升级前未写 `accountId` 的旧记录归入默认主账号）。
+/// 读取本地会话账本。
+fn read_sessions_ledger_in(dir: &Path) -> Vec<Value> {
+    let Some(ledger) = fs::read_to_string(sessions_ledger_path_in(dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return Vec::new();
+    };
+    match ledger {
+        Value::Array(items) => items,
+        Value::Object(mut object) => match object.remove("sessions") {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// 读取会话已绑定的账号 ID，未绑定时返回空字符串。
+fn session_account_id(item: &Value) -> String {
+    item.get("accountId")
+        .and_then(Value::as_str)
+        .map(sanitize_account_id)
+        .unwrap_or_default()
+}
+
+/// 统计每个账号绑定的会话数，未绑定的会话归入默认主账号。
 pub(crate) fn count_sessions_by_account(dir: &Path) -> HashMap<String, usize> {
     let mut map = HashMap::new();
-    let Ok(raw) = fs::read_to_string(sessions_ledger_path_in(dir)) else {
-        return map;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return map;
-    };
-    let arr = val
-        .as_array()
-        .or_else(|| val.get("sessions").and_then(Value::as_array));
-    let Some(items) = arr else {
-        return map;
-    };
-    for item in items {
-        let raw_id = item
-            .get("accountId")
-            .and_then(Value::as_str)
-            .map(sanitize_account_id)
-            .unwrap_or_default();
-        let key = if raw_id.is_empty() {
-            DEFAULT_ACCOUNT_ID.to_string()
-        } else {
-            raw_id
-        };
+    for item in read_sessions_ledger_in(dir) {
+        let mut key = session_account_id(&item);
+        if key.is_empty() {
+            key = DEFAULT_ACCOUNT_ID.to_string();
+        }
         *map.entry(key).or_insert(0) += 1;
     }
     map
+}
+
+/// 离线时按更新时间倒序读取指定账号的最近会话，并补齐当前工位信息。
+pub(crate) fn list_local_conversations_in(
+    dir: &Path,
+    cfg: &DoubaoMediaConfig,
+    account_id: &str,
+    limit: usize,
+) -> Vec<Value> {
+    let pool = load_accounts_pool_file_in(dir, cfg);
+    let mut sessions = read_sessions_ledger_in(dir);
+    sessions.retain(|item| {
+        if account_id.is_empty() {
+            return true;
+        }
+        let id = session_account_id(item);
+        let effective = if id.is_empty() { DEFAULT_ACCOUNT_ID } else { &id };
+        effective == account_id
+    });
+    sessions.sort_by_cached_key(|item| {
+        let time = item
+            .get("updatedAt")
+            .and_then(Value::as_str)
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .map(|time| time.timestamp_millis());
+        let id = item.get("conversationId").and_then(Value::as_str).unwrap_or_default();
+        (std::cmp::Reverse(time), id.to_owned())
+    });
+    sessions.truncate(limit);
+
+    for item in &mut sessions {
+        let id = session_account_id(item);
+        let resolved_id = if id.is_empty() && pool.accounts.len() == 1 {
+            &pool.accounts[0].id
+        } else {
+            &id
+        };
+        if let Some(account) = pool.accounts.iter().find(|account| &account.id == resolved_id)
+            && let Some(object) = item.as_object_mut()
+        {
+            object.insert("accountId".to_string(), json!(account.id));
+            object.insert("accountLabel".to_string(), json!(account.label));
+            object.insert("cdpPort".to_string(), json!(account.cdp_port));
+        }
+    }
+    sessions
 }
 
 pub(crate) fn api_log_path_in(dir: &Path) -> PathBuf {

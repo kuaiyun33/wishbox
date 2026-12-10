@@ -970,13 +970,25 @@ pub(crate) fn query_stats_window_in_dir(
     }
 
     let mut accounts: Vec<AccountUsageStat> = account_map.into_values().collect();
-    accounts.sort_by(|a, b| b.usage.total_tokens.cmp(&a.usage.total_tokens));
+    accounts.sort_by(|a, b| {
+        b.usage.total_tokens.cmp(&a.usage.total_tokens)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
 
     let mut models: Vec<ModelUsageStat> = model_map.into_values().collect();
-    models.sort_by(|a, b| b.usage.total_tokens.cmp(&a.usage.total_tokens));
+    models.sort_by(|a, b| {
+        b.usage.total_tokens.cmp(&a.usage.total_tokens)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
 
     let mut api_keys: Vec<ApiKeyUsageStat> = key_map.into_values().collect();
-    api_keys.sort_by(|a, b| b.usage.total_tokens.cmp(&a.usage.total_tokens));
+    api_keys.sort_by(|a, b| {
+        b.usage.total_tokens.cmp(&a.usage.total_tokens)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.api_key_id.cmp(&b.api_key_id))
+    });
 
     let mut trend: Vec<UsageTrendPoint> = trend_map
         .into_iter()

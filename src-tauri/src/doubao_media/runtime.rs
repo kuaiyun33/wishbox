@@ -162,18 +162,17 @@ struct ProbeToolsCache {
 pub(crate) fn push_activity(level: &str, source: &str, message: impl Into<String>, detail: Option<Value>) {
     let msg = message.into();
     crate::applog::log_line!("[doubao-media:{source}] {msg}");
-    let entry = LogEntry {
+    let mut guard = ACTIVITY_LOGS
+        .get_or_init(|| Mutex::new(VecDeque::with_capacity(ACTIVITY_LOG_CAP)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.push_front(LogEntry {
         ts: chrono::Utc::now().to_rfc3339(),
         level: level.to_string(),
         source: source.to_string(),
         message: msg,
         detail,
-    };
-    let mut guard = ACTIVITY_LOGS
-        .get_or_init(|| Mutex::new(VecDeque::with_capacity(ACTIVITY_LOG_CAP)))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.push_front(entry);
+    });
     while guard.len() > ACTIVITY_LOG_CAP {
         guard.pop_back();
     }
@@ -338,14 +337,23 @@ fn detect_node_bin(override_bin: &str) -> (String, String) {
         candidates.push(home.join(".volta/bin/node"));
         let nvm_dir = home.join(".nvm/versions/node");
         if let Ok(entries) = fs::read_dir(&nvm_dir) {
-            let mut vers: Vec<PathBuf> = entries
+            let mut versions: Vec<_> = entries
                 .flatten()
-                .map(|e| e.path().join("bin/node"))
-                .filter(|p| p.is_file())
+                .filter_map(|entry| {
+                    let bin = entry.path().join("bin/node");
+                    if !bin.is_file() {
+                        return None;
+                    }
+                    let version = entry.file_name().to_str().and_then(|name| {
+                        let (major, rest) = name.strip_prefix('v')?.split_once('.')?;
+                        let (minor, patch) = rest.split_once('.')?;
+                        Some([major.parse::<u32>().ok()?, minor.parse().ok()?, patch.parse().ok()?])
+                    });
+                    Some((version, bin))
+                })
                 .collect();
-            vers.sort();
-            vers.reverse();
-            candidates.extend(vers);
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            candidates.extend(versions.into_iter().map(|(_, bin)| bin));
         }
         // 兜底：Doubao 沙箱内置 Node
         let doubao_bases = home.join("Library/Application Support/Doubao/sandbox_runtime/bases");

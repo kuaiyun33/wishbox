@@ -933,61 +933,14 @@ pub(crate) async fn doubao_media_list_conversations(
                 30,
             );
         }
-        // 离线时直接读本地会话账本
         let data_dir = store::data_dir(&app)?;
-        let pool = store::load_accounts_pool_file_in(&data_dir, &cfg);
-        let ledger_path = store::sessions_ledger_path_in(&data_dir);
-        let sessions: Value = std::fs::read_to_string(&ledger_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!([]));
-        let arr = sessions.as_array().cloned().unwrap_or_default();
-        let trimmed: Vec<Value> = arr
-            .into_iter()
-            .filter(|item| {
-                if filter_acc.is_empty() {
-                    return true;
-                }
-                let aid = item
-                    .get("accountId")
-                    .and_then(Value::as_str)
-                    .map(store::sanitize_account_id)
-                    .unwrap_or_default();
-                let effective = if aid.is_empty() {
-                    DEFAULT_ACCOUNT_ID.to_string()
-                } else {
-                    aid
-                };
-                effective == filter_acc
-            })
-            .map(|mut item| {
-                if let Some(obj) = item.as_object_mut() {
-                    let aid = obj
-                        .get("accountId")
-                        .and_then(Value::as_str)
-                        .map(store::sanitize_account_id)
-                        .unwrap_or_default();
-                    let resolved_id = if aid.is_empty() && pool.accounts.len() == 1 {
-                        pool.accounts[0].id.clone()
-                    } else {
-                        aid
-                    };
-                    if let Some(acc) = pool.accounts.iter().find(|a| a.id == resolved_id) {
-                        obj.insert("accountId".to_string(), json!(acc.id));
-                        obj.insert("accountLabel".to_string(), json!(acc.label));
-                        obj.insert("cdpPort".to_string(), json!(acc.cdp_port));
-                    }
-                }
-                item
-            })
-            .take(lim)
-            .collect();
+        let conversations = store::list_local_conversations_in(&data_dir, &cfg, &filter_acc, lim);
         Ok(json!({
             "ok": true,
-            "count": trimmed.len(),
+            "count": conversations.len(),
             "liveSidebarIncluded": false,
             "liveNote": "网关未运行，当前展示本地会话账本快照",
-            "conversations": trimmed
+            "conversations": conversations
         }))
     })
     .await

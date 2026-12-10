@@ -8,11 +8,34 @@ use super::models::{DEFAULT_ACCOUNT_ID, DEFAULT_EMBEDDED_SESSION_ID, DEFAULT_PRO
 use super::runtime::read_ark_pool_state_fast;
 use super::store::{
     add_doubao_account_in, count_sessions_by_account, delete_doubao_account_in, import_legacy_from_dir,
-    load_accounts_pool_file_in, load_config_from_dir, mark_doubao_account_healthy_in, mask_secret,
-    normalize_config, parse_env_file, read_voice_credentials_summary, reset_doubao_account_in,
-    save_accounts_pool_file_in, save_config_to_dir, set_doubao_account_strategy_in,
+    list_local_conversations_in, load_accounts_pool_file_in, load_config_from_dir,
+    mark_doubao_account_healthy_in, mask_secret, normalize_config, parse_env_file,
+    read_voice_credentials_summary, reset_doubao_account_in, save_accounts_pool_file_in,
+    save_config_to_dir, sessions_ledger_path_in, set_doubao_account_strategy_in,
     update_doubao_account_in,
 };
+
+#[test]
+fn local_conversations_filter_and_sort_before_limit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    fs::write(
+        sessions_ledger_path_in(dir),
+        r#"{"sessions":[
+            {"conversationId":"older","updatedAt":"2026-12-09T15:03:00+08:00"},
+            {"conversationId":"unknown","updatedAt":"invalid"},
+            {"conversationId":"another-account","accountId":"other","updatedAt":"2026-12-10T00:00:00Z"},
+            {"conversationId":"newest","accountId":"default","updatedAt":"2026-12-09T14:45:00Z"}
+        ]}"#,
+    )
+    .expect("write sessions");
+    let cfg = load_config_from_dir(dir);
+    let rows = list_local_conversations_in(dir, &cfg, DEFAULT_ACCOUNT_ID, 2);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["conversationId"], "newest");
+    assert_eq!(rows[1]["conversationId"], "older");
+    assert_eq!(rows[1]["accountId"], DEFAULT_ACCOUNT_ID);
+}
 
 #[test]
 fn config_normalize_clamps_ports_and_deduplicates_cdp() {

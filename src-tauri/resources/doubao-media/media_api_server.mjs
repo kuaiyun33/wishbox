@@ -16,6 +16,8 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { getDataDir, getEnv } from './env_loader.mjs'
 import {
   getAllDoubaoStatuses,
@@ -63,6 +65,41 @@ const DATA_DIR = getDataDir()
 const PORT = Number(getEnv('MEDIA_API_PORT', '27613'))
 const HOST = '127.0.0.1'
 const DOUBAO_CDP_PORT = Number(getEnv('DOUBAO_CDP_PORT', '9226'))
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url))
+const TASK_NEW_SOUND_PATH = path.join(MODULE_DIR, 'sounds', 'task_new.wav')
+const TASK_SOUND_COOLDOWN_MS = 450
+let lastTaskSoundAt = 0
+
+function isTaskSoundEnabled() {
+  if (process.env.WISHBOX_DISABLE_TASK_SOUND === '1') return false
+  try {
+    const raw = fs.readFileSync(path.join(DATA_DIR, 'config.json'), 'utf8')
+    const cfg = JSON.parse(raw)
+    if (cfg && cfg.taskSoundEnabled === false) return false
+  } catch {
+    // 配置缺失或无法读取时默认开启新任务提示音
+  }
+  return true
+}
+
+/** 收到新的有效生成任务时异步播放轻提示音，带短冷却防止并发批次叠音。 */
+function playNewTaskSound() {
+  if (process.platform !== 'darwin') return
+  const now = Date.now()
+  if (now - lastTaskSoundAt < TASK_SOUND_COOLDOWN_MS) return
+  if (!isTaskSoundEnabled() || !fs.existsSync(TASK_NEW_SOUND_PATH)) return
+  lastTaskSoundAt = now
+  try {
+    const child = spawn('/usr/bin/afplay', ['-v', '0.76', TASK_NEW_SOUND_PATH], {
+      stdio: 'ignore',
+      detached: true,
+    })
+    child.on('error', () => {})
+    child.unref()
+  } catch {
+    // 提示音播放失败不影响生成任务主流程
+  }
+}
 
 class SerialQueue {
   constructor() {
@@ -482,8 +519,10 @@ async function handleImageGeneration(req, res) {
 
   let result
   if (provider === 'ark') {
+    playNewTaskSound()
     result = await generateArkImage({ prompt, out, size: size || '1024x1024', transparent: Boolean(transparent), refs, model: body.model || '', writeXml })
   } else if (provider === 'doubao-cdp' || provider === 'doubao') {
+    playNewTaskSound()
     result = await runDoubaoImage({
       prompt,
       out,
@@ -607,6 +646,8 @@ async function handleVideoGeneration(req, res, { forceDownloadExisting = false }
   const preferUnwatermarked = body.prefer_unwatermarked !== false
   const autoRetryOnRefDrop = body.auto_retry_ref_drop !== false
   const timeout = Number(body.timeout_ms || 360000)
+
+  if (!downloadExisting) playNewTaskSound()
 
   const result = downloadExisting
     ? await fetchDoubaoVideo({
@@ -754,6 +795,8 @@ async function handleDoubaoContinue(req, res) {
     }
   }
 
+  if (expectImage || expectVideo) playNewTaskSound()
+
   const result = await continueDoubaoConversation({
     conversationId,
     accountId,
@@ -873,6 +916,7 @@ async function handleAudioGeneration(req, res) {
 
   let result
   if (provider === 'ark') {
+    playNewTaskSound()
     result = await generateArkAudio({
       prompt,
       out,
@@ -891,6 +935,7 @@ async function handleAudioGeneration(req, res) {
       timeoutMs: Number(body.timeout_ms || 180000),
     })
   } else if (provider === 'local-sfx' || provider === 'local') {
+    playNewTaskSound()
     result = await runLocalSfx({ prompt, preset, out, seed: Number(body.seed || 42), pitch: Number(body.pitch || 1.0), durationScale: Number(body.duration_scale || 1.0) })
   } else {
     return sendJson(res, 400, { ok: false, error: `Unknown audio provider: ${provider}` })
@@ -931,6 +976,7 @@ async function handleSpeechGeneration(req, res) {
 
   let result
   if (provider === 'tts3' || provider === 'tts2') {
+    playNewTaskSound()
     result = await generateOpenSpeechTTS({
       text,
       out,
@@ -943,6 +989,7 @@ async function handleSpeechGeneration(req, res) {
       timeoutMs: Number(body.timeout_ms || 60000),
     })
   } else if (provider === 'ark') {
+    playNewTaskSound()
     result = await generateArkSpeech({
       text,
       out,

@@ -15,10 +15,10 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -31,6 +31,11 @@ const MAX_BUFFER_TRANSFORM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UPSTREAM_CLIENTS: usize = 64;
 const HTTP2_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const HTTP1_FALLBACK_TTL: Duration = Duration::from_secs(300);
+pub(crate) const SSE_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const MIN_SSE_IDLE_TIMEOUT_MS: u64 = 15_000;
+const MAX_SSE_IDLE_TIMEOUT_MS: u64 = 600_000;
+const SSE_PUMP_CHANNEL_CAPACITY: usize = 8;
 const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const CHATGPT_CODEX_COMPACT_URL: &str = "https://chatgpt.com/backend-api/codex/responses/compact";
 const DEFAULT_CODEX_ORIGINATOR: &str = "codex_cli_rs";
@@ -797,7 +802,7 @@ fn handle_http_request(app: AppHandle, mut request: Request) {
         started,
     ) {
         Ok(response) => {
-            let _ = request.respond(response);
+            stream_chunked_response_flushed(request, response);
         }
         Err(failure) => {
             let status = failure.status;
@@ -1601,13 +1606,270 @@ pub(crate) fn invalidate_upstream_client(key: &UpstreamClientKey, record_h2_fail
     drop(removed);
 }
 
-fn is_probable_h2_transport_error(message: &str) -> bool {
+/// 展开 `std::error::Error::source()` 链路，避免 `request or response body error` 吞掉底层 hyper/h2/tls 原因。
+pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
+/// 替代 `tiny_http::Request::respond` 发送未知长度的 HTTP/1.1 分块响应：
+/// 1. 每次读取到上游分片（含 SSE `: keepalive\n\n` 心跳）后立即 `flush()`，避免 1KB `BufWriter` 滞留；
+/// 2. 上游读取中途返回 `Err` 时仍显式写入 `0\r\n\r\n` 并 `flush()`，彻底规避 `tiny_http 0.12` + `chunked_transfer 1.5`
+///    因提前 `?` 返回跳过 `flush()` 导致 keep-alive 连接静默挂死 300 秒（`idle timeout waiting for SSE`）的问题。
+pub(crate) fn stream_chunked_response_flushed(
+    request: Request,
+    response: Response<Box<dyn Read + Send>>,
+) {
+    if request.method() == &Method::Head
+        || response.data_length().is_some()
+        || *request.http_version() < tiny_http::HTTPVersion(1, 1)
+    {
+        let _ = request.respond(response);
+        return;
+    }
+
+    let status = response.status_code();
+    let client_wants_close = request.headers().iter().any(|h| {
+        h.field.equiv("Connection") && h.value.as_str().to_ascii_lowercase().contains("close")
+    });
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nServer: tiny-http (Rust)\r\nDate: {}\r\n",
+        status.0,
+        status.default_reason_phrase(),
+        chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT"),
+    );
+    for h in response.headers() {
+        let name = h.field.as_str().as_str();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("server")
+            || name.eq_ignore_ascii_case("date")
+        {
+            continue;
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(h.value.as_str());
+        head.push_str("\r\n");
+    }
+    if client_wants_close {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("Transfer-Encoding: chunked\r\n\r\n");
+
+    let mut reader = response.into_reader();
+    let mut writer = request.into_writer();
+    if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => {
+                let _ = writer.write_all(b"0\r\n\r\n");
+                let _ = writer.flush();
+                break;
+            }
+            Ok(n) => {
+                let size_line = format!("{n:x}\r\n");
+                if writer.write_all(size_line.as_bytes()).is_err()
+                    || writer.write_all(&buf[..n]).is_err()
+                    || writer.write_all(b"\r\n").is_err()
+                    || writer.flush().is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// 为阻塞式上游 SSE 读取器增加有界通道泵、完整事件边界心跳（`: keepalive\n\n`）以及真实空闲超时熔断。
+pub(crate) struct IdleGuardedSseReader {
+    rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    keepalive_interval: Duration,
+    idle_timeout: Duration,
+    last_activity: Instant,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    tail: [u8; 4],
+    tail_len: usize,
+    done: bool,
+}
+
+impl IdleGuardedSseReader {
+    pub(crate) fn wrap(
+        inner: Box<dyn Read + Send>,
+        keepalive_interval: Duration,
+        idle_timeout: Duration,
+    ) -> Box<dyn Read + Send> {
+        let (tx, rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(SSE_PUMP_CHANNEL_CAPACITY);
+        let reader_slot = Arc::new(Mutex::new(Some(inner)));
+        let thread_slot = Arc::clone(&reader_slot);
+        let spawned = thread::Builder::new()
+            .name("codex-sse-pump".to_string())
+            .spawn(move || {
+                let Some(mut reader) = thread_slot.lock().ok().and_then(|mut g| g.take()) else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx.send(Ok(Vec::new()));
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => Box::new(Self {
+                rx,
+                keepalive_interval: keepalive_interval.max(Duration::from_millis(10)),
+                idle_timeout: idle_timeout.max(Duration::from_millis(20)),
+                last_activity: Instant::now(),
+                pending: Vec::new(),
+                pending_pos: 0,
+                tail: [0; 4],
+                tail_len: 0,
+                done: false,
+            }),
+            Err(_) => reader_slot
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_else(|| Box::new(Cursor::new(Vec::new()))),
+        }
+    }
+
+    fn push_tail(&mut self, bytes: &[u8]) {
+        for &b in bytes.iter().rev().take(4).rev() {
+            if self.tail_len < 4 {
+                self.tail[self.tail_len] = b;
+                self.tail_len += 1;
+            } else {
+                self.tail.rotate_left(1);
+                self.tail[3] = b;
+            }
+        }
+    }
+
+    fn at_event_boundary(&self) -> bool {
+        if self.tail_len == 0 {
+            return true;
+        }
+        let slice = &self.tail[..self.tail_len];
+        slice.ends_with(b"\n\n") || slice.ends_with(b"\r\n\r\n")
+    }
+}
+
+impl Read for IdleGuardedSseReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.done {
+            return Ok(0);
+        }
+        if self.pending_pos < self.pending.len() {
+            let remaining = &self.pending[self.pending_pos..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pending_pos += n;
+            if self.pending_pos >= self.pending.len() {
+                self.pending.clear();
+                self.pending_pos = 0;
+            }
+            return Ok(n);
+        }
+
+        loop {
+            let elapsed = self.last_activity.elapsed();
+            if elapsed >= self.idle_timeout {
+                self.done = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "上游 SSE 空闲超时（{}s 内未收到任何数据）",
+                        self.idle_timeout.as_secs().max(1)
+                    ),
+                ));
+            }
+            let wait = self.keepalive_interval.min(self.idle_timeout.saturating_sub(elapsed));
+            match self.rx.recv_timeout(wait) {
+                Ok(Ok(bytes)) if bytes.is_empty() => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                Ok(Ok(bytes)) => {
+                    self.last_activity = Instant::now();
+                    self.push_tail(&bytes);
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        self.pending = bytes;
+                        self.pending_pos = n;
+                    }
+                    return Ok(n);
+                }
+                Ok(Err(err)) => {
+                    self.done = true;
+                    return Err(err);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.last_activity.elapsed() >= self.idle_timeout {
+                        self.done = true;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "上游 SSE 空闲超时（{}s 内未收到任何数据）",
+                                self.idle_timeout.as_secs().max(1)
+                            ),
+                        ));
+                    }
+                    if self.at_event_boundary() && buf.len() >= SSE_KEEPALIVE_FRAME.len() {
+                        buf[..SSE_KEEPALIVE_FRAME.len()].copy_from_slice(SSE_KEEPALIVE_FRAME);
+                        return Ok(SSE_KEEPALIVE_FRAME.len());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn is_probable_h2_transport_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("http2")
         || lower.contains("h2 protocol")
         || lower.contains("goaway")
         || lower.contains("stream error")
+        || lower.contains("stream closed")
         || lower.contains("connection reset")
+        || lower.contains("connection closed before message completed")
+        || lower.contains("request or response body error")
+        || lower.contains("error reading a body from connection")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe")
         || lower.contains("tls")
 }
 
@@ -1958,7 +2220,6 @@ const MAX_SSE_PEEK_BYTES: usize = 256 * 1024;
 pub(crate) enum SsePeekOutcome {
     Ready {
         prefix: Vec<u8>,
-        deferred_error: Option<std::io::Error>,
         reason: &'static str,
     },
     RetryableFailure {
@@ -1966,23 +2227,15 @@ pub(crate) enum SsePeekOutcome {
         category: &'static str,
         message: String,
         cooldown_opts: FailureCooldownOptions,
+        raw_prefix: Vec<u8>,
     },
-}
-
-struct OnceErrorReader(Option<std::io::Error>);
-
-impl Read for OnceErrorReader {
-    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        match self.0.take() {
-            Some(err) => Err(err),
-            None => Ok(0),
-        }
-    }
+    TransportError(String),
 }
 
 /// 在向客户端提交 HTTP 200 响应头前预读上游 Responses SSE 前导帧（如 `response.created` / `in_progress` / `metadata`）。
 /// 若在首条实际输出（或非 reasoning 输出项、完成事件）前收到可重试流内错误（如 `server_is_overloaded`）或空 EOF，
-/// 返回 `RetryableFailure` 供 `handle_proxy_request` 在当次请求内透明切换账号；否则保留全部已读字节原样回放。
+/// 返回 `RetryableFailure` 供 `handle_proxy_request` 在当次请求内透明切换账号；若遇到网络断流或空闲超时，
+/// 返回 `TransportError` 以便驱逐坏连接池并优先在原亲和账号重试；否则保留全部已读字节原样回放。
 pub(crate) fn peek_upstream_sse_before_commit(
     reader: &mut dyn Read,
     started: Instant,
@@ -2004,6 +2257,7 @@ pub(crate) fn peek_upstream_sse_before_commit(
                             category,
                             message: msg.to_string(),
                             cooldown_opts,
+                            raw_prefix: prefix,
                         };
                     }
                 } else if probe.usage.total_tokens == 0 && !probe.has_started_output() {
@@ -2012,16 +2266,20 @@ pub(crate) fn peek_upstream_sse_before_commit(
                         category: "empty_completion",
                         message: "上游返回空响应（HTTP 200，无输出增量、无 token 用量）".to_string(),
                         cooldown_opts: FailureCooldownOptions::default(),
+                        raw_prefix: prefix,
                     };
                 }
                 return SsePeekOutcome::Ready {
                     prefix,
-                    deferred_error: None,
                     reason: "eof",
                 };
             }
             Ok(n) => {
                 let slice = &chunk[..n];
+                // 跳过 IdleGuardedSseReader 注入的本地心跳，避免污染回放前缀
+                if slice == SSE_KEEPALIVE_FRAME {
+                    continue;
+                }
                 prefix.extend_from_slice(slice);
                 probe.observe(slice);
                 if let Some(msg) = probe.error.as_deref() {
@@ -2033,11 +2291,11 @@ pub(crate) fn peek_upstream_sse_before_commit(
                             category,
                             message: msg.to_string(),
                             cooldown_opts,
+                            raw_prefix: prefix,
                         };
                     }
                     return SsePeekOutcome::Ready {
                         prefix,
-                        deferred_error: None,
                         reason: "non_retryable_error",
                     };
                 }
@@ -2051,20 +2309,11 @@ pub(crate) fn peek_upstream_sse_before_commit(
                     None
                 };
                 if let Some(reason) = ready_reason {
-                    return SsePeekOutcome::Ready {
-                        prefix,
-                        deferred_error: None,
-                        reason,
-                    };
+                    return SsePeekOutcome::Ready { prefix, reason };
                 }
             }
             Err(err) => {
-                // 预读阶段遇到网络 IO 错误不误冷账号，保留原始错误透传给下游响应流收尾逻辑
-                return SsePeekOutcome::Ready {
-                    prefix,
-                    deferred_error: Some(err),
-                    reason: "io_error",
-                };
+                return SsePeekOutcome::TransportError(format_error_chain(&err));
             }
         }
     }
@@ -2434,7 +2683,7 @@ fn handle_proxy_request(
             strip_turn_state,
         );
 
-        let (mut upstream_resp, upstream_protocol, actual_upstream_model) = match send_outcome {
+        let (upstream_resp, upstream_protocol, actual_upstream_model) = match send_outcome {
             Ok(tuple) => tuple,
             Err(err_msg) => {
                 // 对齐 cockpit-tools：共享网络/传输/连接超时不是坏凭据，绝不把账号打进冷却！
@@ -2661,6 +2910,26 @@ fn handle_proxy_request(
         let expect_responses_sse = (upstream_protocol == "codex_oauth_responses"
             && client_protocol != ClientProtocol::ResponsesCompact)
             || (upstream_protocol == "provider_responses" && upstream_is_sse);
+        let sse_idle_timeout = Duration::from_millis(
+            collection
+                .timeouts
+                .stream_idle_timeout_ms
+                .clamp(MIN_SSE_IDLE_TIMEOUT_MS, MAX_SSE_IDLE_TIMEOUT_MS),
+        );
+        let has_alternate_for_failover = credential_attempts + 1 < max_attempts
+            && select_upstream_account(
+                collection,
+                api_key,
+                &current_store.profiles,
+                &upstream_model,
+                session_id.as_deref(),
+                None,
+                &attempted,
+                is_image,
+            )
+            .is_ok();
+        let can_retry_transport = has_alternate_for_failover
+            || same_account_network_retries < MAX_SAME_ACCOUNT_NETWORK_RETRIES;
         let peek_skip_reason: Option<String> = if status >= 400 {
             Some("http_error".to_string())
         } else if is_image {
@@ -2669,103 +2938,175 @@ fn handle_proxy_request(
             Some("immediate_sse".to_string())
         } else if !expect_responses_sse {
             Some(format!("non_sse:{upstream_protocol}:{upstream_ct_raw}"))
-        } else if credential_attempts + 1 >= max_attempts {
+        } else if !has_alternate_for_failover && !can_retry_transport {
             Some(format!("retry_budget:{credential_attempts}/{max_attempts}"))
-        } else if select_upstream_account(
-            collection,
-            api_key,
-            &current_store.profiles,
-            &upstream_model,
-            session_id.as_deref(),
-            None,
-            &attempted,
-            is_image,
-        )
-        .is_err()
-        {
-            Some("no_alternate".to_string())
         } else {
             None
         };
-        let mut peek_trace: Option<String> = None;
-        let upstream_body: Box<dyn Read + Send> = if peek_skip_reason.is_none() {
-            match peek_upstream_sse_before_commit(&mut upstream_resp, attempt_started, now_ms) {
-                SsePeekOutcome::RetryableFailure {
-                    status: synth_status,
-                    category,
-                    message,
-                    cooldown_opts,
-                } => {
-                    if mark_account_failure(
-                        &selected.id,
-                        Some(synth_status),
-                        category,
-                        &message,
-                        collection.disable_cooling,
-                        cooldown_opts,
-                    ) {
-                        let _ = app.emit("codex-service://updated", ());
-                    }
-                    if cooldown_opts.confirmed_quota && selected.api_config.is_none() {
-                        trigger_quota_probe_for_account_debounced(app.clone(), selected.id.clone());
-                    }
-                    if let Some(ref key) = session_id {
-                        clear_session_affinity_if_owner(Some(key), &selected.id);
-                        delete_session_affinity_if_owner(&app, key, &selected.id);
-                    }
-                    let mut entry = json!({
-                        "sequence": sequence,
-                        "accountId": selected.id,
-                        "alias": selected.alias,
-                        "status": synth_status,
-                        "httpStatus": status,
-                        "latencyMs": attempt_started.elapsed().as_millis() as u64,
-                        "success": false,
-                        "error": message,
-                        "note": "pre_output_sse_failover"
-                    });
-                    if let Some(ms) = cooldown_opts.retry_after_ms {
-                        entry["cooldownMs"] = json!(ms);
-                    }
-                    attempt_records.push(entry);
-                    last_failure = Some(ProxyFailure {
-                        status: synth_status,
-                        category: category.to_string(),
-                        message,
-                        account_id: selected.id.clone(),
-                        account_alias: selected.alias.clone(),
-                        account_email: selected.summary.email.clone().unwrap_or_default(),
-                        requested_model: requested_model.clone(),
-                        upstream_model: actual_upstream_model,
-                        session_id: session_id.clone(),
-                        thread_id: thread_id.clone(),
-                        attempts_json: None,
-                    });
-                    credential_attempts = credential_attempts.saturating_add(1);
-                    drop(conn_guard);
-                    continue;
-                }
-                SsePeekOutcome::Ready {
-                    prefix,
-                    deferred_error: Some(err),
-                    reason,
-                } => {
-                    peek_trace = Some(format!("ready:{reason}:{}B", prefix.len()));
-                    Box::new(Cursor::new(prefix).chain(OnceErrorReader(Some(err))))
-                }
-                SsePeekOutcome::Ready {
-                    prefix,
-                    deferred_error: None,
-                    reason,
-                } => {
-                    peek_trace = Some(format!("ready:{reason}:{}B", prefix.len()));
-                    Box::new(Cursor::new(prefix).chain(upstream_resp))
-                }
-            }
+        let already_idle_guarded = status < 400 && !is_image && (expect_responses_sse || upstream_is_sse);
+        let mut raw_upstream: Box<dyn Read + Send> = if already_idle_guarded {
+            IdleGuardedSseReader::wrap(Box::new(upstream_resp), SSE_KEEPALIVE_INTERVAL, sse_idle_timeout)
         } else {
-            peek_trace = peek_skip_reason.map(|r| format!("skip:{r}"));
             Box::new(upstream_resp)
         };
+        let (upstream_body, peek_trace): (Box<dyn Read + Send>, Option<String>) =
+            if peek_skip_reason.is_none() {
+                match peek_upstream_sse_before_commit(raw_upstream.as_mut(), attempt_started, now_ms)
+                {
+                    SsePeekOutcome::RetryableFailure {
+                        status: synth_status,
+                        category,
+                        message,
+                        cooldown_opts,
+                        raw_prefix,
+                    } if has_alternate_for_failover => {
+                        if mark_account_failure(
+                            &selected.id,
+                            Some(synth_status),
+                            category,
+                            &message,
+                            collection.disable_cooling,
+                            cooldown_opts,
+                        ) {
+                            let _ = app.emit("codex-service://updated", ());
+                        }
+                        if cooldown_opts.confirmed_quota && selected.api_config.is_none() {
+                            trigger_quota_probe_for_account_debounced(
+                                app.clone(),
+                                selected.id.clone(),
+                            );
+                        }
+                        if let Some(ref key) = session_id {
+                            clear_session_affinity_if_owner(Some(key), &selected.id);
+                            delete_session_affinity_if_owner(&app, key, &selected.id);
+                        }
+                        let mut entry = json!({
+                            "sequence": sequence,
+                            "accountId": selected.id,
+                            "alias": selected.alias,
+                            "status": synth_status,
+                            "httpStatus": status,
+                            "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                            "success": false,
+                            "error": message,
+                            "note": "pre_output_sse_failover"
+                        });
+                        if let Some(ms) = cooldown_opts.retry_after_ms {
+                            entry["cooldownMs"] = json!(ms);
+                        }
+                        let _ = raw_prefix;
+                        attempt_records.push(entry);
+                        last_failure = Some(ProxyFailure {
+                            status: synth_status,
+                            category: category.to_string(),
+                            message,
+                            account_id: selected.id.clone(),
+                            account_alias: selected.alias.clone(),
+                            account_email: selected.summary.email.clone().unwrap_or_default(),
+                            requested_model: requested_model.clone(),
+                            upstream_model: actual_upstream_model,
+                            session_id: session_id.clone(),
+                            thread_id: thread_id.clone(),
+                            attempts_json: None,
+                        });
+                        credential_attempts = credential_attempts.saturating_add(1);
+                        drop(conn_guard);
+                        continue;
+                    }
+                    SsePeekOutcome::RetryableFailure { raw_prefix, .. } => {
+                        let len = raw_prefix.len();
+                        (
+                            Box::new(Cursor::new(raw_prefix).chain(raw_upstream)),
+                            Some(format!("passthrough:no_alternate:{len}B")),
+                        )
+                    }
+                    SsePeekOutcome::TransportError(err_msg) => {
+                        // 首条实际输出前出现断流或空闲超时：立即驱逐坏连接池（必要时降级 HTTP/1.1），
+                        // 优先在原亲和账号重建连接重试 1 次保住 Prompt Cache，否则切到备用账号。
+                        invalidate_upstream_client(
+                            &client_key,
+                            is_probable_h2_transport_error(&err_msg),
+                        );
+                        let prefer_affinity_retry =
+                            should_retry_same_affinity_account_on_network_error(
+                                &selected.id,
+                                session_bound_account.as_deref(),
+                                turn_state_owner.as_deref(),
+                                tried_other_account,
+                                same_account_network_retries,
+                            );
+                        let note = if prefer_affinity_retry {
+                            "pre_output_sse_affinity_retry"
+                        } else if has_alternate_for_failover {
+                            "pre_output_sse_transport_failover"
+                        } else {
+                            "pre_output_sse_same_account_retry"
+                        };
+                        attempt_records.push(json!({
+                            "sequence": sequence,
+                            "accountId": selected.id,
+                            "alias": selected.alias,
+                            "status": 502,
+                            "httpStatus": status,
+                            "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                            "success": false,
+                            "error": err_msg,
+                            "note": note
+                        }));
+                        last_failure = Some(ProxyFailure {
+                            status: 502,
+                            category: "stream_transport_error".to_string(),
+                            message: err_msg,
+                            account_id: selected.id.clone(),
+                            account_alias: selected.alias.clone(),
+                            account_email: selected.summary.email.clone().unwrap_or_default(),
+                            requested_model: requested_model.clone(),
+                            upstream_model: actual_upstream_model,
+                            session_id: session_id.clone(),
+                            thread_id: thread_id.clone(),
+                            attempts_json: None,
+                        });
+                        if prefer_affinity_retry {
+                            let delay_ms = SAME_ACCOUNT_NETWORK_RETRY_DELAYS_MS
+                                [usize::from(same_account_network_retries)];
+                            same_account_network_retries =
+                                same_account_network_retries.saturating_add(1);
+                            attempted.remove(&selected.id);
+                            drop(conn_guard);
+                            thread::sleep(Duration::from_millis(delay_ms));
+                            skip_next_retry_sleep = true;
+                            continue;
+                        }
+                        if has_alternate_for_failover {
+                            credential_attempts = credential_attempts.saturating_add(1);
+                            drop(conn_guard);
+                            continue;
+                        }
+                        if same_account_network_retries < MAX_SAME_ACCOUNT_NETWORK_RETRIES {
+                            let delay_ms = SAME_ACCOUNT_NETWORK_RETRY_DELAYS_MS
+                                [usize::from(same_account_network_retries)];
+                            same_account_network_retries =
+                                same_account_network_retries.saturating_add(1);
+                            attempted.remove(&selected.id);
+                            drop(conn_guard);
+                            thread::sleep(Duration::from_millis(delay_ms));
+                            skip_next_retry_sleep = true;
+                            continue;
+                        }
+                        drop(conn_guard);
+                        break;
+                    }
+                    SsePeekOutcome::Ready { prefix, reason } => {
+                        let len = prefix.len();
+                        (
+                            Box::new(Cursor::new(prefix).chain(raw_upstream)),
+                            Some(format!("ready:{reason}:{len}B")),
+                        )
+                    }
+                }
+            } else {
+                (raw_upstream, peek_skip_reason.map(|r| format!("skip:{r}")))
+            };
 
         // 成功或不可重试的确定响应 -> 绑定并持久化会话亲和、记录上游 x-codex-turn-state 归属并构建返回流
         if status < 400 && !is_image {
@@ -2816,9 +3157,11 @@ fn handle_proxy_request(
             api_key.clone(),
             selected,
             conn_guard,
+            client_key,
             status,
             upstream_headers,
             upstream_body,
+            already_idle_guarded,
             client_protocol,
             upstream_protocol,
             requested_model,
@@ -3083,7 +3426,7 @@ fn send_to_upstream(
     let resp = req
         .body(body_bytes)
         .send()
-        .map_err(|e| format!("请求 ChatGPT Codex 上游失败：{e}"))?;
+        .map_err(|e| format!("请求 ChatGPT Codex 上游失败：{}", format_error_chain(&e)))?;
 
     Ok((resp, "codex_oauth_responses".to_string(), upstream_model.to_string()))
 }
@@ -3116,9 +3459,11 @@ fn build_client_response(
     api_key: ServiceApiKey,
     profile: AccountProfile,
     conn_guard: ConnectionGuard,
+    client_key: UpstreamClientKey,
     status: u16,
     upstream_headers: reqwest::header::HeaderMap,
     mut upstream: Box<dyn Read + Send>,
+    already_idle_guarded: bool,
     client_protocol: ClientProtocol,
     upstream_protocol: String,
     requested_model: String,
@@ -3292,11 +3637,24 @@ fn build_client_response(
         headers.push(h);
     }
 
-    let final_reader: Box<dyn Read + Send> =
-        if collection.immediate_sse_response && content_type.starts_with("text/event-stream") {
-            Box::new(Cursor::new(b": accepted\n\n".to_vec()).chain(body_reader))
+    let guarded_reader: Box<dyn Read + Send> =
+        if !already_idle_guarded && content_type.starts_with("text/event-stream") {
+            let idle_timeout = Duration::from_millis(
+                collection
+                    .timeouts
+                    .stream_idle_timeout_ms
+                    .clamp(MIN_SSE_IDLE_TIMEOUT_MS, MAX_SSE_IDLE_TIMEOUT_MS),
+            );
+            IdleGuardedSseReader::wrap(body_reader, SSE_KEEPALIVE_INTERVAL, idle_timeout)
         } else {
             body_reader
+        };
+
+    let final_reader: Box<dyn Read + Send> =
+        if collection.immediate_sse_response && content_type.starts_with("text/event-stream") {
+            Box::new(Cursor::new(b": accepted\n\n".to_vec()).chain(guarded_reader))
+        } else {
+            guarded_reader
         };
 
     let observed = ObservedResponseReader::new(
@@ -3323,7 +3681,8 @@ fn build_client_response(
         started,
         status,
         None,
-    );
+    )
+    .with_client_key(client_key);
 
     Ok(Response::new(
         StatusCode(status),
@@ -3705,6 +4064,7 @@ pub(crate) struct ObservedResponseReader {
     api_key: ServiceApiKey,
     profile: AccountProfile,
     _conn_guard: ConnectionGuard,
+    client_key: Option<UpstreamClientKey>,
     client_protocol: ClientProtocol,
     upstream_protocol: String,
     requested_model: String,
@@ -3890,6 +4250,7 @@ impl ObservedResponseReader {
             api_key,
             profile,
             _conn_guard: conn_guard,
+            client_key: None,
             client_protocol,
             upstream_protocol,
             requested_model,
@@ -3912,6 +4273,11 @@ impl ObservedResponseReader {
             eof_reached: false,
             finished: false,
         }
+    }
+
+    fn with_client_key(mut self, client_key: UpstreamClientKey) -> Self {
+        self.client_key = Some(client_key);
+        self
     }
 
     #[cfg(test)]
@@ -4113,13 +4479,20 @@ impl Read for ObservedResponseReader {
             }
             Ok(n) => {
                 let chunk = &buf[..n];
-                self.probe.observe(chunk);
-                self.completion.observe(chunk);
-                self.flush_observed_turn_states();
+                // 跳过本地保活注释帧，避免污染 TTFT、负载快照与流完成探针
+                if chunk != SSE_KEEPALIVE_FRAME {
+                    self.probe.observe(chunk);
+                    self.completion.observe(chunk);
+                    self.flush_observed_turn_states();
+                }
                 Ok(n)
             }
             Err(err) => {
-                self.finalize(Some(err.to_string()), false);
+                let err_msg = format_error_chain(&err);
+                if let Some(ref key) = self.client_key {
+                    invalidate_upstream_client(key, is_probable_h2_transport_error(&err_msg));
+                }
+                self.finalize(Some(err_msg), false);
                 Err(err)
             }
         }

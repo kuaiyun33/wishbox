@@ -181,6 +181,12 @@ export function findSessionLedgerEntry(conversationId) {
   return readSessionLedger().find((s) => String(s.conversationId) === id) || null
 }
 
+/** 会话更新时间（Unix 毫秒），无有效更新时间的会话排在末尾。 */
+function sessionUpdatedAtMs(session) {
+  const ms = Date.parse(session.updatedAt)
+  return Number.isFinite(ms) ? ms : -Infinity
+}
+
 /** 原子写入/更新本地豆包会话账本（最多保留最近 200 条会话，强记录 accountId / accountLabel / cdpPort 绑定关系）。 */
 export function upsertSessionLedger(entry) {
   if (!entry?.conversationId) return null
@@ -221,6 +227,7 @@ export function upsertSessionLedger(entry) {
   }
   if (idx >= 0) list.splice(idx, 1)
   list.unshift(merged)
+  list.sort((a, b) => sessionUpdatedAtMs(b) - sessionUpdatedAtMs(a))
   const trimmed = list.slice(0, SESSION_LEDGER_CAP)
   try {
     const file = getSessionLedgerFile()
@@ -4548,15 +4555,18 @@ export async function listDoubaoConversations({
     })
   }
 
-  // 多账号合并时按 updatedAt 倒序排列（保持无时间戳的实时侧栏条目在合理位置）
-  if (targetAccounts.length > 1) {
-    merged.sort((a, b) => {
-      if (a.updatedAt && b.updatedAt) return String(b.updatedAt).localeCompare(String(a.updatedAt))
-      if (a.updatedAt && !b.updatedAt) return -1
-      if (!a.updatedAt && b.updatedAt) return 1
-      return Number(Boolean(b.active)) - Number(Boolean(a.active))
-    })
-  }
+  // 先排定更新时间再截取最近会话。无时间记录的会话优先展示当前打开的会话。
+  merged.sort((a, b) => {
+    const aTime = sessionUpdatedAtMs(a)
+    const bTime = sessionUpdatedAtMs(b)
+    if (aTime !== bTime) return bTime - aTime
+    if (!Number.isFinite(aTime)) {
+      if (a.active !== b.active) return Number(b.active) - Number(a.active)
+      if (a.inLiveSidebar !== b.inLiveSidebar) return Number(b.inLiveSidebar) - Number(a.inLiveSidebar)
+      if (a.inLiveSidebar) return a.accountId.localeCompare(b.accountId)
+    }
+    return a.conversationId.localeCompare(b.conversationId)
+  })
 
   const liveNote = notes.join('；') || null
   return {

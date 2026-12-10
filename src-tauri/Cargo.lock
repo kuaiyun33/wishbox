@@ -3153,6 +3153,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-quick-look-thumbnailing"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac8e00da1ca87ffe3ea8d20981026f013df91072a140432f0f88da9a356d9b3c"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-uniform-type-identifiers",
+]
+
+[[package]]
 name = "objc2-screen-capture-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6463,6 +6478,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
+ "objc2-quick-look-thumbnailing",
  "objc2-screen-capture-kit",
  "objc2-service-management",
  "objc2-uniform-type-identifiers",
@@ -6472,6 +6488,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustls",
  "security-framework 3.7.0",
  "serde",
  "serde_json",
@@ -6483,6 +6500,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-window-state",
  "tempfile",
+ "thiserror 2.0.21",
  "tiny_http",
  "tokio",
  "toml_edit 0.22.27",

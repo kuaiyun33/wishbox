@@ -5,6 +5,7 @@ import { VuiButton, VuiSwitch } from "vueui";
 import { useSnaptransEvents } from "../composables/useSnaptransEvents";
 import { autoLoginPath, doubaoMediaPath, tools } from "../features/registry";
 import { useAutoLoginStore } from "../stores/autoLogin";
+import { useNearbyStore } from "../stores/nearby";
 import { useDoubaoMediaStore } from "../stores/doubaoMedia";
 import { toMessage, useSettingsStore } from "../stores/settings";
 import { useSnaptransStore } from "../stores/snaptrans";
@@ -60,6 +61,7 @@ export default defineComponent({
 
     if (desktop) {
       useSnaptransEvents();
+      const nearby = useNearbyStore();
       const settings = useSettingsStore();
       const snaptrans = useSnaptransStore();
 
@@ -83,6 +85,7 @@ export default defineComponent({
 
       onMounted(() => {
         refreshSystemState();
+        void nearby.start();
         window.addEventListener("focus", handleWindowFocus);
         void doubaoMedia.ensureAlertListening();
         void autoLogin.ensureListening((request) => {
@@ -96,6 +99,7 @@ export default defineComponent({
         window.removeEventListener("focus", handleWindowFocus);
         autoLogin.stopListening();
         doubaoMedia.stopAlertListening();
+        nearby.stop();
       });
     }
 

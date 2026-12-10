@@ -9,6 +9,8 @@ mod embedded_browser;
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
 mod model_pricing;
+mod memo;
+mod nearby;
 mod settings;
 mod snaptrans;
 mod winlog;
@@ -371,8 +373,53 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(settings::notice::PendingNotices::default())
+        .manage(nearby::session::Nearby::default())
         .invoke_handler({
             let handle: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+                nearby::commands::nearby_settings,
+                nearby::commands::nearby_join,
+                nearby::commands::nearby_cancel_join,
+                nearby::commands::nearby_discover,
+                nearby::commands::nearby_rediscover,
+                nearby::commands::nearby_disconnect,
+                nearby::commands::nearby_sync,
+                nearby::commands::nearby_events,
+                nearby::commands::nearby_history,
+                nearby::commands::nearby_send_text,
+                nearby::commands::nearby_delete,
+                nearby::commands::nearby_clear,
+                nearby::commands::nearby_rename,
+                nearby::commands::nearby_choose_files,
+                nearby::commands::nearby_send_file,
+                nearby::commands::nearby_send_image,
+                nearby::commands::nearby_transfers,
+                nearby::commands::nearby_file_action,
+                nearby::commands::nearby_choose_receive_folder,
+                nearby::commands::nearby_open_receive_folder,
+                nearby::commands::nearby_reset_receive_folder,
+                nearby::commands::nearby_alert,
+                nearby::commands::nearby_open_file,
+                nearby::commands::nearby_save_file,
+                nearby::commands::nearby_preview,
+                nearby::commands::nearby_thumbnail,
+                nearby::commands::nearby_file_path,
+                nearby::commands::nearby_quick_look,
+                nearby::commands::nearby_open_link,
+                memo::commands::memo_snapshot,
+                memo::commands::memo_save_category,
+                memo::commands::memo_reorder_categories,
+                memo::commands::memo_delete_category,
+                memo::commands::memo_save_item,
+                memo::commands::memo_toggle_pin,
+                memo::commands::memo_move_category,
+                memo::commands::memo_trash_items,
+                memo::commands::memo_restore_items,
+                memo::commands::memo_delete_permanently,
+                memo::commands::memo_empty_trash,
+                memo::commands::memo_export_json,
+                memo::commands::memo_import_json,
+                memo::commands::memo_export_markdown,
+                memo::commands::memo_open_data_dir,
                 #[cfg(target_os = "macos")]
                 browser::commands::browser_read,
                 #[cfg(target_os = "macos")]
@@ -609,10 +656,12 @@ pub fn run() {
                     || cmd.starts_with("codex_service_")
                     || cmd.starts_with("doubao_media_")
                     || cmd.starts_with("embedded_browser_")
-                    || cmd.starts_with("model_pricing_"))
+                    || cmd.starts_with("model_pricing_")
+                    || cmd.starts_with("memo_")
+                    || cmd.starts_with("nearby_"))
                     && invoke.message.webview_ref().label() != "main"
                 {
-                    invoke.resolver.reject("账号与服务命令仅允许在主窗口调用");
+                    invoke.resolver.reject("此命令仅允许在主窗口调用");
                     return true;
                 }
                 handle(invoke)

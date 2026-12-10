@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSCameraUsageDescription</key>
+    <string>局域网传输需要使用摄像头扫描电脑端的共享群组二维码。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>随心百宝通过局域网连接电脑并同步消息和文件。</string>
+</dict>
+</plist>

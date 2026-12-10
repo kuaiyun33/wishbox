@@ -1,0 +1,93 @@
+.tb-sortable-list {
+  min-width: 0;
+}
+
+.tb-sortable-item {
+  min-width: 0;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease;
+}
+
+.tb-sortable-list.is-draggable > .tb-sortable-item {
+  cursor: grab;
+}
+
+.tb-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--app-muted, var(--app-muted));
+  opacity: 0.38;
+  cursor: grab;
+  transition: opacity 140ms ease, color 140ms ease;
+}
+
+.tb-sortable-item:hover .tb-drag-handle,
+.tb-sortable-chosen .tb-drag-handle,
+.tb-sortable-fallback .tb-drag-handle {
+  opacity: 0.88;
+  color: var(--app-muted);
+}
+
+.tb-sortable-ghost {
+  position: relative;
+  border-radius: 8px;
+  background: var(--app-accent-soft, rgba(34, 160, 85, 0.12)) !important;
+  outline: 1.5px dashed color-mix(in srgb, var(--app-accent, #22a055) 72%, transparent) !important;
+  outline-offset: -1.5px;
+  box-shadow: none !important;
+}
+
+.tb-sortable-ghost > * {
+  opacity: 0.18 !important;
+}
+
+.tb-sortable-chosen {
+  cursor: grabbing !important;
+}
+
+.tb-sortable-fallback {
+  box-sizing: border-box !important;
+  border-radius: 8px !important;
+  background: var(--app-surface, #1f2228) !important;
+  color: var(--app-text, #f4f4f6) !important;
+  border: 1px solid color-mix(in srgb, var(--app-accent, #22a055) 58%, var(--app-border, rgba(255, 255, 255, 0.14))) !important;
+  box-shadow:
+    0 14px 32px rgba(0, 0, 0, 0.36),
+    0 3px 10px rgba(0, 0, 0, 0.2) !important;
+  opacity: 0.96 !important;
+  transform: scale(1.018);
+  pointer-events: none !important;
+  z-index: 9999 !important;
+  cursor: grabbing !important;
+  margin: 0 !important;
+  overflow: hidden;
+}
+
+html[data-appearance="light"] .tb-sortable-fallback {
+  background: #ffffff !important;
+  color: var(--app-text, #141a16) !important;
+  box-shadow:
+    0 12px 28px rgba(16, 24, 19, 0.16),
+    0 2px 8px rgba(16, 24, 19, 0.08) !important;
+}
+
+.tb-sortable-fallback .mm-cat-row__ops,
+.tb-sortable-ghost .mm-cat-row__ops {
+  display: none !important;
+}
+
+.tb-sortable-fallback .mm-cat-row__count,
+.tb-sortable-ghost .mm-cat-row__count {
+  display: inline-flex !important;
+}
+
+.tb-sortable-drag {
+  opacity: 0 !important;
+}
+
+body.tb-is-sorting,
+body.tb-is-sorting * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
