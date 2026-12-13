@@ -276,7 +276,8 @@ export interface DoubaoAccountEntry {
   running: boolean;
   cdpAlive: boolean;
   loggedIn: boolean | null;
-  hasVerification: boolean;
+  /** 页面暂不可读时为 null。 */
+  hasVerification: boolean | null;
   mode: WorkerMode;
   href: string;
   pending: number;

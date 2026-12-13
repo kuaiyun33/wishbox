@@ -24,9 +24,9 @@ use super::{runtime, store};
 /// 前端监听的异常告警状态事件名。
 pub(crate) const EVENT_ALERT: &str = "doubao-media://alert";
 /// 文件 mtime 与冷却到期快速检查间隔（秒）。
-const FAST_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const FAST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// 后台实时网关/CDP 探活间隔（秒，仅在服务启用或存在运行中工位时执行）。
-const LIVE_PROBE_INTERVAL: Duration = Duration::from_secs(8);
+const LIVE_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// 启动/重启后的宽限期（秒），避免短暂拉起过程误报离线告警。
 const BOOT_GRACE_DURATION: Duration = Duration::from_secs(15);
 /// 瞬态离线类告警（网关离线 / 工位离线）的连续独立探活去抖阈值。
@@ -860,6 +860,15 @@ pub(crate) fn set_gateway_manually_stopped(stopped: bool) {
     }
 }
 
+fn state_files_fingerprint(data_dir: &Path) -> [(u64, Option<std::time::SystemTime>); 3] {
+    ["config.json", "doubao_accounts.json", "ark_keys.json"].map(|name| {
+        match std::fs::metadata(data_dir.join(name)) {
+            Ok(meta) => (meta.len(), meta.modified().ok()),
+            Err(_) => (0, None),
+        }
+    })
+}
+
 /// 启动后台异常监听线程（幂等，仅启动一次）。
 pub(crate) fn start_monitor(app: AppHandle) {
     if MONITOR_STARTED.swap(true, Ordering::SeqCst) {
@@ -872,18 +881,41 @@ pub(crate) fn start_monitor(app: AppHandle) {
     std::thread::Builder::new()
         .name("doubao-media-alert-monitor".to_string())
         .spawn(move || {
+            let mut last_fp: Option<[(u64, Option<std::time::SystemTime>); 3]> = None;
+            let mut last_reconcile: Option<Instant> = None;
             loop {
                 if SHUTTING_DOWN.load(Ordering::SeqCst) {
                     break;
                 }
-                if let (Ok(cfg), Ok(data_dir)) = (store::load_config(&app), store::data_dir(&app)) {
+                if let Ok(data_dir) = store::data_dir(&app) {
                     let now = Instant::now();
+                    let fp = state_files_fingerprint(&data_dir);
+                    let fp_changed = last_fp.as_ref() != Some(&fp);
                     let (snap_before, is_fresh) = {
                         let cache = shared_probe_cache_lock()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         (cache.snapshot(), cache.is_fresh(now, LIVE_PROBE_INTERVAL))
                     };
+                    let has_active_alert = tracker_lock()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active
+                        .is_some();
+                    let periodic_due = last_reconcile
+                        .map(|t| now.duration_since(t) >= LIVE_PROBE_INTERVAL)
+                        .unwrap_or(true);
+
+                    if !fp_changed && is_fresh && !has_active_alert && !periodic_due {
+                        std::thread::sleep(FAST_POLL_INTERVAL);
+                        continue;
+                    }
+                    let Ok(cfg) = store::load_config(&app) else {
+                        std::thread::sleep(FAST_POLL_INTERVAL);
+                        continue;
+                    };
+                    last_fp = Some(fp);
+                    last_reconcile = Some(now);
 
                     // 若共享缓存刚被 `sync_from_live_state` 刷新（< LIVE_PROBE_INTERVAL），跳过重复探活
                     let should_live_probe =
@@ -894,44 +926,40 @@ pub(crate) fn start_monitor(app: AppHandle) {
                         let pool_file = store::load_accounts_pool_file_in(&data_dir, &cfg);
                         let valid_ids: HashSet<String> =
                             pool_file.accounts.iter().map(|r| r.id.clone()).collect();
-                        let (gw_alive, probed_accounts) =
-                            if let Some(health) = runtime::probe_gateway_health(cfg.gateway_port) {
-                                (Some(true), extract_live_probes_from_health(&health))
-                            } else {
-                                // 网关离线时仅对明确未手动停止且内置会话存活的账号做轻量探活
-                                let mut next_map = HashMap::new();
-                                for rec in &pool_file.accounts {
-                                    if !rec.enabled {
-                                        continue;
-                                    }
-                                    let saved_mode =
-                                        store::read_account_worker_mode_in(&data_dir, &rec.id);
-                                    if saved_mode == "stopped"
-                                        && !crate::embedded_browser::has_session(
-                                            &app,
-                                            &rec.session_id,
-                                        )
-                                    {
-                                        continue;
-                                    }
-                                    let probe = runtime::probe_cdp_worker_detail(rec.cdp_port);
-                                    next_map.insert(
-                                        rec.id.clone(),
-                                        LiveAccountProbeCache {
-                                            cdp_alive: Some(probe.cdp_alive),
-                                            logged_in: probe.logged_in,
-                                            has_verification: Some(probe.has_verification),
-                                        },
-                                    );
-                                }
-                                (Some(false), next_map)
-                            };
+                        let (health, gateway_running) =
+                            runtime::probe_gateway_snapshot(cfg.gateway_port);
+                        let mut probed_accounts = health
+                            .as_ref()
+                            .map(extract_live_probes_from_health)
+                            .unwrap_or_default();
+                        // 直接探测网关快照未覆盖、仍应运行的工位。
+                        for rec in &pool_file.accounts {
+                            if !rec.enabled || probed_accounts.contains_key(&rec.id) {
+                                continue;
+                            }
+                            let saved_mode =
+                                store::read_account_worker_mode_in(&data_dir, &rec.id);
+                            if saved_mode == "stopped"
+                                && !crate::embedded_browser::has_session(&app, &rec.session_id)
+                            {
+                                continue;
+                            }
+                            let probe = runtime::probe_cdp_worker_detail(rec.cdp_port);
+                            probed_accounts.insert(
+                                rec.id.clone(),
+                                LiveAccountProbeCache {
+                                    cdp_alive: Some(probe.cdp_alive),
+                                    logged_in: probe.logged_in,
+                                    has_verification: probe.has_verification,
+                                },
+                            );
+                        }
                         let mut cache = shared_probe_cache_lock()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         cache.update_if_seq_matches(
                             expected_seq,
-                            gw_alive,
+                            Some(gateway_running),
                             probed_accounts,
                             Some(&valid_ids),
                             Instant::now(),
@@ -1009,7 +1037,7 @@ pub(crate) fn sync_from_live_state(
             LiveAccountProbeCache {
                 cdp_alive: Some(acc.cdp_alive),
                 logged_in: acc.logged_in,
-                has_verification: Some(acc.has_verification),
+                has_verification: acc.has_verification,
             },
         );
     }
@@ -1488,7 +1516,7 @@ fn collect_candidates_from_live(
                 acc.status == "needs_verify",
                 Some(acc.cdp_alive),
                 acc.logged_in,
-                Some(acc.has_verification),
+                acc.has_verification,
                 probe_seq,
             )
         };

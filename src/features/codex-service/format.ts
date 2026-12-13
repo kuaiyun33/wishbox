@@ -1,15 +1,15 @@
 import type { AccountSpeedTier, ModelAliasRule, RoutingStrategy, ServiceTimeouts, UsageStatsSummary } from "../../types/codexService";
 
 export const ROUTING_STRATEGY_OPTIONS: Array<{ value: RoutingStrategy; label: string; desc: string }> = [
-  { value: "auto", label: "智能均衡", desc: "综合可用额度、活跃连接、健康度与优先级自动分配" },
+  { value: "auto", label: "智能均衡", desc: "优先调度连接较少、周额度充裕的账号，5h 紧张时降权，同档账号轮换" },
   { value: "random", label: "随机分配", desc: "在可用账号池中随机打散请求（保留会话亲和）" },
   { value: "single_account", label: "单账号优先", desc: "优先使用首选账号或池中第一个可用账号" },
-  { value: "quota_high_first", label: "高剩余额度优先", desc: "优先调度 5h/周剩余额度最高的账号" },
-  { value: "quota_low_first", label: "低剩余额度优先", desc: "优先消耗剩余额度较低的账号" },
+  { value: "quota_high_first", label: "高剩余额度优先", desc: "按已知窗口中最少的可用额度从高到低调度，未知额度兜底" },
+  { value: "quota_low_first", label: "低剩余额度优先", desc: "按已知窗口中最少的可用额度从低到高调度，未知额度兜底" },
   { value: "plan_high_first", label: "高套餐优先", desc: "按 Enterprise > Pro > Team > Plus > Free 优先" },
   { value: "plan_low_first", label: "低套餐优先", desc: "优先消耗低等级套餐账号" },
   { value: "expiry_soon_first", label: "即将到期优先", desc: "优先使用订阅到期时间最近的账号" },
-  { value: "five_hour_reset_soon_first", label: "5h 最快重置优先", desc: "优先使用 5h 额度即将重置的账号" },
+  { value: "five_hour_reset_soon_first", label: "5h 最快重置优先", desc: "优先使用 5h 额度即将重置的账号，仅周限账号可兜底" },
   { value: "custom", label: "自定义规则", desc: "严格按每个账号的优先级、权重、首选与备用规则调度" },
 ];
 

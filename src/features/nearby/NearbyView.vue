@@ -10,6 +10,8 @@
         :active-transfer-count="activeTransfers.length"
         :endpoint="endpoint"
         :desktop="desktop"
+        :initializing="store.initializing"
+        :settings-unavailable="Boolean(store.settingsError)"
         @select="selectSection"
         @join="openJoin"
         @copy-endpoint="copy(endpoint)"
@@ -37,6 +39,8 @@
           :active-transfer-count="activeTransfers.length"
           :endpoint="endpoint"
           :desktop="desktop"
+          :initializing="store.initializing"
+          :settings-unavailable="Boolean(store.settingsError)"
           @select="selectSection"
           @join="openJoin"
           @copy-endpoint="copy(endpoint)"
@@ -60,8 +64,12 @@
 
           <h1 class="nb-topbar__title">{{ currentSectionTitle }}</h1>
 
+          <span v-if="store.initializing" class="nb-topbar__loading" role="status">
+            <RefreshCw :size="12" class="nb-spin" aria-hidden="true" />
+            正在加载
+          </span>
           <button
-            v-if="profile"
+            v-else-if="profile && !store.settingsError"
             type="button"
             class="nb-status-link"
             :title="`${profile.serverName} · ${onlineLabel}（点击查看群成员）`"
@@ -69,13 +77,18 @@
           >
             <i class="nb-dot" :class="`is-${store.status}`" aria-hidden="true" />
             <span class="nb-status-link__host">{{ profile.serverName }}</span>
-            <span class="nb-status-link__sep" aria-hidden="true">·</span>
-            <span>{{ onlineLabel }}</span>
+            <template v-if="store.status !== 'connecting'">
+              <span class="nb-status-link__sep" aria-hidden="true">·</span>
+              <span>{{ onlineLabel }}</span>
+            </template>
           </button>
-          <span v-else class="nb-topbar__hint">局域网设备实时同步</span>
+          <span v-else-if="!store.settingsError" class="nb-topbar__hint">局域网设备实时同步</span>
         </div>
 
-        <div class="nb-topbar__actions">
+        <div v-if="store.initializing" class="nb-topbar__actions nb-skeleton-actions" aria-hidden="true">
+          <VuiSkeleton v-for="item in 3" :key="item" :width="15" :height="15" active round />
+        </div>
+        <div v-else-if="!store.settingsError" class="nb-topbar__actions">
           <button
             v-if="profile"
             type="button"
@@ -115,25 +128,81 @@
         </div>
       </header>
 
-      <div v-if="store.connectionError" class="nb-offline-bar" role="status">
+      <div v-if="!store.initializing && !store.settingsError && store.connectionError" class="nb-offline-bar" role="status">
         <VuiAlert type="warning" show-icon :message="store.connectionError" :closable="false" flex />
         <VuiButton v-if="desktop" variant="soft" tone="neutral" size="small" @click="openJoin">重新配对</VuiButton>
       </div>
 
+      <div v-if="store.initializing" class="nb-chat" aria-busy="true">
+        <div class="nearby-timeline-frame" aria-hidden="true">
+          <div class="nearby-timeline nb-skeleton-timeline">
+            <VuiSkeleton class="nb-skeleton-time" :width="58" :height="9" active round />
+            <div class="nb-skeleton-message">
+              <VuiSkeleton :width="28" circle active />
+              <div class="nb-skeleton-message__body">
+                <VuiSkeleton :width="56" :height="9" active round />
+                <VuiSkeleton class="nb-skeleton-bubble" width="100%" :height="46" active />
+              </div>
+            </div>
+            <div class="nb-skeleton-message nb-skeleton-message--outgoing">
+              <VuiSkeleton :width="28" circle active />
+              <div class="nb-skeleton-message__body">
+                <VuiSkeleton :width="42" :height="9" active round />
+                <VuiSkeleton class="nb-skeleton-bubble" width="100%" :height="36" active />
+              </div>
+            </div>
+            <div class="nb-skeleton-message">
+              <VuiSkeleton :width="28" circle active />
+              <div class="nb-skeleton-message__body">
+                <VuiSkeleton :width="56" :height="9" active round />
+                <VuiSkeleton class="nb-skeleton-bubble" width="76%" :height="36" active />
+              </div>
+            </div>
+          </div>
+        </div>
+        <footer class="nb-composer" aria-hidden="true">
+          <div class="nb-composer__box">
+            <div class="nb-skeleton-input">
+              <VuiSkeleton width="44%" :height="11" active round />
+            </div>
+            <div class="nb-composer__bar">
+              <div class="nb-composer__tools nb-skeleton-actions">
+                <VuiSkeleton v-for="item in 3" :key="item" :width="15" :height="15" active round />
+              </div>
+              <VuiSkeleton :width="54" :height="26" active round />
+            </div>
+          </div>
+        </footer>
+      </div>
+      <div v-else-if="store.settingsError" class="nb-chat">
+        <div class="nearby-timeline-frame">
+          <div class="nearby-timeline">
+            <div class="nb-empty">
+              <div class="nb-settings-error" role="alert">
+                <CircleAlert :size="26" class="nb-empty__glyph" aria-hidden="true" />
+                <h2>无法读取局域网传输设置</h2>
+                <p>{{ store.settingsError }}</p>
+              </div>
+              <VuiButton type="primary" @click="store.start()">
+                <template #icon-before><RefreshCw :size="15" aria-hidden="true" /></template>
+                重试
+              </VuiButton>
+            </div>
+          </div>
+        </div>
+      </div>
       <!-- 共享群组会话 -->
-      <div v-if="section === 'chat'" class="nb-chat">
+      <div v-else-if="section === 'chat'" class="nb-chat">
         <div class="nearby-timeline-frame">
           <div ref="timeline" class="nearby-timeline" aria-label="群组消息" role="log" @scroll.passive="updateScroll">
             <div v-if="!store.messages.length" class="nb-empty">
               <Link2 v-if="!profile" :size="28" class="nb-empty__glyph" aria-hidden="true" />
-              <RefreshCw v-else-if="!connected" :size="26" class="nb-empty__glyph" :class="{ 'nb-spin': store.status === 'connecting' }" aria-hidden="true" />
               <MessageSquare v-else :size="26" class="nb-empty__glyph" aria-hidden="true" />
-              <h2>{{ !profile ? "加入共享群组" : connected ? "还没有消息记录" : "正在连接群组电脑…" }}</h2>
+              <h2>{{ !profile ? "加入共享群组" : connected ? "还没有消息记录" : "暂无可显示的消息" }}</h2>
               <p v-if="!profile">
                 {{ desktop ? "在局域网电脑端打开 Transfer 的近传功能，通过扫码、导入二维码图片或粘贴邀请串即可接入。" : "请在随心百宝 macOS 桌面应用中加入共享群组。" }}
               </p>
               <p v-else-if="connected">直接输入文字、粘贴截图，或将文件与文件夹拖放到此处实时同步。</p>
-              <p v-else>保持 Mac 与群组电脑处于同一局域网，连接恢复后将自动同步。</p>
               <VuiButton v-if="!profile && desktop" type="primary" @click="openJoin">
                 <template #icon-before><QrCode :size="15" aria-hidden="true" /></template>
                 加入共享群组
@@ -221,7 +290,7 @@
               rows="1"
               aria-label="输入群组消息"
               :disabled="!connected || sendBusy"
-              :placeholder="connected ? '输入消息，⌘V 粘贴截图，或拖放文件到这里…' : '等待电脑重新连接…'"
+              :placeholder="connected ? '输入消息，⌘V 粘贴截图，或拖放文件到这里…' : undefined"
               @keydown="composerKey"
               @paste="paste"
               @input="resizeEditor"
@@ -708,7 +777,7 @@
     </div>
 
     <NearbyActivityDrawer
-      v-if="profile"
+      v-if="!store.initializing && !store.settingsError && profile"
       v-model:open="drawerOpen"
       :connected="connected"
       :active-transfers="activeTransfers"

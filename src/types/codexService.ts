@@ -119,6 +119,7 @@ export interface CodexServiceCollection {
   accountIds: string[];
   pausedAccountIds: string[];
   desktopCapsuleEnabled: boolean;
+  restartCodexOnTakeover: boolean;
   logRetentionDays: number;
   createdAt: number;
   updatedAt: number;
@@ -279,6 +280,8 @@ export interface PoolQuotaOverview {
   availableAccounts: number;
   pausedAccounts: number;
   coolingAccounts: number;
+  quotaLimitedAccounts: number;
+  inactiveAccounts: number;
   abnormalAccounts: number;
   /** 账号池成员 5h 剩余百分比之和（可超过 100%）。 */
   fiveHourRemainingPercent: number | null;
@@ -320,6 +323,13 @@ export interface DesktopCapsuleStatus {
   currentThreadId: string | null;
 }
 
+/** 从 OAuth 上游刷新模型目录的账号级结果。 */
+export interface CodexModelRefreshReport {
+  updatedAccounts: number;
+  failedAccounts: number;
+  firstError: string | null;
+}
+
 export interface CodexServiceState {
   collection: CodexServiceCollection;
   running: boolean;
@@ -327,6 +337,7 @@ export interface CodexServiceState {
   baseUrl: string;
   lanBaseUrl: string | null;
   modelIds: string[];
+  modelIdsByKey: Record<string, string[]>;
   modelPricingPresets: ModelPricing[];
   lastError: string | null;
   defaultProfile: ProfileAttachmentState;

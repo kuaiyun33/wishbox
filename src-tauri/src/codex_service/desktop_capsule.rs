@@ -541,6 +541,7 @@ fn capsule_loop(app: AppHandle, stop: Arc<AtomicBool>) {
                     "totalAccounts": overview.total_accounts,
                     "availableAccounts": overview.available_accounts,
                     "coolingAccounts": overview.cooling_accounts,
+                    "quotaLimitedAccounts": overview.quota_limited_accounts,
                     "abnormalAccounts": overview.abnormal_accounts,
                     "plans": overview.plans,
                     "todayRequests": live.today_requests,

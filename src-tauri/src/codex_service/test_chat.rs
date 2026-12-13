@@ -1,8 +1,11 @@
 //! Codex 服务在线连通性与多协议对话测试。
 
 use super::gateway::{is_running, start_gateway};
+use super::model_catalog;
 use super::models::*;
+use super::protocol::effective_model_catalog;
 use super::store::load_collection;
+use crate::accounts::load_store;
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -13,15 +16,10 @@ pub(crate) fn run_service_test(
     input: ServiceTestRequest,
 ) -> Result<ServiceTestResult, String> {
     let collection = load_collection(app)?;
-    if !is_running() {
-        start_gateway(app, &collection)?;
-    }
-
-    let api_key = input
-        .api_key_id
-        .as_deref()
-        .and_then(|id| collection.api_keys.iter().find(|k| k.id == id))
-        .or_else(|| collection.api_keys.iter().find(|k| k.enabled))
+    let api_key = collection
+        .api_keys
+        .iter()
+        .find(|key| key.enabled && input.api_key_id.as_deref().is_none_or(|id| key.id == id))
         .ok_or_else(|| "没有可用的 API Key".to_string())?;
 
     let protocol = input
@@ -30,13 +28,28 @@ pub(crate) fn run_service_test(
         .unwrap_or("chat_completions")
         .trim()
         .to_ascii_lowercase();
-    let model = input
+    let model = if let Some(model) = input
         .model
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("gpt-5.4")
-        .to_string();
+    {
+        model.to_owned()
+    } else {
+        let store = load_store(app)?;
+        effective_model_catalog(
+            &collection,
+            &store.profiles,
+            &model_catalog::read(app),
+            Some(api_key),
+        )
+        .into_iter()
+        .next()
+        .ok_or_else(|| "所选 API Key 暂无可用模型".to_string())?
+    };
+    if !is_running() {
+        start_gateway(app, &collection)?;
+    }
     let prompt = input
         .prompt
         .as_deref()

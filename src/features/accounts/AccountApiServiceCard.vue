@@ -125,12 +125,12 @@ const speedOptions: Array<{ value: AccountSpeedTier; label: string; tip: string 
 ];
 
 const quotaPoolSummary = computed(() => {
-  void props.controller.now;
   return summarizeApiServiceQuotaPool(
     allProfiles.value,
     memberIds.value,
     state.value?.accountHealth ?? [],
     pausedIds.value,
+    props.controller.now,
   );
 });
 const quotaPreviewPlans = computed(() => quotaPoolSummary.value.visiblePlans.slice(0, 3));
@@ -150,8 +150,8 @@ const healthSummary = computed(() => {
 
 const healthTooltip = computed(() => {
   const s = healthSummary.value;
-  const quotaNote = s.quotaLimited > 0 ? `（含额度冷却 ${s.quotaLimited}）` : "";
-  return `可用 ${s.available}/${s.total}，异常 ${s.abnormal}，冷却 ${s.cooldown}${quotaNote}，已暂停 ${s.paused}，缺失 ${s.missing}，鉴权 ${s.authError}`;
+  const inactive = s.inactive > 0 ? `，暂未就绪 ${s.inactive}` : "";
+  return `可用 ${s.available}/${s.total}，异常 ${s.abnormal}，额度受限 ${s.quotaLimited}，冷却 ${s.cooldown}，已暂停 ${s.paused}${inactive}`;
 });
 
 const lastErrorSummary = computed(() => {
@@ -453,9 +453,10 @@ onBeforeUnmount(() => {
                 : `可用 ${healthSummary.available}/${healthSummary.total}`
             }}
           </span>
-          <span v-if="healthSummary.abnormal > 0 || healthSummary.cooldown > 0">
-            异常 {{ healthSummary.abnormal }} · 冷却 {{ healthSummary.cooldown }}
-          </span>
+          <span v-if="healthSummary.abnormal > 0">异常 {{ healthSummary.abnormal }}</span>
+          <span v-if="healthSummary.quotaLimited > 0">额度受限 {{ healthSummary.quotaLimited }}</span>
+          <span v-if="healthSummary.cooldown > 0">冷却 {{ healthSummary.cooldown }}</span>
+          <span v-if="healthSummary.inactive > 0">暂未就绪 {{ healthSummary.inactive }}</span>
           <span v-if="healthSummary.paused > 0">
             已暂停 {{ healthSummary.paused }}
           </span>

@@ -134,12 +134,12 @@ export class CdpSession {
   }
 
   /** 在页面里执行一段 JS，返回其值。 */
-  async evaluate(expression, timeoutMs = 30000) {
+  async evaluate(expression, timeoutMs = 30000, { userGesture = true } = {}) {
     const r = await this.send('Runtime.evaluate', {
       expression,
       returnByValue: true,
       awaitPromise: true,
-      userGesture: true,
+      userGesture,
     }, timeoutMs)
     if (r.exceptionDetails) {
       const d = r.exceptionDetails
@@ -154,7 +154,7 @@ export class CdpSession {
 }
 
 /** 打开一个 WebSocket（带超时）。 */
-function openWebSocket(url, timeoutMs = 8000) {
+export function openWebSocket(url, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     if (typeof WebSocket === 'undefined') {
       reject(new Error('当前 Node 没有全局 WebSocket（需要 Node ≥ 22），无法连 CDP'))
@@ -179,8 +179,8 @@ export async function isCdpAlive(port = DEFAULT_CDP_PORT, timeoutMs = 1500) {
 }
 
 /** 列出所有 CDP target。 */
-export async function listTargets(port = DEFAULT_CDP_PORT) {
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`)
+export async function listTargets(port = DEFAULT_CDP_PORT, { signal } = {}) {
+  const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal })
   if (!res.ok) throw new Error(`CDP /json/list 返回 ${res.status}`)
   return res.json()
 }
@@ -789,8 +789,9 @@ export class DoubaoBridge {
             if (r.width > 20 && r.height > 16) return false
           }
           const hasLoginBtn = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
+            if ((b.textContent || '').trim() !== '登录') return false
             const r = b.getBoundingClientRect()
-            return r.width > 40 && r.height > 20 && (b.innerText || b.textContent || '').trim() === '登录'
+            return r.width > 40 && r.height > 20
           })
           if (hasLoginBtn) return false
           if (localStorage.getItem('flow_web_has_login') === 'true') return true
@@ -820,9 +821,11 @@ export class DoubaoBridge {
       const modals = document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i]')
       const re = /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|点击.*完成验证|验证你是真人|请选择所有符合.*描述的图片|并拖拽到下方|拖拽到这里/
       for (const m of modals) {
-        if (!isVisible(m, 180, 100)) continue
-        const txt = (m.innerText || m.textContent || '').replace(/\\s+/g, ' ').trim()
-        if (txt && txt.length < 600 && re.test(txt)) return true
+        const rawTxt = m.textContent || ''
+        if (!rawTxt || rawTxt.length > 1600) continue
+        const txt = rawTxt.replace(/\\s+/g, ' ').trim()
+        if (!txt || txt.length >= 600 || !re.test(txt)) continue
+        if (isVisible(m, 180, 100)) return true
       }
       return false
     })()`)
@@ -846,6 +849,87 @@ export class DoubaoBridge {
       })()`)
       return typeof val === 'string' ? val.trim().slice(0, 40) : ''
     } catch { return '' }
+  }
+
+  /** 从已发现的聊天页单次只读采集登录态、验证弹窗、账号昵称与 URL。 */
+  static async probePageSnapshot(target, timeoutMs) {
+    const ws = await openWebSocket(target.webSocketDebuggerUrl, timeoutMs)
+    const session = new CdpSession(ws, target)
+    try {
+      const snap = await session.evaluate(`(() => {
+      if (document.readyState === 'loading') throw new Error('豆包聊天页仍在加载')
+      const href = String(location.href || '')
+      let loggedIn = null
+      try {
+        const explicit = document.querySelector('[data-testid="to_login_button"]')
+        if (explicit) {
+          const r = explicit.getBoundingClientRect()
+          if (r.width > 20 && r.height > 16) loggedIn = false
+        }
+        if (loggedIn === null) {
+          const hasLoginBtn = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
+            if ((b.textContent || '').trim() !== '登录') return false
+            const r = b.getBoundingClientRect()
+            return r.width > 40 && r.height > 20
+          })
+          if (hasLoginBtn) loggedIn = false
+        }
+        if (loggedIn === null) {
+          if (localStorage.getItem('flow_web_has_login') === 'true') loggedIn = true
+          else if (/用户\\d+/.test(document.body?.innerText || document.body?.textContent || '')) loggedIn = true
+        }
+      } catch { loggedIn = null }
+      const isVisible = (el, minW = 120, minH = 80) => {
+        if (!el) return false
+        const st = getComputedStyle(el)
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false
+        const r = el.getBoundingClientRect()
+        return r.width >= minW && r.height >= minH && r.bottom > 0 && r.right > 0
+      }
+      let hasVerification = false
+      const widgets = document.querySelectorAll(
+        'iframe[src*="captcha"],iframe[src*="verify"],[id*="captcha" i],[class*="captcha" i],[class*="secsdk" i],[class*="verify-modal" i],[class*="tt-verify" i]'
+      )
+      for (const el of widgets) {
+        if (isVisible(el, 120, 80)) { hasVerification = true; break }
+      }
+      if (!hasVerification) {
+        const modals = document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i]')
+        const re = /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|点击.*完成验证|验证你是真人|请选择所有符合.*描述的图片|并拖拽到下方|拖拽到这里/
+        for (const m of modals) {
+          const rawTxt = m.textContent || ''
+          if (!rawTxt || rawTxt.length > 1600) continue
+          const txt = rawTxt.replace(/\\s+/g, ' ').trim()
+          if (!txt || txt.length >= 600 || !re.test(txt)) continue
+          if (isVisible(m, 180, 100)) { hasVerification = true; break }
+        }
+      }
+      let accountHint = ''
+      if (loggedIn === true) {
+        try {
+          const sidebar = document.querySelector('[data-testid="flow_chat_sidebar"], nav, aside') || document.body
+          const btn = sidebar?.querySelector?.('[data-testid*="user_info"],[data-testid*="avatar"],[data-testid*="account"]')
+          const raw = (btn?.innerText || btn?.getAttribute?.('aria-label') || btn?.getAttribute?.('title') || '').replace(/\\s+/g, ' ').trim()
+          if (raw && raw.length >= 2 && raw.length <= 32 && !/^(登录|注册|设置|头像)$/.test(raw)) {
+            accountHint = raw.slice(0, 40)
+          } else {
+            const m = (sidebar?.innerText || '').slice(-300).match(/用户\\d{4,}/)
+            if (m) accountHint = m[0].slice(0, 40)
+          }
+        } catch {}
+      }
+      return { loggedIn, hasVerification, accountHint, href }
+    })()`, timeoutMs, { userGesture: false })
+      if (!snap || typeof snap.hasVerification !== 'boolean') {
+        throw new Error('验证状态读取失败：返回值结构异常')
+      }
+      if (!isDoubaoChatUrl(snap.href)) {
+        throw new Error('验证状态读取期间已离开豆包聊天页')
+      }
+      return snap
+    } finally {
+      session.close()
+    }
   }
 
   /** 开一个新对话（避免污染用户正在聊的会话，同时彻底清理残留草稿与参考图）。 */

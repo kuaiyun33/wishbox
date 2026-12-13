@@ -1,20 +1,29 @@
 //! 本机 Codex 配置接管/恢复 与 Claude Code settings.json 一键配置。
 
 use super::gateway::service_base_url;
+use super::model_catalog;
 use super::models::*;
+use super::protocol::build_codex_model_catalog;
+use super::store::load_collection;
 use crate::accounts::{
-    codex_sessions, display_err, load_store, mutate_store, push_event, replace_file_with_rollback,
-    resolve_codex_home,
+    AccountProfile, codex_sessions, display_err, load_store, mutate_store, push_event,
+    resolve_codex_home, write_private_file_atomic,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tauri::AppHandle;
+use toml_edit::DocumentMut;
 
 const CONFIG_BACKUP_NAME: &str = "config.toml.wishbox-codex-service.backup";
 const AUTH_BACKUP_NAME: &str = "auth.json.wishbox-codex-service.backup";
 const CLAUDE_BACKUP_NAME: &str = "settings.json.wishbox-codex-service.backup";
+const MODEL_CATALOG_PREFIX: &str = "wishbox-codex-service-models-";
+const MODEL_CATALOG_KEY: &str = "model_catalog_json";
+static CODEX_TAKEOVER_LOCK: Mutex<()> = Mutex::new(());
 
 /// 检查本机 `~/.codex` 当前是否已接管到 Wishbox Codex 服务。
 pub(crate) fn inspect_codex_attachment(
@@ -129,12 +138,86 @@ fn backup_once(src: &Path, backup: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 识别 Wishbox 按 Key 生成的目录引用，避免覆盖用户自定义的目录。
+fn is_managed_catalog(codex_home: &Path, path: &str) -> bool {
+    let path = Path::new(path);
+    path.parent() == Some(codex_home)
+        && path.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(MODEL_CATALOG_PREFIX)?.strip_suffix(".json"))
+            .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// 各 Key 使用独立的模型目录，切换 Key 失败时旧配置仍能载入原目录。
+fn update_managed_catalog(
+    app: &AppHandle,
+    doc: &mut DocumentMut,
+    codex_home: &Path,
+    collection: &CodexServiceCollection,
+    profiles: &[AccountProfile],
+    key: &ServiceApiKey,
+) -> Result<bool, String> {
+    let reference = doc.get(MODEL_CATALOG_KEY);
+    if reference.is_some_and(|value| {
+        !value.as_str().is_some_and(|path| is_managed_catalog(codex_home, path))
+    }) {
+        return Ok(false);
+    }
+    let hash = format!("{:x}", Sha256::digest(key.id.as_bytes()));
+    let catalog_path = codex_home.join(format!("{MODEL_CATALOG_PREFIX}{hash}.json"));
+    let path = catalog_path.to_str().ok_or("Codex 模型目录路径无效")?;
+
+    let models = build_codex_model_catalog(collection, profiles, &model_catalog::read(app), key);
+    let bytes = serde_json::to_vec(&models).map_err(display_err)?;
+    if fs::read(&catalog_path).ok().as_deref() != Some(bytes.as_slice()) {
+        write_private_file_atomic(&catalog_path, &bytes)
+            .map_err(|err| format!("保存 Codex 客户端模型目录失败：{err}"))?;
+    }
+    if reference.and_then(|value| value.as_str()) != Some(path) {
+        doc[MODEL_CATALOG_KEY] = toml_edit::value(path);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// 刷新已接管的客户端目录，并为此前接管的配置自动添加目录引用。
+pub(super) fn sync_attached_model_catalog(app: &AppHandle) -> Result<(), String> {
+    let _guard = CODEX_TAKEOVER_LOCK.lock().map_err(display_err)?;
+    let store = load_store(app)?;
+    let codex_home = resolve_codex_home(app, store.settings.codex_home)?;
+    let config_path = codex_home.join("config.toml");
+    let raw = match fs::read_to_string(&config_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(display_err(err)),
+    };
+    let mut doc: DocumentMut = raw.parse().map_err(display_err)?;
+    if doc.get("model_provider").and_then(|v| v.as_str()) != Some(SERVICE_PROVIDER_ID) {
+        return Ok(());
+    }
+    let collection = load_collection(app)?;
+    let token = doc
+        .get("model_providers")
+        .and_then(|providers| providers.get(SERVICE_PROVIDER_ID))
+        .and_then(|provider| provider.get("experimental_bearer_token"))
+        .and_then(|value| value.as_str());
+    let Some(key) = collection.api_keys.iter().find(|key| Some(key.key.as_str()) == token)
+    else {
+        return Ok(());
+    };
+    if update_managed_catalog(app, &mut doc, &codex_home, &collection, &store.profiles, key)? {
+        write_private_file_atomic(&config_path, doc.to_string().as_bytes())
+            .map_err(|err| format!("添加 Codex 模型目录引用失败：{err}"))?;
+    }
+    Ok(())
+}
+
 /// 将本机 `~/.codex/config.toml` 和 `auth.json` 接管到 Wishbox Codex 服务。
 pub(crate) fn apply_codex_takeover(
     app: &AppHandle,
     collection: &CodexServiceCollection,
     key_id: Option<&str>,
 ) -> Result<ProfileAttachmentState, String> {
+    let _guard = CODEX_TAKEOVER_LOCK.lock().map_err(display_err)?;
     let chosen_key = key_id
         .and_then(|id| collection.api_keys.iter().find(|k| k.id == id && k.enabled))
         .or_else(|| collection.api_keys.iter().find(|k| k.enabled))
@@ -189,20 +272,29 @@ pub(crate) fn apply_codex_takeover(
     provider["supports_websockets"] = toml_edit::value(false);
     provider[SERVICE_PROVIDER_MARKER] = toml_edit::value(true);
 
+    update_managed_catalog(app, &mut doc, &codex_home, collection, &store.profiles, chosen_key)?;
+
     let auth_payload = serde_json::to_vec_pretty(&json!({
         "auth_mode": "apikey",
         "OPENAI_API_KEY": chosen_key.key
     }))
     .map_err(display_err)?;
 
-    replace_file_with_rollback(&auth_path, &auth_payload, Some(&auth_backup))?;
-    if let Err(err) =
-        replace_file_with_rollback(&config_path, doc.to_string().as_bytes(), Some(&config_backup))
-    {
-        if auth_backup.exists() {
-            let _ = fs::copy(&auth_backup, &auth_path);
-        }
-        return Err(err);
+    let prior_auth = match fs::read(&auth_path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(display_err(err)),
+    };
+    write_private_file_atomic(&auth_path, &auth_payload).map_err(display_err)?;
+    if let Err(err) = write_private_file_atomic(&config_path, doc.to_string().as_bytes()) {
+        let rollback = match prior_auth {
+            Some(bytes) => write_private_file_atomic(&auth_path, &bytes),
+            None => fs::remove_file(&auth_path),
+        };
+        return Err(match rollback {
+            Ok(()) => format!("保存 config.toml 失败：{err}"),
+            Err(rollback_err) => format!("保存 config.toml 失败：{err}，恢复 auth.json 失败：{rollback_err}"),
+        });
     }
 
     let _ = codex_sessions::repair_session_visibility(&codex_home, SERVICE_PROVIDER_ID);
@@ -219,6 +311,7 @@ pub(crate) fn restore_codex_takeover(
     app: &AppHandle,
     collection: &CodexServiceCollection,
 ) -> Result<ProfileAttachmentState, String> {
+    let _guard = CODEX_TAKEOVER_LOCK.lock().map_err(display_err)?;
     let store = load_store(app)?;
     let codex_home = resolve_codex_home(app, store.settings.codex_home.clone())?;
     let config_path = codex_home.join("config.toml");
@@ -234,13 +327,19 @@ pub(crate) fn restore_codex_takeover(
         fs::copy(&config_backup, &config_path).map_err(|e| format!("恢复 config.toml 失败：{e}"))?;
         let _ = fs::remove_file(&config_backup);
     } else if config_path.exists() {
-        // 没有备份文件时，移除 model_provider = wishbox-codex-service
+        // 没有备份时，只清理 Wishbox 写入的配置引用。
         if let Ok(raw) = fs::read_to_string(&config_path)
             && let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>()
         {
             if doc.get("model_provider").and_then(|v| v.as_str()) == Some(SERVICE_PROVIDER_ID) {
                 doc.remove("model_provider");
-                let _ = fs::write(&config_path, doc.to_string());
+                if doc.get(MODEL_CATALOG_KEY).and_then(|v| v.as_str())
+                    .is_some_and(|path| is_managed_catalog(&codex_home, path))
+                {
+                    doc.remove(MODEL_CATALOG_KEY);
+                }
+                write_private_file_atomic(&config_path, doc.to_string().as_bytes())
+                    .map_err(display_err)?;
             }
         }
     }

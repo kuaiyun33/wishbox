@@ -1,6 +1,7 @@
 mod accounts;
 mod antigravity;
 mod applog;
+mod backup;
 #[cfg(target_os = "macos")]
 mod browser;
 mod codex_service;
@@ -133,6 +134,12 @@ async fn snaptrans_translate(
     request: TranslateRequest,
 ) -> Result<TranslateResult, String> {
     snap_blocking(move || snaptrans::translate(&app, &request)).await
+}
+
+/// 从主窗口启动内建截图翻译。
+#[tauri::command]
+async fn snaptrans_begin_capture(app: AppHandle) -> Result<(), String> {
+    snap_blocking(move || snaptrans::start_interactive(&app)).await
 }
 
 /// 关掉所有遮罩窗口、清空冻结帧，并注销遮罩期间的全局 Esc
@@ -437,6 +444,7 @@ pub fn run() {
                 snaptrans_overlay_ready,
                 snaptrans_crop,
                 snaptrans_translate,
+                snaptrans_begin_capture,
                 snaptrans_close_overlays,
                 snaptrans_write_clipboard,
                 snaptrans_write_clipboard_image,
@@ -458,6 +466,9 @@ pub fn run() {
                 settings_open_login_items,
                 settings_show_main,
                 settings::notice::settings_take_snaptrans_notices,
+                backup::commands::backup_status,
+                backup::commands::backup_update,
+                backup::commands::backup_now,
                 frontend_log,
                 accounts::commands::accounts_import_existing_profiles,
                 accounts::commands::accounts_set_codex_home,
@@ -544,6 +555,7 @@ pub fn run() {
                 antigravity::commands::antigravity_set_token_usage_data_dir,
                 antigravity::commands::antigravity_set_rehydrate_enabled,
                 codex_service::commands::codex_service_get_state,
+                codex_service::commands::codex_service_refresh_models,
                 codex_service::commands::codex_service_toggle_enabled,
                 codex_service::commands::codex_service_restart,
                 codex_service::commands::codex_service_update_port,
@@ -552,6 +564,7 @@ pub fn run() {
                 codex_service::commands::codex_service_update_network,
                 codex_service::commands::codex_service_update_timeouts,
                 codex_service::commands::codex_service_set_desktop_capsule,
+                codex_service::commands::codex_service_set_restart_on_takeover,
                 codex_service::commands::codex_service_launch_codex_desktop,
                 codex_service::commands::codex_service_apply_codex_takeover,
                 codex_service::commands::codex_service_restore_codex_takeover,
@@ -653,12 +666,14 @@ pub fn run() {
                 let cmd = invoke.message.command();
                 if (cmd.starts_with("accounts_")
                     || cmd.starts_with("antigravity_")
+                    || cmd.starts_with("backup_")
                     || cmd.starts_with("codex_service_")
                     || cmd.starts_with("doubao_media_")
                     || cmd.starts_with("embedded_browser_")
                     || cmd.starts_with("model_pricing_")
                     || cmd.starts_with("memo_")
-                    || cmd.starts_with("nearby_"))
+                    || cmd.starts_with("nearby_")
+                    || cmd == "snaptrans_begin_capture")
                     && invoke.message.webview_ref().label() != "main"
                 {
                     invoke.resolver.reject("此命令仅允许在主窗口调用");
@@ -697,6 +712,7 @@ pub fn run() {
             antigravity::runtime::start(app.handle().clone());
             codex_service::init(app.handle().clone());
             doubao_media::init(app.handle().clone());
+            backup::init(app.handle().clone());
             Ok(())
         })
         .build(app_context());

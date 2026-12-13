@@ -7,11 +7,12 @@ import type { GeneralSettingsAction } from "../../stores/settings";
 import type { GeneralSettings } from "../../types/settings";
 import { notify } from "../../utils/notify";
 import ModelPricingManager from "../pricing/ModelPricingManager.vue";
+import BackupSettingsView from "./BackupSettingsView.vue";
 import SettingsGroup from "./SettingsGroup.vue";
 import SettingsRow from "./SettingsRow.vue";
 
 type SettingKey = keyof GeneralSettings;
-type SettingsTab = "general" | "pricing";
+type SettingsTab = "general" | "pricing" | "backup";
 
 /** 系统启动和桌面入口；总是以原生服务实际读回的值为准。 */
 const options = [
@@ -25,10 +26,16 @@ const options = [
 const tabOptions = [
   { value: "general", label: "通用设置" },
   { value: "pricing", label: "模型定价" },
+  { value: "backup", label: "数据备份" },
 ];
 
+/** 路由参数缺省或无效时显示通用设置。 */
+function resolveTab(value: unknown): SettingsTab {
+  return value === "pricing" || value === "backup" ? value : "general";
+}
+
 export default defineComponent({
-  components: { ModelPricingManager, SettingsGroup, SettingsRow, VuiAlert, VuiButton, VuiSkeleton, VuiSwitch, VuiTabs },
+  components: { BackupSettingsView, ModelPricingManager, SettingsGroup, SettingsRow, VuiAlert, VuiButton, VuiSkeleton, VuiSwitch, VuiTabs },
   setup() {
     const route = useRoute();
     const router = useRouter();
@@ -36,19 +43,19 @@ export default defineComponent({
     const { snapshot, loading, error, generalPending: pending } = storeToRefs(store);
     const desktop = "__TAURI_INTERNALS__" in window;
 
-    const activeTab = ref<SettingsTab>(route.query.tab === "pricing" ? "pricing" : "general");
+    const activeTab = ref<SettingsTab>(resolveTab(route.query.tab));
 
     watch(
       () => route.query.tab,
       (tab) => {
-        activeTab.value = tab === "pricing" ? "pricing" : "general";
+        activeTab.value = resolveTab(tab);
       },
     );
 
     function handleTabChange(next: string): void {
-      const target: SettingsTab = next === "pricing" ? "pricing" : "general";
+      const target = resolveTab(next);
       activeTab.value = target;
-      const query = target === "pricing" ? { ...route.query, tab: "pricing" } : { ...route.query, tab: undefined };
+      const query = { ...route.query, tab: target === "general" ? undefined : target };
       void router.replace({ query });
     }
 

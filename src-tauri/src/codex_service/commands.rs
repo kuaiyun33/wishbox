@@ -22,6 +22,14 @@ pub(crate) async fn codex_service_get_state(app: AppHandle) -> Result<CodexServi
     blocking(move || build_state(&app)).await
 }
 
+/// 立即向账号上游刷新模型目录。
+#[tauri::command]
+pub(crate) async fn codex_service_refresh_models(
+    app: AppHandle,
+) -> Result<model_catalog::RefreshReport, String> {
+    blocking(move || model_catalog::refresh(&app, true)).await
+}
+
 #[tauri::command]
 pub(crate) async fn codex_service_toggle_enabled(
     app: AppHandle,
@@ -203,6 +211,22 @@ pub(crate) async fn codex_service_set_desktop_capsule(
     .await
 }
 
+/// 保存接管弹窗的桌面端启动偏好。
+#[tauri::command]
+pub(crate) async fn codex_service_set_restart_on_takeover(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    blocking(move || {
+        store::mutate_collection(&app, |col| {
+            col.restart_codex_on_takeover = enabled;
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn codex_service_launch_codex_desktop(
     app: AppHandle,
@@ -225,7 +249,6 @@ pub(crate) async fn codex_service_launch_codex_desktop(
 pub(crate) async fn codex_service_apply_codex_takeover(
     app: AppHandle,
     key_id: Option<String>,
-    restart_codex: Option<bool>,
 ) -> Result<CodexServiceState, String> {
     blocking(move || {
         let (collection, _) = store::mutate_collection(&app, |col| {
@@ -233,11 +256,14 @@ pub(crate) async fn codex_service_apply_codex_takeover(
             Ok(())
         })?;
         gateway::start_gateway(&app, &collection)?;
+        let _ = model_catalog::refresh(&app, false);
         takeover::apply_codex_takeover(&app, &collection, key_id.as_deref())?;
-        if restart_codex.unwrap_or(false) {
+        if collection.restart_codex_on_takeover
+            && desktop_capsule::find_codex_desktop_app_path().is_some()
+        {
             let _ = desktop_capsule::launch_codex_desktop_with_cdp(true);
         }
-        desktop_capsule::sync_capsule_runtime(&app, true);
+        desktop_capsule::sync_capsule_runtime(&app, false);
         let _ = app.emit("codex-service://updated", ());
         build_state(&app)
     })

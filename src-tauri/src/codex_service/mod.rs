@@ -4,6 +4,7 @@ pub(crate) mod cdp_ws;
 pub(crate) mod commands;
 pub(crate) mod desktop_capsule;
 pub(crate) mod gateway;
+mod model_catalog;
 pub(crate) mod models;
 pub(crate) mod protocol;
 pub(crate) mod routing;
@@ -23,7 +24,22 @@ pub(crate) fn build_state(app: &AppHandle) -> Result<CodexServiceState, String> 
     let collection = store::load_collection(app)?;
     let accounts_store = load_store(app).unwrap_or_default();
     let profiles = &accounts_store.profiles;
-    let model_ids = protocol::effective_model_catalog(&collection, profiles, None);
+    let (model_ids, model_ids_by_key) = {
+        let catalogs = model_catalog::read(app);
+        let global = protocol::effective_model_catalog(&collection, profiles, &catalogs, None);
+        let by_key = collection
+            .api_keys
+            .iter()
+            .filter(|key| key.enabled)
+            .map(|key| {
+                (
+                    key.id.clone(),
+                    protocol::effective_model_catalog(&collection, profiles, &catalogs, Some(key)),
+                )
+            })
+            .collect();
+        (global, by_key)
+    };
     let quota_overview = routing::compute_pool_quota_overview(&collection, profiles);
     let account_health = routing::build_account_health_list(&collection, profiles);
     let default_profile = takeover::inspect_codex_attachment(app, &collection);
@@ -47,6 +63,7 @@ pub(crate) fn build_state(app: &AppHandle) -> Result<CodexServiceState, String> 
         base_url: gateway::service_base_url(&collection),
         lan_base_url: gateway::service_lan_base_url(&collection),
         model_ids,
+        model_ids_by_key,
         model_pricing_presets,
         last_error: gateway::get_last_error(),
         default_profile,
@@ -60,6 +77,7 @@ pub(crate) fn build_state(app: &AppHandle) -> Result<CodexServiceState, String> 
 
 /// 应用启动时自动恢复上次已启用的 Codex 服务与桌面端状态胶囊注入任务。
 pub(crate) fn init(app: AppHandle) {
+    tauri::async_runtime::spawn(model_catalog::run_refresh_worker(app.clone()));
     std::thread::Builder::new()
         .name("codex-service-init".to_string())
         .spawn(move || {

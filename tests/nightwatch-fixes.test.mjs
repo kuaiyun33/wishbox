@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 
 import { executeGridPlan, validateGridAnswer } from '../src-tauri/resources/doubao-media/nightwatch/grid.mjs'
 import { createVisionClient } from '../src-tauri/resources/doubao-media/nightwatch/lib/vision.mjs'
@@ -39,6 +40,61 @@ test('验证日志按实际开始时间截取，截图按序号排列', (t) => {
   assert.equal(items[0].trace.startedAt, '2026-12-09T14:45:00.000Z')
   assert.deepEqual(items[0].shots, ['99-submit.png', '100-final.png'])
   assert.equal(listTraces().items.at(-1).trace.startedAt, null)
+})
+
+test('验证窗口在快照回包期间消失或失去布局时停止读取并提示人工确认', async (t) => {
+  const source = fs.readFileSync(new URL(
+    '../src-tauri/resources/doubao-media/nightwatch/injected/grid-probe.js', import.meta.url,
+  ), 'utf8')
+
+  for (const scenario of ['正常布局', '移出页面', '尺寸归零', '非有限坐标']) {
+    await t.test(scenario, async () => {
+      const window = { addEventListener() {} }
+      window.top = window
+      const frameRect = { left: 100, top: 120, right: 300, bottom: 320, width: 200, height: 200 }
+      const box = { x: 10, y: 20, width: 30, height: 40 }
+      const frame = {
+        src: 'http://localhost/mock-verify',
+        isConnected: true,
+        offsetWidth: 100,
+        offsetHeight: 100,
+        clientLeft: 0,
+        clientTop: 0,
+        getBoundingClientRect: () => frameRect,
+        contentWindow: {
+          postMessage(_request, _origin, [port]) {
+            port.postMessage({ ok: true, challengeId: 'mock', cells: [{ rect: box, hit: true }] })
+            port.close()
+            if (scenario === '移出页面') frame.isConnected = false
+            if (scenario === '尺寸归零') frameRect.width = frame.offsetWidth = 0
+            if (scenario === '非有限坐标') frameRect.left = NaN
+          },
+        },
+      }
+      const hits = []
+      runInNewContext(source, {
+        window, crypto, URL, MessageChannel, setTimeout, clearTimeout,
+        innerWidth: 640, innerHeight: 480,
+        location: new URL('http://127.0.0.1/mock'),
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', transform: 'none' }),
+        document: {
+          addEventListener() {},
+          querySelectorAll: () => [frame],
+          elementFromPoint(x, y) { hits.push([x, y]); return frame },
+        },
+      })
+
+      const snapshot = window.__WISHBOX_GRID__.request()
+      if (scenario === '正常布局') {
+        const result = await snapshot
+        assert.equal(result.cells[0].hit, true)
+        assert.deepEqual(hits, [[150, 200]])
+      } else {
+        await assert.rejects(snapshot, /验证窗口布局已失效，请在工位前台确认验证结果/)
+        assert.deepEqual(hits, [])
+      }
+    })
+  }
 })
 
 function makeCells() {

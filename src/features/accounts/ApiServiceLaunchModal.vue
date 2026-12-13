@@ -43,8 +43,9 @@ const emit = defineEmits<{
 
 const serviceStore = useCodexServiceStore();
 const keyLabelId = useId();
+const desktopActionLabelId = useId();
 const selectedKeyId = ref("");
-const relaunchDesktop = ref(true);
+const savingRestartPreference = ref(false);
 const busy = ref(false);
 const restoring = ref(false);
 const error = ref("");
@@ -55,6 +56,7 @@ const runtimeStatus = computed(() => resolveApiServiceRuntimeStatus(col.value, s
 const attached = computed(() => Boolean(state.value?.defaultProfile.attached));
 const desktopRunning = computed(() => Boolean(state.value?.desktopCapsule.desktopRunning));
 const desktopInstalled = computed(() => Boolean(state.value?.desktopCapsule.desktopInstalled));
+const restartCodexOnTakeover = computed(() => col.value?.restartCodexOnTakeover ?? true);
 const today = computed(() => state.value?.dailyStats.totals ?? null);
 
 const enabledKeys = computed(() =>
@@ -82,21 +84,35 @@ const speedLabel = computed(() => {
 watch(visible, (open) => {
   if (!open) return;
   error.value = "";
-  relaunchDesktop.value = desktopRunning.value;
   if (!selectedKeyId.value || !enabledKeys.value.some((k) => k.id === selectedKeyId.value)) {
     selectedKeyId.value = enabledKeys.value[0]?.id ?? "";
   }
 });
 
+/** 记录当前开关选择，供下次打开接管弹窗时使用。 */
+async function handleRestartPreferenceChange(enabled: boolean): Promise<void> {
+  if (savingRestartPreference.value || busy.value || restoring.value) return;
+  savingRestartPreference.value = true;
+  try {
+    await serviceStore.setRestartOnTakeover(enabled);
+  } catch (cause) {
+    Message.error(`保存 Codex 桌面端启动偏好失败：${extractErrorMessage(cause)}`);
+  } finally {
+    savingRestartPreference.value = false;
+  }
+}
+
 async function handleActivate(): Promise<void> {
-  if (busy.value || restoring.value || !col.value) return;
+  if (busy.value || restoring.value || savingRestartPreference.value || !col.value) return;
+  const startDesktop = restartCodexOnTakeover.value && desktopInstalled.value;
+  const desktopAction = desktopRunning.value ? "重启" : "启动";
   busy.value = true;
   error.value = "";
   try {
-    await serviceStore.applyCodexTakeover(selectedKeyId.value || null, relaunchDesktop.value && desktopInstalled.value);
+    await serviceStore.applyCodexTakeover(selectedKeyId.value || null);
     Message.success(
-      relaunchDesktop.value && desktopInstalled.value
-        ? "已切换到 API 服务并重启 Codex 桌面端"
+      startDesktop
+        ? `已切换到 API 服务，已请求${desktopAction} Codex 桌面端`
         : "已切换到 API 服务，本机 Codex 配置已生效",
     );
     emit("switched");
@@ -209,10 +225,15 @@ async function handleRestore(): Promise<void> {
 
           <label v-if="desktopInstalled" class="api-launch-switch-row">
             <div>
-              <strong>{{ desktopRunning ? "切换后重启 Codex 桌面端" : "切换后启动 Codex 桌面端" }}</strong>
+              <strong :id="desktopActionLabelId">{{ desktopRunning ? "切换后重启 Codex 桌面端" : "切换后启动 Codex 桌面端" }}</strong>
               <small>附带本地调试通道启动，使新配置与底栏状态胶囊立即生效</small>
             </div>
-            <Switch v-model:checked="relaunchDesktop" :disabled="busy" />
+            <Switch
+              :aria-labelledby="desktopActionLabelId"
+              :checked="restartCodexOnTakeover"
+              :disabled="busy || restoring || savingRestartPreference"
+              @update:checked="handleRestartPreferenceChange"
+            />
           </label>
         </div>
 
@@ -253,7 +274,7 @@ async function handleRestore(): Promise<void> {
           class="vui-modal-footer__button"
           type="primary"
           :loading="busy"
-          :disabled="restoring || !enabledKeys.length"
+          :disabled="restoring || savingRestartPreference || !enabledKeys.length"
           @click="void handleActivate()"
         >
           {{ attached ? "重新同步并应用" : (col?.enabled ? "切换到 API 服务" : "启用并切换到 API 服务") }}

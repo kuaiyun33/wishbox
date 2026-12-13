@@ -664,6 +664,67 @@ fn gateway_health_pid_matching_guards_against_stale_gateway() {
 }
 
 #[test]
+fn gateway_stays_online_when_only_the_full_health_probe_fails() {
+    use std::time::Duration;
+    use tiny_http::{Response, Server};
+
+    let server = Server::http(("127.0.0.1", 0)).expect("bind mock gateway");
+    let port = server.server_addr().to_ip().expect("gateway address").port();
+    let responder = std::thread::spawn(move || {
+        for (route, status) in [
+            ("/v1/health", 503),
+            ("/v1/health?fast=1", 200),
+            ("/v1/health", 503),
+            ("/v1/health?fast=1", 503),
+        ] {
+            let req = server.recv_timeout(Duration::from_secs(4)).unwrap().expect("health request");
+            assert_eq!(req.url(), route);
+            req.respond(Response::from_string(r#"{"ok":true,"fast":true}"#).with_status_code(status))
+                .expect("respond to health probe");
+        }
+    });
+
+    let (health, running) = super::runtime::probe_gateway_snapshot(port);
+    assert!(health.is_none());
+    assert!(running);
+
+    let (health, running) = super::runtime::probe_gateway_snapshot(port);
+    assert!(health.is_none());
+    assert!(!running);
+    responder.join().expect("mock gateway responses");
+}
+
+#[test]
+fn sleeping_worker_stays_online_when_cookie_store_is_unreadable() {
+    use std::time::Duration;
+    use tiny_http::{Response, Server};
+
+    let server = Server::http(("127.0.0.1", 0)).expect("bind mock CDP");
+    let port = server.server_addr().to_ip().expect("CDP address").port();
+    let responder = std::thread::spawn(move || {
+        for (route, body) in [
+            ("/json/version", "{}"),
+            ("/json/list", r#"[{"type":"page","url":"about:blank"}]"#),
+            ("/json/version", "{}"),
+        ] {
+            let req = server
+                .recv_timeout(Duration::from_secs(4))
+                .unwrap()
+                .expect("CDP request");
+            assert_eq!(req.url(), route);
+            req.respond(Response::from_string(body)).expect("respond to CDP probe");
+        }
+    });
+
+    let probe = super::runtime::probe_cdp_worker_detail(port);
+    assert!(probe.cdp_alive);
+    assert_eq!(probe.href, "about:blank");
+    assert_eq!(probe.logged_in, None);
+    assert_eq!(probe.has_verification, None);
+    responder.join().expect("mock CDP responses");
+}
+
+#[test]
 fn boot_log_rotates_and_request_logs_skip_blanks_with_short_file_tag() {
     use super::store::{api_log_path_in, append_boot_log_in, boot_log_path_in, read_request_logs};
 

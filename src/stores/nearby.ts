@@ -19,6 +19,10 @@ export const useNearbyStore = defineStore("nearby", () => {
   const members = shallowRef<NearbyMember[]>([]);
   const transfers = shallowRef<NearbyTransfer[]>([]);
   const status = ref<"idle" | "connecting" | "online" | "offline">("idle");
+  /** 是否仍在等待本地设置或首次群组同步结果 */
+  const initializing = ref(isTauri());
+  /** 本地传输设置的读取错误 */
+  const settingsError = ref("");
   const connectionError = ref("");
   const hasMore = ref(false);
   const loadingHistory = ref(false);
@@ -41,10 +45,54 @@ export const useNearbyStore = defineStore("nearby", () => {
   const deleted = new Set<string>();
   const receiveRetryAt = new Map<string, number>();
 
+  function handleVisibilityChange() {
+    if (!document.hidden && settings.value.profile) {
+      void updateTransfers();
+    } else {
+      scheduleTransferPoll();
+    }
+  }
+
+  function nextTransferPollDelayMs(): number | null {
+    if (!isTauri() || !settings.value.profile) return null;
+    if (transfers.value.some((item) => item.status === "running")) {
+      return document.hidden ? 3000 : 1000;
+    }
+    if (autoReceive.value && status.value === "online") {
+      const ownId = settings.value.profile.deviceId;
+      const now = Date.now();
+      let earliest: number | null = null;
+      for (const item of messages.value) {
+        if (item.kind !== "file" || item.status !== "complete") continue;
+        if (item.senderId === ownId || byTransferId.value.has(item.id)) continue;
+        const retryAt = receiveRetryAt.get(item.id) ?? 0;
+        const wait = retryAt <= now ? 1000 : Math.min(30000, retryAt - now);
+        earliest = earliest == null ? wait : Math.min(earliest, wait);
+      }
+      if (earliest != null) return earliest;
+    }
+    return null;
+  }
+
+  function scheduleTransferPoll() {
+    window.clearTimeout(transferTimer);
+    transferTimer = 0;
+    const delay = nextTransferPollDelayMs();
+    if (delay == null) return;
+    transferTimer = window.setTimeout(() => {
+      transferTimer = 0;
+      void updateTransfers();
+    }, delay);
+  }
+
   function setPreference(key: keyof typeof preferences, enabled: boolean) {
     options[key].value = enabled;
     localStorage.setItem(preferences[key], String(enabled));
-    if (key === "autoReceive") receiveRetryAt.clear();
+    if (key === "autoReceive") {
+      receiveRetryAt.clear();
+      if (enabled && settings.value.profile) void updateTransfers();
+      else scheduleTransferPoll();
+    }
     if (key === "sound" && enabled) {
       void invoke("nearby_alert", { title: "", body: "", sound: true, notification: false }).catch(console.warn);
     }
@@ -68,6 +116,8 @@ export const useNearbyStore = defineStore("nearby", () => {
     messages.value = snapshot.messages;
     status.value = "online";
     connectionError.value = "";
+    initializing.value = false;
+    void updateTransfers();
   }
 
   async function recoverAddress(current: number, force = false) {
@@ -119,6 +169,7 @@ export const useNearbyStore = defineStore("nearby", () => {
         title: `局域网传输 · ${latest.senderName}`, body: body.slice(0, 160), sound: sound.value, notification: show,
       }).catch(console.warn);
     }
+    if (batch.events.length > 0) void updateTransfers();
   }
 
   async function poll(current: number, snapshot?: NearbySync) {
@@ -141,6 +192,7 @@ export const useNearbyStore = defineStore("nearby", () => {
         if (current !== generation) return;
         status.value = "offline";
         connectionError.value = String(error);
+        initializing.value = false;
         await recoverAddress(current);
         await new Promise<void>((resolve) => window.setTimeout(resolve, 2500));
       }
@@ -148,12 +200,16 @@ export const useNearbyStore = defineStore("nearby", () => {
   }
 
   function reset() {
+    window.clearTimeout(transferTimer);
+    transferTimer = 0;
     generation += 1;
     messages.value = [];
     members.value = [];
     transfers.value = [];
     hasMore.value = false;
     loadingHistory.value = false;
+    initializing.value = false;
+    settingsError.value = "";
     connectionError.value = "";
     clearThrough = 0;
     beforeSequence = null;
@@ -165,27 +221,40 @@ export const useNearbyStore = defineStore("nearby", () => {
   }
 
   function stop() {
-    window.clearInterval(transferTimer);
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    window.clearTimeout(transferTimer);
     transferTimer = 0;
     reset();
   }
 
+  /**
+   * 读取本地传输设置并启动共享群组同步
+   *
+   * @returns 本地设置读取结束后的 Promise
+   */
   async function start() {
     if (!isTauri()) return;
     stop();
-    transferTimer = window.setInterval(() => void updateTransfers(), 1000);
+    settings.value = { profile: null, receiveFolder: "" };
+    initializing.value = true;
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     const current = generation;
     try {
       const result = await invoke<NearbySettings>("nearby_settings");
       if (current !== generation) return;
       settings.value = result;
-      if (!result.profile) return;
+      if (!result.profile) {
+        initializing.value = false;
+        return;
+      }
       status.value = "connecting";
+      void updateTransfers();
       void poll(current);
     } catch (error) {
       if (current !== generation) return;
       status.value = "offline";
-      connectionError.value = String(error);
+      settingsError.value = String(error);
+      initializing.value = false;
     }
   }
 
@@ -237,7 +306,10 @@ export const useNearbyStore = defineStore("nearby", () => {
     const current = generation;
     const refresh = ++transferRefresh;
     const result = await invoke<NearbyTransfer[]>("nearby_transfers");
-    if (current === generation && refresh === transferRefresh) transfers.value = result;
+    if (current === generation && refresh === transferRefresh) {
+      transfers.value = result;
+      scheduleTransferPoll();
+    }
   }
 
   /** 全局维护下载队列，即使用户正在使用其他工具也能接收。 */
@@ -261,11 +333,12 @@ export const useNearbyStore = defineStore("nearby", () => {
       console.warn("近传接收任务更新失败", error);
     } finally {
       receiving = false;
+      if (current === generation) scheduleTransferPoll();
     }
   }
 
   return {
-    settings, messages, members, transfers, status, connectionError, hasMore, loadingHistory,
+    settings, messages, members, transfers, status, initializing, settingsError, connectionError, hasMore, loadingHistory,
     autoReceive, sound, notification, setPreference,
     onlineCount, byTransferId, start, stop, join, disconnect, reconnect, loadOlder, refreshTransfers,
   };

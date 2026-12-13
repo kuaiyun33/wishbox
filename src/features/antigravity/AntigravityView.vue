@@ -29,6 +29,7 @@ const pricingDrawerVisible = ref(false);
 const launchingApp = ref(false);
 
 let clockTimer: ReturnType<typeof setInterval> | null = null;
+let removeVisibilityListener: (() => void) | null = null;
 let unlistenUpdated: UnlistenFn | null = null;
 let unlistenPricing: UnlistenFn | null = null;
 let disposed = false;
@@ -88,9 +89,19 @@ onMounted(async () => {
     void store.syncUsage(false);
   }
 
-  // 每 15 秒推动共享时钟，让重置倒计时与自动刷新倒计时持续更新
+  const handleVisibility = () => {
+    if (!disposed && !document.hidden) {
+      store.tickNow();
+    }
+  };
+  document.addEventListener("visibilitychange", handleVisibility);
+  removeVisibilityListener = () => document.removeEventListener("visibilitychange", handleVisibility);
+
+  // 每 15 秒推动共享时钟（页面隐藏时暂停，回到前台立刻对齐），让重置倒计时与自动刷新倒计时持续更新
   clockTimer = setInterval(() => {
-    store.tickNow();
+    if (!document.hidden) {
+      store.tickNow();
+    }
   }, 15_000);
 
   // 订阅后台自动刷新、设置更新与全局模型定价更新事件
@@ -117,6 +128,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  removeVisibilityListener?.();
+  removeVisibilityListener = null;
   if (clockTimer) {
     clearInterval(clockTimer);
     clockTimer = null;

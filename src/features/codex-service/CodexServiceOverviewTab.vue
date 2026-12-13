@@ -135,7 +135,13 @@ async function launchCodex(): Promise<void> {
         <strong class="cs-kpi-card__value">
           {{ quota?.availableAccounts ?? 0 }}<em> / {{ quota?.totalAccounts ?? 0 }}</em>
         </strong>
-        <small>冷却 {{ quota?.coolingAccounts ?? 0 }} · 异常 {{ quota?.abnormalAccounts ?? 0 }} · 连接 {{ store.state?.activeConnections ?? 0 }}</small>
+        <small>
+          额度受限 {{ quota?.quotaLimitedAccounts ?? 0 }} · 冷却 {{ quota?.coolingAccounts ?? 0 }}
+          · 异常 {{ quota?.abnormalAccounts ?? 0 }}
+          <template v-if="quota?.pausedAccounts"> · 已暂停 {{ quota.pausedAccounts }}</template>
+          <template v-if="quota?.inactiveAccounts"> · 暂未就绪 {{ quota.inactiveAccounts }}</template>
+          · 连接 {{ store.state?.activeConnections ?? 0 }}
+        </small>
       </div>
 
       <div class="cs-kpi-card">

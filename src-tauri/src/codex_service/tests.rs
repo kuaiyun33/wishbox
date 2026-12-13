@@ -2,12 +2,15 @@
 
 use super::cdp_ws::{is_safe_loopback_cdp_ws, websocket_accept_key};
 use super::desktop_capsule::{build_cleanup_script, build_injection_script};
+use super::model_catalog::{
+    AccountCatalogs, AccountModels, parse_account_models, retain_accounts_advertising_model,
+};
 use super::models::*;
 use super::protocol::*;
 use super::routing::{
     FailureCooldownOptions, build_account_health_list, build_account_health_list_at,
     clear_cooldown_after_quota_refresh, compute_pool_quota_overview, mark_account_failure_at,
-    recover_accounts, select_upstream_account_at,
+    recover_accounts, reserve_upstream_account, select_upstream_account_at,
 };
 use super::store::*;
 use crate::accounts::{
@@ -16,6 +19,29 @@ use crate::accounts::{
 };
 use serde_json::json;
 use std::time::Instant;
+
+#[test]
+fn restart_on_takeover_defaults_to_enabled_and_persists_a_disabled_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let initial = load_collection_in_dir(dir.path()).unwrap();
+    assert!(initial.restart_codex_on_takeover);
+
+    let path = dir.path().join("codex_service.json");
+    let mut initial_json = serde_json::to_value(&initial).unwrap();
+    initial_json
+        .as_object_mut()
+        .unwrap()
+        .remove("restartCodexOnTakeover");
+    std::fs::write(&path, serde_json::to_vec(&initial_json).unwrap()).unwrap();
+    assert!(load_collection_in_dir(dir.path()).unwrap().restart_codex_on_takeover);
+
+    mutate_collection_in_dir(dir.path(), |col| {
+        col.restart_codex_on_takeover = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!load_collection_in_dir(dir.path()).unwrap().restart_codex_on_takeover);
+}
 
 #[test]
 fn websocket_rfc6455_accept_key_matches_standard_vector() {
@@ -35,6 +61,7 @@ fn model_patterns_aliases_and_prefix_work() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut col, _) = mutate_collection_in_dir(dir.path(), |c| {
+        c.account_ids.push("acct-model-patterns".into());
         c.model_aliases.push(ModelAliasRule {
             source_model: "gpt-5.4".to_string(),
             alias: "claude-sonnet-4-5".to_string(),
@@ -46,7 +73,17 @@ fn model_patterns_aliases_and_prefix_work() {
     })
     .expect("mutate");
 
-    let catalog = effective_model_catalog(&col, &[], Some(&col.api_keys[0]));
+    let profiles = [mock_quota_profile("acct-model-patterns", "plus", None, None, false)];
+    let catalogs = AccountCatalogs::from([(
+        profiles[0].id.clone(),
+        AccountModels {
+            model_ids: vec!["gpt-5.4".into(), "o3".into()],
+            fetched_at: 0,
+            client_version: String::new(),
+            model_details: None,
+        },
+    )]);
+    let catalog = effective_model_catalog(&col, &profiles, &catalogs, Some(&col.api_keys[0]));
     assert!(catalog.contains(&"wb/claude-sonnet-4-5".to_string()));
     assert!(catalog.contains(&"wb/gpt-5.4".to_string()));
     assert!(!catalog.contains(&"wb/o3".to_string()));
@@ -59,6 +96,140 @@ fn model_patterns_aliases_and_prefix_work() {
 
     col.api_keys[0].model_prefix = None;
     assert!(resolve_requested_model(&col, &col.api_keys[0], "o3").is_err());
+}
+
+#[test]
+fn account_catalog_tracks_model_changes_and_key_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (col, _) = mutate_collection_in_dir(dir.path(), |c| {
+        c.account_ids = vec!["first".into(), "third-party".into()];
+        c.api_keys[0].inherit_account_pool = false;
+        c.api_keys[0].account_ids = vec!["first".into(), "second".into()];
+        c.model_aliases.push(ModelAliasRule {
+            source_model: "retiring-model".into(),
+            alias: "alias".into(),
+            fork: false,
+        });
+        Ok(())
+    }).expect("mutate");
+    let profiles = [
+        mock_quota_profile("first", "plus", None, None, false),
+        mock_quota_profile("second", "plus", None, None, false),
+        mock_quota_profile("third-party", "plus", None, None, true),
+    ];
+    let mut catalogs = AccountCatalogs::from([
+        (
+            "first".into(),
+            parse_account_models(
+                br#"{"models":[{"slug":"retiring-model","display_name":"Upstream model","context_window":200000,"model_messages":{"instructions_template":"Upstream instructions"}}]}"#,
+                "0.177.1", 0,
+            ).unwrap(),
+        ),
+        (
+            "second".into(),
+            parse_account_models(br#"{"models":[{"slug":"scoped-model"}]}"#, "0.177.1", 0).unwrap(),
+        ),
+    ]);
+
+    assert_eq!(effective_model_catalog(&col, &profiles, &catalogs, None), ["alias", "gpt-5.4"]);
+    let key = &col.api_keys[0];
+    assert_eq!(effective_model_catalog(&col, &profiles, &catalogs, Some(key)), ["alias", "scoped-model"]);
+    let native = build_codex_model_catalog(&col, &profiles, &catalogs, key);
+    let models = native["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["slug"], "alias");
+    assert_eq!(models[0]["display_name"], "alias");
+    assert_eq!(models[0]["context_window"], 200_000);
+    assert_eq!(models[0]["model_messages"]["instructions_template"], "Upstream instructions");
+    assert!(models[0].get("base_instructions").is_none());
+    assert_eq!(models[1]["slug"], "scoped-model");
+    assert_eq!(models[1]["base_instructions"], "");
+    assert_eq!(models[1]["shell_type"], "unified_exec");
+    assert_eq!(models[1]["truncation_policy"]["mode"], "tokens");
+    let refreshed = parse_account_models(
+        br#"{"models":[
+            {"slug":"new-model","visibility":"list","supported_in_api":true},
+            {"slug":"NEW-MODEL","visibility":"list"},
+            {"slug":"hidden-model","visibility":"hide","supported_in_api":true},
+            {"slug":"internal-model","visibility":"list","supported_in_api":false}
+        ]}"#,
+        "0.177.1", 1,
+    ).expect("parse model response");
+    catalogs.insert("first".into(), refreshed);
+    assert_eq!(effective_model_catalog(&col, &profiles, &catalogs, Some(key)), ["new-model", "scoped-model"]);
+    assert!(parse_account_models(br#"{"models":[]}"#, "0.177.1", 1)
+        .expect("valid empty directory").model_ids.is_empty());
+    assert!(parse_account_models(br#"{"error":"unexpected response"}"#, "0.177.1", 1).is_err());
+}
+
+#[test]
+fn advertised_models_route_to_listed_accounts_within_key_scope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (col, _) = mutate_collection_in_dir(dir.path(), |c| {
+        c.account_ids = vec!["legacy".into(), "listed".into(), "unknown".into()];
+        c.api_keys[0].inherit_account_pool = false;
+        c.api_keys[0].account_ids = c.account_ids.clone();
+        c.api_keys[0].priority_account_ids = vec!["legacy".into()];
+        Ok(())
+    })
+    .expect("mutate");
+    let key = &col.api_keys[0];
+    let profiles = [
+        mock_quota_profile("legacy", "plus", None, None, false),
+        mock_quota_profile("listed", "plus", None, None, false),
+        mock_quota_profile("unknown", "plus", None, None, false),
+    ];
+    let catalogs = AccountCatalogs::from([
+        (
+            "legacy".into(),
+            AccountModels {
+                model_ids: vec!["legacy-model".into()],
+                fetched_at: 0,
+                client_version: String::new(),
+                model_details: None,
+            },
+        ),
+        (
+            "listed".into(),
+            AccountModels {
+                model_ids: vec!["listed-model".into()],
+                fetched_at: 0,
+                client_version: String::new(),
+                model_details: None,
+            },
+        ),
+    ]);
+
+    let mut candidates = profiles.to_vec();
+    retain_accounts_advertising_model(&col, key, &mut candidates, &catalogs, "listed-model");
+    let selected = select_upstream_account_at(
+        &col,
+        key,
+        &candidates,
+        "listed-model",
+        None,
+        Some("legacy"),
+        &Default::default(),
+        false,
+        0,
+    )
+    .expect("select listed model");
+    assert_eq!(selected.id, "listed");
+
+    let mut candidates = profiles.to_vec();
+    retain_accounts_advertising_model(&col, key, &mut candidates, &catalogs, "manual-model");
+    assert_eq!(candidates.len(), profiles.len());
+
+    let mut restricted_key = key.clone();
+    restricted_key.account_ids = vec!["legacy".into()];
+    retain_accounts_advertising_model(
+        &col,
+        &restricted_key,
+        &mut candidates,
+        &catalogs,
+        "listed-model",
+    );
+    assert_eq!(candidates.len(), profiles.len());
 }
 
 #[test]
@@ -291,6 +462,231 @@ fn mock_quota_profile(
         created_at: "2026-12-01T00:00:00Z".to_string(),
         updated_at: "2026-12-01T00:00:00Z".to_string(),
     }
+}
+
+#[test]
+fn mixed_quota_windows_follow_all_routing_strategies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut col = load_collection_in_dir(dir.path()).unwrap();
+    col.restrict_free_accounts = false;
+    let now = now_ms();
+    let mut weekly = mock_quota_profile("route-weekly", "plus", None, Some(88), false);
+    weekly.summary.subscription_active_until = Some("2098-01-01T00:00:00Z".into());
+    weekly.usage.detected_limits[0].window = "primary_window".into();
+    weekly.usage.detected_limits[0].reset_at = Some("2097-01-01T00:00:00Z".into());
+    weekly.usage.detected_limits.push(DetectedLimit {
+        window: "5小时".into(),
+        label: Some("专项额度 5小时".into()),
+        remaining_percent: Some(0),
+        reset_at: Some("2096-01-01T00:00:00Z".into()),
+        ..Default::default()
+    });
+    let short = mock_quota_profile("route-short", "free", Some(30), None, false);
+    let mut dual = mock_quota_profile("route-dual", "pro", Some(22), Some(100), false);
+    dual.summary.subscription_active_until = Some("2099-01-01T00:00:00Z".into());
+    dual.usage.detected_limits[0].reset_at = Some("2099-01-01T00:00:00Z".into());
+    let unknown = mock_quota_profile("route-unknown", "plus", None, None, false);
+    let exhausted = mock_quota_profile("route-exhausted", "enterprise", Some(0), Some(100), false);
+    let profiles = [exhausted, unknown, weekly, short, dual];
+    col.account_ids = profiles.iter().map(|p| p.id.clone()).collect();
+    col.account_quota_floors.insert(
+        "route-dual".into(),
+        AccountQuotaFloors {
+            hourly_percent: Some(20),
+            weekly_percent: None,
+        },
+    );
+    col.account_quota_floors.insert(
+        "route-weekly".into(),
+        AccountQuotaFloors {
+            hourly_percent: Some(99),
+            weekly_percent: None,
+        },
+    );
+
+    let select = |col: &CodexServiceCollection, attempted: &_, is_image| {
+        select_upstream_account_at(
+            col,
+            &col.api_keys[0],
+            &profiles,
+            "gpt-6.3",
+            None,
+            None,
+            attempted,
+            is_image,
+            now,
+        )
+        .unwrap()
+    };
+    let cases = [
+        (RoutingStrategy::Auto, "route-weekly"),
+        (RoutingStrategy::Random, ""),
+        (RoutingStrategy::SingleAccount, "route-weekly"),
+        (RoutingStrategy::QuotaHighFirst, "route-weekly"),
+        (RoutingStrategy::QuotaLowFirst, "route-dual"),
+        (RoutingStrategy::PlanHighFirst, "route-dual"),
+        (RoutingStrategy::PlanLowFirst, "route-short"),
+        (RoutingStrategy::ExpirySoonFirst, "route-weekly"),
+        (RoutingStrategy::FiveHourResetSoonFirst, "route-dual"),
+        (RoutingStrategy::Custom, "route-short"),
+    ];
+    for (strategy, expected) in cases {
+        col.routing_strategy = strategy;
+        col.custom_routing_rules = match strategy {
+            RoutingStrategy::SingleAccount | RoutingStrategy::Custom => vec![
+                CustomRoutingRule {
+                    account_id: "route-exhausted".into(),
+                    priority: 300,
+                    weight: 100,
+                    is_backup: false,
+                    is_preferred: true,
+                },
+                CustomRoutingRule {
+                    account_id: "route-weekly".into(),
+                    priority: 300,
+                    weight: 100,
+                    is_backup: true,
+                    is_preferred: true,
+                },
+                CustomRoutingRule {
+                    account_id: "route-short".into(),
+                    priority: 200,
+                    weight: 200,
+                    is_backup: false,
+                    is_preferred: false,
+                },
+            ],
+            _ => Vec::new(),
+        };
+        for is_image in [false, true] {
+            let picked = select(&col, &Default::default(), is_image);
+            if strategy == RoutingStrategy::Random {
+                assert_ne!(picked.id, "route-exhausted");
+            } else {
+                assert_eq!(picked.id, expected, "{strategy:?}, image={is_image}");
+            }
+            let attempted = ["route-unknown", "route-short", "route-dual"]
+                .map(str::to_string)
+                .into_iter()
+                .collect();
+            assert_eq!(
+                select(&col, &attempted, is_image).id,
+                "route-weekly",
+                "{strategy:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn quota_priority_ranks_reset_windows_with_current_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut col = load_collection_in_dir(dir.path()).unwrap();
+    let mut reset = mock_quota_profile("rank-reset", "plus", Some(0), Some(100), false);
+    reset.usage.detected_limits[0].reset_at = Some("2020-01-01T00:00:00Z".into());
+    let mut future = mock_quota_profile("rank-future", "plus", Some(25), Some(100), false);
+    future.usage.detected_limits[0].reset_at = Some("2099-01-01T00:00:00Z".into());
+    let unknown = mock_quota_profile("rank-unknown", "plus", None, None, false);
+    let profiles = [unknown, reset, future];
+    col.account_ids = profiles.iter().map(|p| p.id.clone()).collect();
+    for (strategy, expected) in [
+        (RoutingStrategy::QuotaHighFirst, "rank-reset"),
+        (RoutingStrategy::QuotaLowFirst, "rank-future"),
+        (RoutingStrategy::FiveHourResetSoonFirst, "rank-future"),
+    ] {
+        col.routing_strategy = strategy;
+        let picked = select_upstream_account_at(
+            &col,
+            &col.api_keys[0],
+            &profiles,
+            "gpt-6.3",
+            None,
+            None,
+            &Default::default(),
+            false,
+            now_ms(),
+        )
+        .unwrap();
+        assert_eq!(picked.id, expected, "{strategy:?}");
+    }
+}
+
+#[test]
+fn intelligent_balance_rotates_real_dispatches_and_respects_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut col = load_collection_in_dir(dir.path()).unwrap();
+    col.routing_strategy = RoutingStrategy::Auto;
+    col.max_account_concurrency = 1;
+    let profiles = [
+        mock_quota_profile("rotate-weekly", "plus", None, Some(100), false),
+        mock_quota_profile("rotate-dual", "plus", Some(99), Some(100), false),
+        mock_quota_profile("rotate-low", "plus", None, Some(88), false),
+    ];
+    col.account_ids = profiles.iter().map(|p| p.id.clone()).collect();
+    let attempted = Default::default();
+    let select = |reserve| {
+        if reserve {
+            let (p, connection) = reserve_upstream_account(
+                &col,
+                &col.api_keys[0],
+                &profiles,
+                "gpt-6.3",
+                None,
+                None,
+                &attempted,
+                false,
+            )
+            .unwrap();
+            drop(connection);
+            p.id
+        } else {
+            select_upstream_account_at(
+                &col,
+                &col.api_keys[0],
+                &profiles,
+                "gpt-6.3",
+                None,
+                None,
+                &attempted,
+                false,
+                now_ms(),
+            )
+            .unwrap()
+            .id
+        }
+    };
+    assert_eq!(select(false), "rotate-weekly");
+    assert_eq!(select(false), "rotate-weekly");
+    for expected in ["rotate-weekly", "rotate-dual"].into_iter().cycle().take(6) {
+        assert_eq!(select(true), expected);
+    }
+
+    let barrier = std::sync::Barrier::new(profiles.len());
+    let picked = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..profiles.len())
+            .map(|_| {
+                scope.spawn(|| {
+                    let result = reserve_upstream_account(
+                        &col,
+                        &col.api_keys[0],
+                        &profiles,
+                        "gpt-6.3",
+                        None,
+                        None,
+                        &attempted,
+                        false,
+                    );
+                    barrier.wait();
+                    result.map(|(profile, _connection)| profile.id)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+    });
+    assert_eq!(picked.len(), profiles.len());
 }
 
 #[test]
@@ -1150,8 +1546,8 @@ fn quota_window_auto_recovers_after_reset_at_and_ignores_additional_limits() {
     let overview = compute_pool_quota_overview(&col, &profiles);
     assert_eq!(overview.total_accounts, 2);
     assert_eq!(overview.available_accounts, 1);
-    // 未来重置的 0% 账号归入 cooling_accounts，不误计入 abnormal_accounts
-    assert_eq!(overview.cooling_accounts, 1);
+    assert_eq!(overview.quota_limited_accounts, 1);
+    assert_eq!(overview.cooling_accounts, 0);
     assert_eq!(overview.abnormal_accounts, 0);
 
     let health = build_account_health_list(&col, &profiles);
@@ -1162,6 +1558,37 @@ fn quota_window_auto_recovers_after_reset_at_and_ignores_additional_limits() {
     assert_eq!(h_future.scheduler_reason.as_deref(), Some("quota_exhausted"));
     assert!(h_future.cooldown_until.is_some());
     assert!(h_future.cooldown_remaining_ms > 0);
+}
+
+#[test]
+fn health_reports_persisted_and_active_upstream_auth_failures() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load collection");
+    let probe_id = "health-probe-401";
+    let route_id = "health-route-403";
+    col.account_ids = vec![probe_id.into(), route_id.into(), "removed".into(), route_id.into()];
+
+    let mut probe = mock_quota_profile(probe_id, "plus", None, None, false);
+    probe.usage.last_probe_status = Some("401".into());
+    let route = mock_quota_profile(route_id, "plus", None, None, false);
+    let now = 1_900_000_000_000;
+    assert!(mark_account_failure_at(
+        route_id,
+        Some(403),
+        "auth_error",
+        "forbidden",
+        false,
+        FailureCooldownOptions::default(),
+        now,
+    ));
+
+    let health = build_account_health_list_at(&col, &[probe, route], now + 1_000);
+    assert_eq!(health.len(), 2);
+    for item in health {
+        assert!(!item.available);
+        assert_eq!(item.scheduler_reason.as_deref(), Some("unauthorized"));
+    }
+    recover_accounts(&[route_id.into()]);
 }
 
 #[test]

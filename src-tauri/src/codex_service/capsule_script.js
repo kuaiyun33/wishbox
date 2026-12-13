@@ -234,6 +234,7 @@
       + '<div class="wb-dlg-pool">'
       + '<span>可用账号：<strong>' + esc(d.availableAccounts + '/' + d.totalAccounts) + '</strong></span>'
       + '<span>冷却：<strong>' + esc(d.coolingAccounts) + '</strong></span>'
+      + '<span>额度受限：<strong>' + esc(d.quotaLimitedAccounts) + '</strong></span>'
       + '<span>异常：<strong>' + esc(d.abnormalAccounts) + '</strong></span>'
       + '<span>今日请求：<strong>' + esc(d.todayRequests) + '</strong></span>'
       + '<span>估算费用：<strong>' + esc(fmtCost(d.todayCostUsd)) + '</strong></span>'

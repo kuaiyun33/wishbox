@@ -30,10 +30,17 @@
           </template>
         </div>
 
-        <div v-else class="general-settings-panel">
+        <div v-else-if="value === 'pricing'" class="general-settings-panel">
           <VuiAlert v-if="!desktop" message="模型定价同步与存储需要在桌面应用中运行。" :closable="false" flex />
           <ModelPricingManager v-else show-reprice-codex />
         </div>
+
+        <template v-else-if="value === 'backup'">
+          <BackupSettingsView v-if="desktop" />
+          <div v-else class="general-settings-panel">
+            <VuiAlert message="数据备份需要在 macOS 桌面应用中运行。" :closable="false" flex />
+          </div>
+        </template>
       </template>
     </VuiTabs>
   </section>

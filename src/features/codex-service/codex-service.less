@@ -566,8 +566,21 @@
   min-width: 0;
 }
 
+.cs-model-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--app-space-2);
+
+  .vui-button {
+    --vui-button-padding-inline: var(--app-space-3);
+    flex: none;
+    white-space: nowrap;
+  }
+}
+
 .cs-model-search {
-  max-width: 320px;
+  flex: 1;
+  min-width: 0;
 }
 
 .cs-panel__actions {

@@ -297,20 +297,35 @@
       ports.port1.onmessage = (event) => finish(event.data)
       frame.contentWindow.postMessage({ channel, op, ...expected }, url.origin, [ports.port2])
     })
+    if (state?.ok && op === 'read') {
+      // iframe 可能在子文档生成快照后失去布局。旧快照的坐标此时不可用于命中检测。
+      const r = frame.getBoundingClientRect()
+      const sx = r.width / frame.offsetWidth
+      const sy = r.height / frame.offsetHeight
+      const layoutError = '验证窗口布局已失效，请在工位前台确认验证结果'
+      if (!frame.isConnected || !Number.isFinite(sx) || sx <= 0 || !Number.isFinite(sy) || sy <= 0) {
+        throw new Error(layoutError)
+      }
+      for (const item of [...state.cells, state.dropZone, state.submit].filter(Boolean)) {
+        const box = item.rect
+        const x = r.left + (frame.clientLeft + box.x) * sx
+        const y = r.top + (frame.clientTop + box.y) * sy
+        const width = box.width * sx
+        const height = box.height * sy
+        const centerX = x + width / 2
+        const centerY = y + height / 2
+        if (!Number.isFinite(centerX) || !Number.isFinite(centerY)) throw new Error(layoutError)
+        item.rect = { x, y, width, height }
+        item.hit = item.hit && document.elementFromPoint(centerX, centerY) === frame
+      }
+    }
     if (state?.ok && (op === 'image' || (op === 'read' && !activeChallenge?.armed))) {
       if (activeChallenge?.id !== state.challengeId) providerResult = null
       activeChallenge = { id: state.challengeId, source: frame.contentWindow, origin: url.origin, armed: false }
     }
-    if (!state?.ok || op !== 'read') return op === 'diagnostics' ? { ...state, frameRect: rect(frame), parentViewport: { width: innerWidth, height: innerHeight } } : state
-    const r = frame.getBoundingClientRect()
-    const sx = r.width / frame.offsetWidth, sy = r.height / frame.offsetHeight
-    const map = (box) => ({ x: r.left + (frame.clientLeft + box.x) * sx, y: r.top + (frame.clientTop + box.y) * sy, width: box.width * sx, height: box.height * sy })
-    for (const item of [...state.cells, state.dropZone, state.submit].filter(Boolean)) {
-      item.rect = map(item.rect)
-      const p = item.rect
-      item.hit = item.hit && document.elementFromPoint(p.x + p.width / 2, p.y + p.height / 2) === frame
-    }
-    return { ...state, viewport: { width: innerWidth, height: innerHeight } }
+    if (op === 'diagnostics') return { ...state, frameRect: rect(frame), parentViewport: { width: innerWidth, height: innerHeight } }
+    if (state?.ok && op === 'read') return { ...state, viewport: { width: innerWidth, height: innerHeight } }
+    return state
   }
   window.__WISHBOX_GRID__ = Object.freeze({ request })
 })()

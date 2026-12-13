@@ -7,8 +7,10 @@ use crate::accounts::{AccountProfile, DetectedLimit, parse_time};
 use chrono::Utc;
 use rand::seq::SliceRandom;
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 账号运行时冷却类型（对齐 cockpit-tools 的硬/软冷却分层）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub(crate) struct FailureCooldownOptions {
 #[derive(Debug, Clone, Default)]
 struct RuntimeHealthEntry {
     active_connections: u32,
+    last_dispatch_order: u64,
     consecutive_failures: u32,
     backoff_level: u8,
     non_quota_failures: u8,
@@ -108,6 +111,8 @@ static HEALTH_STATE: OnceLock<Mutex<HashMap<String, RuntimeHealthEntry>>> = Once
 static AFFINITY_STATE: OnceLock<Mutex<HashMap<String, AffinityEntry>>> = OnceLock::new();
 static TURN_STATE_OWNERS: OnceLock<Mutex<HashMap<String, AffinityEntry>>> = OnceLock::new();
 static IMAGE_INFLIGHT: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+static DISPATCH_LOCK: Mutex<()> = Mutex::new(());
+static DISPATCH_ORDER: AtomicU64 = AtomicU64::new(0);
 
 const TURN_STATE_OWNER_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const TURN_STATE_OWNER_MAX_ENTRIES: usize = 4096;
@@ -160,6 +165,7 @@ pub(crate) fn acquire_connection(account_id: &str, is_image: bool) -> Connection
     if let Ok(mut map) = health_map().lock() {
         let entry = map.entry(account_id.to_string()).or_default();
         entry.active_connections = entry.active_connections.saturating_add(1);
+        entry.last_dispatch_order = DISPATCH_ORDER.fetch_add(1, Ordering::Relaxed) + 1;
     }
     if is_image && let Ok(mut map) = image_inflight_map().lock() {
         let count = map.entry(account_id.to_string()).or_insert(0);
@@ -533,42 +539,53 @@ fn limit_remaining_percent(limit: &DetectedLimit) -> Option<u32> {
         return Some(100u32.saturating_sub(used.min(100)));
     }
     match (limit.remaining, limit.limit) {
-        (Some(rem), Some(total)) if total > 0 => Some(((rem as f64 / total as f64) * 100.0).round() as u32),
+        (Some(rem), Some(total)) if total > 0 => {
+            Some(((rem.min(total) as f64 / total as f64) * 100.0).round() as u32)
+        }
         _ => None,
     }
 }
 
-fn is_five_hour_limit(limit: &DetectedLimit) -> bool {
-    let w = limit.window.to_ascii_lowercase();
-    let l = limit.label.as_deref().unwrap_or("").to_ascii_lowercase();
-    w.contains("5h")
-        || w.contains("5小时")
-        || w.contains("5 小时")
-        || w.contains("five")
-        || w.contains("primary")
-        || w.contains("short")
-        || l.contains("5h")
-        || l.contains("5小时")
-        || l.contains("5 小时")
+enum QuotaWindowKind {
+    FiveHour,
+    Weekly,
 }
 
-fn is_weekly_limit(limit: &DetectedLimit) -> bool {
-    let w = limit.window.to_ascii_lowercase();
-    let l = limit.label.as_deref().unwrap_or("").to_ascii_lowercase();
-    w.contains("week")
-        || w.contains("7d")
-        || w.contains("周")
-        || w.contains("7天")
-        || w.contains("secondary")
-        || l.contains("周")
-        || l.contains("week")
-        || l.contains("7天")
+/// 周窗口也可能位于 primary 槽，显式窗口名称优先于槽位。
+fn quota_window_kind(limit: &DetectedLimit) -> Option<QuotaWindowKind> {
+    let window = limit.window.trim().to_ascii_lowercase();
+    let label = limit
+        .label
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let explicit_kind = |name: &str| match name {
+        "5h" | "5小时" | "5 小时" | "5 hours" | "5 hour" | "five_hour" | "short" => {
+            Some(QuotaWindowKind::FiveHour)
+        }
+        "1w" | "week" | "weekly" | "1week" | "1 week" | "1周" | "1 周" | "周" | "7d" | "7 days"
+        | "7天" | "7 天" => Some(QuotaWindowKind::Weekly),
+        _ => None,
+    };
+    explicit_kind(&window)
+        .or_else(|| explicit_kind(&label))
+        .or(match window.as_str() {
+            "primary" | "primary_window" => Some(QuotaWindowKind::FiveHour),
+            "secondary" | "secondary_window" => Some(QuotaWindowKind::Weekly),
+            _ => None,
+        })
 }
 
 /// 识别 `additional_rate_limits` 产生的附加限额窗口（如 GPT reserve / code review / 专项模型限额），
 /// 避免主窗口缺失时误把附加窗口当成主 5h 或主周额度。
 fn is_additional_rate_limit(limit: &DetectedLimit) -> bool {
-    let Some(raw_label) = limit.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_label) = limit
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return false;
     };
     let label = raw_label.to_ascii_lowercase();
@@ -590,65 +607,66 @@ fn is_additional_rate_limit(limit: &DetectedLimit) -> bool {
 
 #[derive(Debug, Clone, Copy)]
 struct QuotaWindowSnapshot {
-    remaining_percent: u32,
+    remaining_percent: Option<u32>,
     reset_at_ms: Option<i64>,
 }
 
-fn limit_snapshot(limit: &DetectedLimit) -> Option<QuotaWindowSnapshot> {
-    let remaining_percent = limit_remaining_percent(limit)?;
-    let reset_at_ms = limit
-        .reset_at
-        .as_deref()
-        .and_then(parse_time)
-        .map(|dt| dt.timestamp_millis());
-    Some(QuotaWindowSnapshot {
-        remaining_percent,
-        reset_at_ms,
-    })
-}
-
-fn extract_profile_quota_windows(
-    profile: &AccountProfile,
-) -> (Option<QuotaWindowSnapshot>, Option<QuotaWindowSnapshot>) {
-    if profile.api_config.is_some() {
-        return (None, None);
-    }
-    let primary_limits: Vec<&DetectedLimit> = profile
-        .usage
-        .detected_limits
-        .iter()
-        .filter(|limit| !is_additional_rate_limit(limit))
-        .collect();
-    let mut five_hour = None;
-    let mut weekly = None;
-    for limit in &primary_limits {
-        if five_hour.is_none() && is_five_hour_limit(limit) {
-            five_hour = limit_snapshot(limit);
-        } else if weekly.is_none() && is_weekly_limit(limit) {
-            weekly = limit_snapshot(limit);
+impl QuotaWindowSnapshot {
+    /// 到达上游重置时间后，按新窗口恢复调度，直到收到更新的快照。
+    fn remaining_at(self, now: i64) -> Option<u32> {
+        if self.reset_at_ms.is_some_and(|reset| reset <= now) {
+            Some(100)
+        } else {
+            self.remaining_percent
         }
     }
-    // 兜底：若窗口名称非标准，仅将未被识别为周窗口的首项回填到 5h
-    if five_hour.is_none()
-        && let Some(first) = primary_limits.first()
-        && !is_weekly_limit(first)
-    {
-        five_hour = limit_snapshot(first);
-    }
-    if weekly.is_none()
-        && let Some(second) = primary_limits.get(1)
-        && !is_five_hour_limit(second)
-    {
-        weekly = limit_snapshot(second);
-    }
-    (five_hour, weekly)
 }
 
-pub(crate) fn extract_profile_quota_percents(profile: &AccountProfile) -> (Option<u32>, Option<u32>) {
-    let (five_h, weekly) = extract_profile_quota_windows(profile);
+#[derive(Clone, Copy, Default)]
+struct QuotaWindows {
+    five_hour: Option<QuotaWindowSnapshot>,
+    weekly: Option<QuotaWindowSnapshot>,
+}
+
+fn extract_profile_quota_windows(profile: &AccountProfile) -> QuotaWindows {
+    let mut windows = QuotaWindows::default();
+    if profile.api_config.is_some() {
+        return windows;
+    }
+    for limit in &profile.usage.detected_limits {
+        if is_additional_rate_limit(limit) {
+            continue;
+        }
+        let dest = match quota_window_kind(limit) {
+            Some(QuotaWindowKind::FiveHour) => &mut windows.five_hour,
+            Some(QuotaWindowKind::Weekly) => &mut windows.weekly,
+            None => continue,
+        };
+        let remaining_percent = limit_remaining_percent(limit);
+        if dest.is_none()
+            || (dest.is_some_and(|window| window.remaining_percent.is_none())
+                && remaining_percent.is_some())
+        {
+            *dest = Some(QuotaWindowSnapshot {
+                remaining_percent,
+                reset_at_ms: limit
+                    .reset_at
+                    .as_deref()
+                    .and_then(parse_time)
+                    .map(|dt| dt.timestamp_millis()),
+            });
+        }
+    }
+    windows
+}
+
+pub(crate) fn extract_profile_quota_percents(
+    profile: &AccountProfile,
+) -> (Option<u32>, Option<u32>) {
+    let QuotaWindows { five_hour, weekly } = extract_profile_quota_windows(profile);
     (
-        five_h.map(|w| w.remaining_percent),
-        weekly.map(|w| w.remaining_percent),
+        five_hour.and_then(|w| w.remaining_percent),
+        weekly.and_then(|w| w.remaining_percent),
     )
 }
 
@@ -657,27 +675,24 @@ pub(crate) fn profile_quota_confirms_usable(profile: &AccountProfile, now_ms: i6
     if profile.api_config.is_some() {
         return true;
     }
-    let (five_h, weekly) = extract_profile_quota_windows(profile);
+    let QuotaWindows { five_hour, weekly } = extract_profile_quota_windows(profile);
     let usable = |w: QuotaWindowSnapshot| {
-        w.remaining_percent > 0 && w.reset_at_ms.is_none_or(|reset| reset > now_ms)
+        w.remaining_percent.is_some_and(|remaining| remaining > 0)
+            && w.reset_at_ms.is_none_or(|reset| reset > now_ms)
     };
-    (five_h.is_some() || weekly.is_some())
-        && five_h.is_none_or(usable)
+    (five_hour.is_some() || weekly.is_some())
+        && five_hour.is_none_or(usable)
         && weekly.is_none_or(usable)
 }
 
 /// 计算账号因额度耗尽或保留下限导致的活跃冷却状态及最晚重置时间（对齐 cockpit-tools `account_quota_cooldown_at_floors`）。
 /// 若某个受限窗口的 `reset_at <= now_ms`，视为已自动重置，不再阻塞调度。
 fn profile_quota_cooldown_state(
-    collection: &CodexServiceCollection,
-    profile: &AccountProfile,
+    windows: QuotaWindows,
+    floors: Option<&AccountQuotaFloors>,
     now_ms: i64,
 ) -> Option<(&'static str, Option<i64>)> {
-    if profile.api_config.is_some() {
-        return None;
-    }
-    let (five_h, weekly) = extract_profile_quota_windows(profile);
-    let floors = collection.account_quota_floors.get(&profile.id);
+    let QuotaWindows { five_hour, weekly } = windows;
     let hourly_floor = floors.and_then(|f| f.hourly_percent).unwrap_or(0);
     let weekly_floor = floors.and_then(|f| f.weekly_percent).unwrap_or(0);
 
@@ -686,28 +701,39 @@ fn profile_quota_cooldown_state(
     let mut blocked = false;
 
     let checks = [
-        (five_h, hourly_floor, if hourly_floor > 0 { "hourly_quota_floor" } else { "quota_exhausted" }),
-        (weekly, weekly_floor, if weekly_floor > 0 { "weekly_quota_floor" } else { "quota_exhausted" }),
+        (
+            five_hour,
+            hourly_floor,
+            if hourly_floor > 0 {
+                "hourly_quota_floor"
+            } else {
+                "quota_exhausted"
+            },
+        ),
+        (
+            weekly,
+            weekly_floor,
+            if weekly_floor > 0 {
+                "weekly_quota_floor"
+            } else {
+                "quota_exhausted"
+            },
+        ),
     ];
 
     for (window_opt, floor, floor_reason) in checks {
         let Some(window) = window_opt else {
             continue;
         };
-        if window.remaining_percent > floor {
-            continue;
-        }
-        // 关键：窗口重置时间已过则自动解除拦截，无需等待下一轮网络探测。
-        if window.reset_at_ms.is_some_and(|reset| reset <= now_ms) {
+        if window
+            .remaining_at(now_ms)
+            .is_none_or(|remaining| remaining > floor)
+        {
             continue;
         }
         blocked = true;
         if reason.is_none() {
-            reason = Some(if window.remaining_percent == 0 && floor == 0 {
-                "quota_exhausted"
-            } else {
-                floor_reason
-            });
+            reason = Some(floor_reason);
         }
         reset_at_ms = match (reset_at_ms, window.reset_at_ms.filter(|v| *v > 0)) {
             (Some(current), Some(next)) => Some(current.max(next)),
@@ -725,16 +751,52 @@ fn profile_quota_cooldown_state(
     }
 }
 
-fn five_hour_reset_timestamp(profile: &AccountProfile) -> i64 {
-    profile
-        .usage
-        .detected_limits
-        .iter()
-        .find(|l| is_five_hour_limit(l))
-        .and_then(|l| l.reset_at.as_deref())
-        .and_then(parse_time)
-        .map(|dt| dt.timestamp())
-        .unwrap_or(i64::MAX)
+struct RoutingQuota {
+    five_hour: Option<u32>,
+    weekly: Option<u32>,
+    next_five_hour_reset: Option<i64>,
+    has_five_hour: bool,
+}
+
+impl RoutingQuota {
+    fn new(windows: QuotaWindows, floors: Option<&AccountQuotaFloors>, now: i64) -> Self {
+        let headroom = |window: Option<QuotaWindowSnapshot>, floor| {
+            window
+                .and_then(|w| w.remaining_at(now))
+                .map(|remaining| remaining.saturating_sub(floor))
+        };
+        Self {
+            five_hour: headroom(
+                windows.five_hour,
+                floors.and_then(|f| f.hourly_percent).unwrap_or(0),
+            ),
+            weekly: headroom(
+                windows.weekly,
+                floors.and_then(|f| f.weekly_percent).unwrap_or(0),
+            ),
+            next_five_hour_reset: windows
+                .five_hour
+                .and_then(|w| w.reset_at_ms)
+                .filter(|at| *at > now),
+            has_five_hour: windows.five_hour.is_some(),
+        }
+    }
+
+    /// 实际已知窗口中距离拦截最近的额度，按扣除保留下限后的百分点计算。
+    fn headroom(&self) -> Option<u32> {
+        self.five_hour.into_iter().chain(self.weekly).min()
+    }
+
+    /// 以周额度为基准。5h 接近下限时降低优先级，每五个百分点为一档。
+    fn balance_band(&self) -> Option<u32> {
+        const SHORT_WINDOW_HEADROOM_FACTOR: u32 = 4;
+        const BALANCE_BAND_PERCENT: u32 = 5;
+        let base = self.weekly.or(self.five_hour)?;
+        let score = self
+            .five_hour
+            .map_or(base, |short| base.min(short * SHORT_WINDOW_HEADROOM_FACTOR));
+        Some(score.div_ceil(BALANCE_BAND_PERCENT))
+    }
 }
 
 fn plan_rank(profile: &AccountProfile) -> i32 {
@@ -814,10 +876,6 @@ enum AccountEligibility {
 }
 
 impl AccountEligibility {
-    fn is_ready(self) -> bool {
-        matches!(self, Self::Ready)
-    }
-
     fn reason(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
@@ -834,23 +892,24 @@ impl AccountEligibility {
     }
 }
 
-fn is_cooling_scheduler_reason(reason: Option<&str>) -> bool {
-    matches!(
-        reason,
-        Some(
-            "cooling"
-                | "account_cooling"
-                | "quota_exhausted"
-                | "hourly_quota_floor"
-                | "weekly_quota_floor"
-        )
-    )
+/// 检查该账号配置的模型排除规则。
+pub(super) fn account_allows_model(
+    collection: &CodexServiceCollection,
+    account_id: &str,
+    model: &str,
+) -> bool {
+    !collection
+        .account_model_rules
+        .iter()
+        .find(|rule| rule.account_id == account_id)
+        .is_some_and(|rule| matches_any_pattern(&rule.excluded_models, model))
 }
 
 /// 评估单账号当前是否可用于路由，以及不可用原因与预期恢复时间。
 fn evaluate_account_eligibility(
     collection: &CodexServiceCollection,
     profile: &AccountProfile,
+    quota_windows: QuotaWindows,
     upstream_model: Option<&str>,
     is_image: bool,
     health: Option<&RuntimeHealthEntry>,
@@ -883,11 +942,7 @@ fn evaluate_account_eligibility(
 
     // 账号级禁用模型（硬校验，先于软冷却避免 soft_fallback 误放行禁用模型）
     if let Some(model) = upstream_model
-        && let Some(rule) = collection
-            .account_model_rules
-            .iter()
-            .find(|r| r.account_id == profile.id)
-        && matches_any_pattern(&rule.excluded_models, model)
+        && !account_allows_model(collection, &profile.id, model)
     {
         return AccountEligibility::Blocked {
             reason: "model_excluded",
@@ -901,7 +956,9 @@ fn evaluate_account_eligibility(
         .filter(|h| h.cooldown_kind == Some(CooldownKind::ConfirmedQuota))
         .and_then(|h| h.cooldown_until_ms)
         .filter(|until| *until > now);
-    let snapshot_quota = profile_quota_cooldown_state(collection, profile, now);
+    let snapshot_quota = profile_quota_cooldown_state(
+        quota_windows, collection.account_quota_floors.get(&profile.id), now,
+    );
     if snapshot_quota.is_some() || memory_confirmed_quota_until.is_some() {
         let (reason, snap_until) = snapshot_quota.unwrap_or(("quota_exhausted", None));
         let merged_until = match (snap_until, memory_confirmed_quota_until) {
@@ -1000,8 +1057,15 @@ pub(crate) fn build_account_health_list_at(
             let profile = profile_map.get(account_id.as_str())?;
             let entry = health_snapshot.get(account_id);
             let paused = collection.paused_account_ids.iter().any(|id| id == account_id);
-            let eligibility =
-                evaluate_account_eligibility(collection, profile, None, false, entry, now);
+            let eligibility = evaluate_account_eligibility(
+                collection,
+                profile,
+                extract_profile_quota_windows(profile),
+                None,
+                false,
+                entry,
+                now,
+            );
             let memory_cooldown_until = entry
                 .filter(|e| {
                     !collection.disable_cooling
@@ -1020,6 +1084,26 @@ pub(crate) fn build_account_health_list_at(
                 .map(|until| (until - now).max(0) as u64)
                 .unwrap_or(0);
             let show_failure_meta = memory_cooldown_until.is_some();
+            let scheduler_reason = match eligibility.reason() {
+                Some(reason @ ("disabled" | "paused" | "free_restricted" | "subscription_expired")) => {
+                    Some(reason)
+                }
+                _ if profile.api_config.is_none()
+                    && crate::accounts::usage_has_credential_failure(&profile.usage) =>
+                {
+                    Some("unauthorized")
+                }
+                Some("cooling") if entry.is_some_and(|entry| {
+                    entry.last_failure_category.as_deref() == Some("auth_error")
+                        || entry.last_failure_status == Some(401)
+                }) => {
+                    Some("unauthorized")
+                }
+                Some("cooling") if entry.is_some_and(|entry| entry.last_failure_category.as_deref() == Some("credential_error")) => {
+                    Some("credential_error")
+                }
+                reason => reason,
+            };
             let (five_h, weekly) = extract_profile_quota_percents(profile);
             Some(AccountHealthState {
                 account_id: profile.id.clone(),
@@ -1030,7 +1114,7 @@ pub(crate) fn build_account_health_list_at(
                     .clone()
                     .or_else(|| profile.api_config.as_ref().map(|c| c.base_url.clone()))
                     .unwrap_or_default(),
-                available: eligibility.is_ready(),
+                available: scheduler_reason.is_none(),
                 paused,
                 active_connections: entry.map(|e| e.active_connections).unwrap_or(0),
                 consecutive_failures: if show_failure_meta {
@@ -1051,7 +1135,7 @@ pub(crate) fn build_account_health_list_at(
                     .flatten(),
                 cooldown_until,
                 cooldown_remaining_ms,
-                scheduler_reason: eligibility.reason().map(ToString::to_string),
+                scheduler_reason: scheduler_reason.map(ToString::to_string),
                 five_hour_remaining_percent: five_h,
                 weekly_remaining_percent: weekly,
             })
@@ -1072,6 +1156,8 @@ pub(crate) fn compute_pool_quota_overview(
     let mut available_accounts = 0usize;
     let mut paused_accounts = 0usize;
     let mut cooling_accounts = 0usize;
+    let mut quota_limited_accounts = 0usize;
+    let mut inactive_accounts = 0usize;
     let mut abnormal_accounts = 0usize;
 
     let mut five_h_sum = 0.0f64;
@@ -1094,18 +1180,18 @@ pub(crate) fn compute_pool_quota_overview(
             continue;
         };
         total_accounts += 1;
-        if item.available {
-            available_accounts += 1;
-        }
         if item.paused {
             paused_accounts += 1;
-        } else if item.cooldown_remaining_ms > 0
-            || is_cooling_scheduler_reason(item.scheduler_reason.as_deref())
-        {
-            // 对齐 cockpit-tools：运行时冷却与额度耗尽/保留下限等待重置均计入“冷却”，不误报为“异常”。
-            cooling_accounts += 1;
-        } else if !item.available {
-            abnormal_accounts += 1;
+        } else {
+            match item.scheduler_reason.as_deref() {
+                None => available_accounts += 1,
+                Some("quota_exhausted" | "hourly_quota_floor" | "weekly_quota_floor") => {
+                    quota_limited_accounts += 1;
+                }
+                Some("cooling" | "account_cooling") => cooling_accounts += 1,
+                Some("disabled" | "free_restricted" | "concurrency_limit") => inactive_accounts += 1,
+                Some(_) => abnormal_accounts += 1,
+            }
         }
 
         if let Some(v) = item.five_hour_remaining_percent {
@@ -1169,6 +1255,8 @@ pub(crate) fn compute_pool_quota_overview(
         available_accounts,
         paused_accounts,
         cooling_accounts,
+        quota_limited_accounts,
+        inactive_accounts,
         abnormal_accounts,
         five_hour_remaining_percent: (five_h_cnt > 0).then_some(five_h_sum),
         weekly_remaining_percent: (weekly_cnt > 0).then_some(weekly_sum),
@@ -1176,21 +1264,22 @@ pub(crate) fn compute_pool_quota_overview(
     }
 }
 
-fn scoped_account_ids_for_key(
-    collection: &CodexServiceCollection,
-    api_key: &ServiceApiKey,
-) -> Vec<String> {
+/// 解析客户端 Key 的全局池、命名池或指定账号范围。
+pub(super) fn scoped_account_ids_for_key<'a>(
+    collection: &'a CodexServiceCollection,
+    api_key: &'a ServiceApiKey,
+) -> &'a [String] {
     if api_key.inherit_account_pool {
-        collection.account_ids.clone()
+        &collection.account_ids
     } else if let Some(pool_id) = &api_key.account_pool_id {
         collection
             .account_pools
             .iter()
             .find(|p| &p.id == pool_id)
-            .map(|p| p.account_ids.clone())
-            .unwrap_or_else(|| api_key.account_ids.clone())
+            .map(|p| p.account_ids.as_slice())
+            .unwrap_or(&api_key.account_ids)
     } else {
-        api_key.account_ids.clone()
+        &api_key.account_ids
     }
 }
 
@@ -1209,7 +1298,7 @@ pub(crate) fn closest_hard_cooldown_wait_ms(
     let profile_map: HashMap<&str, &AccountProfile> =
         profiles.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut closest: Option<u64> = None;
-    for id in &scoped_ids {
+    for id in scoped_ids {
         if attempted.contains(id) {
             continue;
         }
@@ -1217,7 +1306,15 @@ pub(crate) fn closest_hard_cooldown_wait_ms(
             continue;
         };
         let entry = health_snapshot.get(id);
-        match evaluate_account_eligibility(collection, profile, Some(upstream_model), is_image, entry, now) {
+        match evaluate_account_eligibility(
+            collection,
+            profile,
+            extract_profile_quota_windows(profile),
+            Some(upstream_model),
+            is_image,
+            entry,
+            now,
+        ) {
             AccountEligibility::Ready | AccountEligibility::SoftCooling { .. } => return Some(0),
             AccountEligibility::Blocked {
                 retry_until_ms: Some(until_ms),
@@ -1230,6 +1327,33 @@ pub(crate) fn closest_hard_cooldown_wait_ms(
         }
     }
     closest
+}
+
+/// 为实际请求选账号并预留并发槽。重试探测仅调用 `select_upstream_account`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_upstream_account(
+    collection: &CodexServiceCollection,
+    api_key: &ServiceApiKey,
+    profiles: &[AccountProfile],
+    upstream_model: &str,
+    session_key: Option<&str>,
+    preferred_turn_state_account_id: Option<&str>,
+    attempted: &HashSet<String>,
+    is_image: bool,
+) -> Result<(AccountProfile, ConnectionGuard), String> {
+    let _dispatch = DISPATCH_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let account = select_upstream_account(
+        collection,
+        api_key,
+        profiles,
+        upstream_model,
+        session_key,
+        preferred_turn_state_account_id,
+        attempted,
+        is_image,
+    )?;
+    let connection = acquire_connection(&account.id, is_image);
+    Ok((account, connection))
 }
 
 /// 按当前服务策略、粘性 turn-state 归属、会话亲和与 API Key 范围选择最佳上游账号。
@@ -1281,12 +1405,12 @@ pub(crate) fn select_upstream_account_at(
     let profile_map: HashMap<&str, &AccountProfile> =
         profiles.iter().map(|p| (p.id.as_str(), p)).collect();
 
-    let mut eligible: Vec<AccountProfile> = Vec::new();
-    let mut soft_candidates: Vec<(i64, AccountProfile)> = Vec::new();
+    let mut eligible = Vec::new();
+    let mut soft_candidates = Vec::new();
     let mut reject_reasons: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
 
-    for id in &scoped_ids {
+    for id in scoped_ids {
         if !seen.insert(id.as_str()) || attempted.contains(id) {
             continue;
         }
@@ -1294,17 +1418,19 @@ pub(crate) fn select_upstream_account_at(
             continue;
         };
         let entry = health_snapshot.get(id);
+        let windows = extract_profile_quota_windows(profile);
         match evaluate_account_eligibility(
             collection,
             profile,
+            windows,
             Some(upstream_model),
             is_image,
             entry,
             now,
         ) {
-            AccountEligibility::Ready => eligible.push((*profile).clone()),
+            AccountEligibility::Ready => eligible.push((*profile, windows)),
             AccountEligibility::SoftCooling { until_ms, .. } => {
-                soft_candidates.push((until_ms, (*profile).clone()));
+                soft_candidates.push((until_ms, (*profile, windows)));
             }
             AccountEligibility::Blocked { reason, .. } => {
                 reject_reasons.push(format!("{}({})", profile.alias, reason));
@@ -1313,16 +1439,28 @@ pub(crate) fn select_upstream_account_at(
     }
 
     // 对齐 cockpit-tools：若所有候选账号均无硬阻断之外的可用项，则按剩余软冷却最短顺序兜底放行。
-    if eligible.is_empty() && !soft_candidates.is_empty() {
-        soft_candidates.sort_by_key(|(until_ms, _)| *until_ms);
-        return Ok(soft_candidates.remove(0).1);
+    if eligible.is_empty()
+        && let Some(earliest) = soft_candidates.iter().map(|(until, _)| *until).min()
+    {
+        eligible.extend(
+            soft_candidates
+                .into_iter()
+                .filter_map(|(until, candidate)| (until == earliest).then_some(candidate)),
+        );
     }
 
     if eligible.is_empty() {
         let hint = if reject_reasons.is_empty() {
             "所有候选账号均已尝试失败".to_string()
         } else {
-            format!("无可用账号：{}", reject_reasons.into_iter().take(4).collect::<Vec<_>>().join("、"))
+            format!(
+                "无可用账号：{}",
+                reject_reasons
+                    .into_iter()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            )
         };
         return Err(hint);
     }
@@ -1330,30 +1468,32 @@ pub(crate) fn select_upstream_account_at(
     // 1. 非生图请求优先命中 x-codex-turn-state 签发账号，再回退会话亲和绑定（最大化 KV 缓存命中）
     if !is_image {
         if let Some(owner_id) = preferred_turn_state_account_id
-            && let Some(found) = eligible.iter().find(|p| p.id == owner_id)
+            && let Some((found, _)) = eligible.iter().find(|(p, _)| p.id == owner_id)
         {
-            return Ok(found.clone());
+            return Ok((*found).clone());
         }
         if collection.session_affinity
             && let Some(bound_id) = lookup_session_affinity(session_key)
-            && let Some(found) = eligible.iter().find(|p| p.id == bound_id)
+            && let Some((found, _)) = eligible.iter().find(|(p, _)| p.id == bound_id)
         {
-            return Ok(found.clone());
+            return Ok((*found).clone());
         }
     }
 
-    // 2. 生图请求优先选择当前图片任务最少的账号
+    // 2. 生图优先使用负载最低的账号组，组内继续执行所选策略。
     if is_image {
-        let img_map = image_inflight_map().lock().ok().map(|m| m.clone()).unwrap_or_default();
-        eligible.sort_by_key(|p| img_map.get(&p.id).copied().unwrap_or(0));
-        return Ok(eligible.remove(0));
+        if let Ok(img_map) = image_inflight_map().lock() {
+            let active = |p: &AccountProfile| img_map.get(&p.id).copied().unwrap_or(0);
+            let min_active = eligible.iter().map(|(p, _)| active(p)).min().unwrap_or(0);
+            eligible.retain(|(p, _)| active(p) == min_active);
+        }
     }
 
     // 3. API Key 优先账号列表
     if !api_key.priority_account_ids.is_empty() {
         for pref_id in &api_key.priority_account_ids {
-            if let Some(found) = eligible.iter().find(|p| &p.id == pref_id) {
-                return Ok(found.clone());
+            if let Some((found, _)) = eligible.iter().find(|(p, _)| &p.id == pref_id) {
+                return Ok((*found).clone());
             }
         }
     }
@@ -1364,134 +1504,86 @@ pub(crate) fn select_upstream_account_at(
         .map(|r| (r.account_id.as_str(), r))
         .collect();
 
-    let quota_score = |p: &AccountProfile| -> u32 {
-        let (h, w) = extract_profile_quota_percents(p);
-        match (h, w) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => 80,
-        }
+    let custom_group = |p: &AccountProfile| {
+        let rule = rules_map.get(p.id.as_str());
+        (
+            !rule.is_some_and(|r| r.is_backup),
+            rule.is_some_and(|r| r.is_preferred),
+            rule.map_or(100, |r| r.priority),
+        )
     };
 
-    // 4. 按策略排序或抽样
-    match collection.routing_strategy {
-        RoutingStrategy::Random => {
-            let mut rng = rand::thread_rng();
-            eligible.shuffle(&mut rng);
-            Ok(eligible.remove(0))
-        }
-        RoutingStrategy::SingleAccount => {
-            // 优先选标记了 is_preferred 的账号，否则按账号池顺序第一个
-            if let Some(pos) = eligible
-                .iter()
-                .position(|p| rules_map.get(p.id.as_str()).is_some_and(|r| r.is_preferred))
-            {
-                return Ok(eligible.remove(pos));
-            }
-            Ok(eligible.remove(0))
-        }
-        RoutingStrategy::QuotaHighFirst => {
-            eligible.sort_by(|a, b| quota_score(b).cmp(&quota_score(a)));
-            Ok(eligible.remove(0))
-        }
-        RoutingStrategy::QuotaLowFirst => {
-            eligible.sort_by(|a, b| quota_score(a).cmp(&quota_score(b)));
-            Ok(eligible.remove(0))
-        }
-        RoutingStrategy::PlanHighFirst => {
-            eligible.sort_by(|a, b| plan_rank(b).cmp(&plan_rank(a)).then_with(|| quota_score(b).cmp(&quota_score(a))));
-            Ok(eligible.remove(0))
-        }
-        RoutingStrategy::PlanLowFirst => {
-            eligible.sort_by(|a, b| plan_rank(a).cmp(&plan_rank(b)).then_with(|| quota_score(b).cmp(&quota_score(a))));
-            Ok(eligible.remove(0))
-        }
-        RoutingStrategy::ExpirySoonFirst => {
-            eligible.sort_by(|a, b| {
-                subscription_expiry_timestamp(a)
-                    .cmp(&subscription_expiry_timestamp(b))
-                    .then_with(|| quota_score(b).cmp(&quota_score(a)))
-            });
-            Ok(eligible.remove(0))
-        }
-        RoutingStrategy::FiveHourResetSoonFirst => {
-            eligible.sort_by(|a, b| {
-                five_hour_reset_timestamp(a)
-                    .cmp(&five_hour_reset_timestamp(b))
-                    .then_with(|| quota_score(b).cmp(&quota_score(a)))
-            });
-            Ok(eligible.remove(0))
-        }
+    // 4. 策略只在通过共同准入的账号中排序或抽样。
+    let strategy = collection.routing_strategy;
+    let selected = match strategy {
+        RoutingStrategy::Random => eligible.choose(&mut rand::thread_rng()),
+        RoutingStrategy::SingleAccount => eligible
+            .iter()
+            .find(|(p, _)| rules_map.get(p.id.as_str()).is_some_and(|r| r.is_preferred))
+            .or_else(|| eligible.first()),
         RoutingStrategy::Custom => {
-            // 优先组：先非备用，再按 is_preferred -> priority 降序 -> 按权重随机
-            let primary: Vec<AccountProfile> = eligible
-                .iter()
-                .filter(|p| !rules_map.get(p.id.as_str()).is_some_and(|r| r.is_backup))
-                .cloned()
-                .collect();
-            let mut pool = if primary.is_empty() { eligible } else { primary };
-            pool.sort_by(|a, b| {
-                let ra = rules_map.get(a.id.as_str());
-                let rb = rules_map.get(b.id.as_str());
-                let pref_a = ra.is_some_and(|r| r.is_preferred);
-                let pref_b = rb.is_some_and(|r| r.is_preferred);
-                let pri_a = ra.map(|r| r.priority).unwrap_or(100);
-                let pri_b = rb.map(|r| r.priority).unwrap_or(100);
-                pref_b.cmp(&pref_a).then_with(|| pri_b.cmp(&pri_a))
-            });
-            let top_pref = rules_map.get(pool[0].id.as_str()).is_some_and(|r| r.is_preferred);
-            let top_pri = rules_map.get(pool[0].id.as_str()).map(|r| r.priority).unwrap_or(100);
-            let top_group: Vec<AccountProfile> = pool
-                .into_iter()
-                .filter(|p| {
-                    let r = rules_map.get(p.id.as_str());
-                    r.is_some_and(|x| x.is_preferred) == top_pref
-                        && r.map(|x| x.priority).unwrap_or(100) == top_pri
+            if let Some(top_group) = eligible.iter().map(|(p, _)| custom_group(p)).max() {
+                eligible.retain(|(p, _)| custom_group(p) == top_group);
+            }
+            eligible
+                .choose_weighted(&mut rand::thread_rng(), |(p, _)| {
+                    rules_map
+                        .get(p.id.as_str())
+                        .map_or(100, |r| u64::from(r.weight.max(1)))
                 })
-                .collect();
-            if top_group.len() == 1 {
-                return Ok(top_group[0].clone());
-            }
-            let total_weight: u64 = top_group
-                .iter()
-                .map(|p| rules_map.get(p.id.as_str()).map(|r| r.weight.max(1) as u64).unwrap_or(100))
-                .sum();
-            let mut pick = (rand::random::<u64>()) % total_weight.max(1);
-            for candidate in &top_group {
-                let w = rules_map
-                    .get(candidate.id.as_str())
-                    .map(|r| r.weight.max(1) as u64)
-                    .unwrap_or(100);
-                if pick < w {
-                    return Ok(candidate.clone());
-                }
-                pick -= w;
-            }
-            Ok(top_group[0].clone())
+                .ok()
         }
-        RoutingStrategy::Auto => {
-            // 智能均衡：非备用 -> 首选 -> 活跃连接少 -> 剩余额度高 -> 连续失败少 -> 优先级高
-            eligible.sort_by(|a, b| {
-                let ra = rules_map.get(a.id.as_str());
-                let rb = rules_map.get(b.id.as_str());
-                let backup_a = ra.is_some_and(|r| r.is_backup);
-                let backup_b = rb.is_some_and(|r| r.is_backup);
-                let pref_a = ra.is_some_and(|r| r.is_preferred);
-                let pref_b = rb.is_some_and(|r| r.is_preferred);
-                let active_a = health_snapshot.get(&a.id).map(|h| h.active_connections).unwrap_or(0);
-                let active_b = health_snapshot.get(&b.id).map(|h| h.active_connections).unwrap_or(0);
-                let fail_a = health_snapshot.get(&a.id).map(|h| h.consecutive_failures).unwrap_or(0);
-                let fail_b = health_snapshot.get(&b.id).map(|h| h.consecutive_failures).unwrap_or(0);
-                backup_a
-                    .cmp(&backup_b)
-                    .then_with(|| pref_b.cmp(&pref_a))
-                    .then_with(|| active_a.cmp(&active_b))
-                    .then_with(|| quota_score(b).cmp(&quota_score(a)))
-                    .then_with(|| fail_a.cmp(&fail_b))
-                    .then_with(|| b.priority.cmp(&a.priority))
-            });
-            Ok(eligible.remove(0))
-        }
-    }
+        RoutingStrategy::Auto => eligible.iter().min_by_key(|(p, windows)| {
+            let (primary, preferred, _) = custom_group(p);
+            let health = health_snapshot.get(&p.id);
+            let quota =
+                RoutingQuota::new(*windows, collection.account_quota_floors.get(&p.id), now);
+            (
+                !primary,
+                !preferred,
+                health.map_or(0, |h| h.active_connections),
+                Reverse(quota.balance_band()),
+                health.map_or(0, |h| h.consecutive_failures),
+                Reverse(p.priority),
+                health.map_or(0, |h| h.last_dispatch_order),
+            )
+        }),
+        RoutingStrategy::QuotaHighFirst
+        | RoutingStrategy::QuotaLowFirst
+        | RoutingStrategy::PlanHighFirst
+        | RoutingStrategy::PlanLowFirst
+        | RoutingStrategy::ExpirySoonFirst
+        | RoutingStrategy::FiveHourResetSoonFirst => eligible.iter().min_by_key(|(p, windows)| {
+            let quota =
+                RoutingQuota::new(*windows, collection.account_quota_floors.get(&p.id), now);
+            let (primary, missing_five_hour) = match strategy {
+                RoutingStrategy::PlanHighFirst => (-i64::from(plan_rank(p)), false),
+                RoutingStrategy::PlanLowFirst => (i64::from(plan_rank(p)), false),
+                RoutingStrategy::ExpirySoonFirst => (subscription_expiry_timestamp(p), false),
+                RoutingStrategy::FiveHourResetSoonFirst => (
+                    quota.next_five_hour_reset.unwrap_or(i64::MAX),
+                    !quota.has_five_hour,
+                ),
+                _ => (0, false),
+            };
+            let headroom = quota
+                .headroom()
+                .map(|remaining| {
+                    let remaining = i64::from(remaining);
+                    if strategy == RoutingStrategy::QuotaLowFirst {
+                        remaining
+                    } else {
+                        -remaining
+                    }
+                })
+                .unwrap_or(i64::MAX);
+            let last_dispatch = health_snapshot
+                .get(&p.id)
+                .map_or(0, |h| h.last_dispatch_order);
+            (primary, missing_five_hour, headroom, last_dispatch)
+        }),
+    };
+    selected
+        .map(|(profile, _)| (*profile).clone())
+        .ok_or_else(|| "无可用账号".to_string())
 }

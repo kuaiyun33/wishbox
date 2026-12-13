@@ -76,11 +76,17 @@ const memberProfiles = computed(() => {
   return allProfiles.value.filter((p) => memberIds.has(p.id));
 });
 
+/** 统计范围中仍存在的账号，重复 ID 只计一次。 */
+function countExistingProfiles(accountIds: readonly string[]): number {
+  const ids = new Set(accountIds);
+  return allProfiles.value.filter((profile) => ids.has(profile.id)).length;
+}
+
 const poolSelectOptions = computed(() => [
   { value: "", label: "继承全局账号池" },
   ...(col.value?.accountPools ?? []).map((p) => ({
     value: p.id,
-    label: `命名池：${p.label}（${p.accountIds.length}）`,
+    label: `命名池：${p.label}（${countExistingProfiles(p.accountIds)}）`,
   })),
 ]);
 
@@ -300,14 +306,14 @@ async function handleDeletePool(pool: NamedAccountPool): Promise<void> {
 }
 
 function keyScopeSummary(apiKey: ServiceApiKey): string {
+  if (apiKey.inheritAccountPool) {
+    return `全局账号池（${memberProfiles.value.length}）`;
+  }
   if (apiKey.accountPoolId) {
     const pool = col.value?.accountPools.find((p) => p.id === apiKey.accountPoolId);
-    return pool ? `命名池：${pool.label}（${pool.accountIds.length}）` : "绑定命名池";
+    if (pool) return `命名池：${pool.label}（${countExistingProfiles(pool.accountIds)}）`;
   }
-  if (apiKey.inheritAccountPool) {
-    return `全局账号池（${col.value?.accountIds.length ?? 0}）`;
-  }
-  return `指定账号（${apiKey.accountIds.length}）`;
+  return `指定账号（${countExistingProfiles(apiKey.accountIds)}）`;
 }
 </script>
 
@@ -340,7 +346,7 @@ function keyScopeSummary(apiKey: ServiceApiKey): string {
         <div class="cs-plan-list">
           <div v-for="pool in col?.accountPools" :key="pool.id" class="cs-plan-chip">
             <strong>{{ pool.label }}</strong>
-            <Tag size="small">{{ pool.accountIds.length }} 账号</Tag>
+            <Tag size="small">{{ countExistingProfiles(pool.accountIds) }} 账号</Tag>
             <Button size="small" variant="text" tone="neutral" icon="v-edit-pencil-outline" aria-label="编辑命名池" @click="openEditPool(pool)" />
             <Button size="small" variant="text" tone="neutral" icon="v-plus" aria-label="为命名池创建 Key" @click="handleCreatePoolKey(pool)" />
             <Button size="small" variant="text" tone="neutral" icon="v-trash" aria-label="删除命名池" @click="handleDeletePool(pool)" />

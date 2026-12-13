@@ -400,11 +400,11 @@ pub(crate) async fn doubao_media_accounts_refresh(
                 }
                 if acc.enabled {
                     let probe = runtime::probe_cdp_worker_detail(acc.cdp_port);
-                    if probe.cdp_alive && probe.has_verification && acc.status != "needs_verify" {
+                    if probe.cdp_alive && probe.has_verification == Some(true) && acc.status != "needs_verify" {
                         acc.status = "needs_verify".to_string();
                         acc.auto_paused = true;
                         acc.auto_pause_reason = "探活检测到人机/安全验证，待手动前台完成".to_string();
-                    } else if probe.cdp_alive && probe.logged_in == Some(true) && !probe.has_verification {
+                    } else if probe.cdp_alive && probe.logged_in == Some(true) && probe.has_verification == Some(false) {
                         if matches!(acc.status.as_str(), "login_required" | "offline") {
                             acc.status = "healthy".to_string();
                             acc.auto_paused = false;

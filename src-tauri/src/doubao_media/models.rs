@@ -383,7 +383,8 @@ pub(crate) struct DoubaoAccountEntry {
     pub running: bool,
     pub cdp_alive: bool,
     pub logged_in: Option<bool>,
-    pub has_verification: bool,
+    /// 只在网页已成功读取时确认验证状态。
+    pub has_verification: Option<bool>,
     /// `stopped` | `headless` | `visible` | `logging_in`
     pub mode: String,
     pub href: String,

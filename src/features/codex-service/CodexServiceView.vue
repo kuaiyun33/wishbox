@@ -45,7 +45,7 @@ const tabs = computed(() => [
   {
     value: "accounts",
     label: "账号池与调度",
-    ...(col.value?.accountIds.length ? { count: col.value.accountIds.length } : {}),
+    ...(state.value?.quotaOverview.totalAccounts ? { count: state.value.quotaOverview.totalAccounts } : {}),
   },
   {
     value: "models",
@@ -149,20 +149,20 @@ async function handleToggleTakeover(): Promise<void> {
     return;
   }
 
-  const runningDesktop = state.value.desktopCapsule.desktopRunning;
-  const confirmRestart = runningDesktop
-    ? await confirmAction({
-        title: "接管本机 Codex 到本地服务",
-        content:
-          "将自动备份并切换 ~/.codex 配置指向本地 Codex 服务，并重启 Codex 桌面端以立即生效且开启底栏状态胶囊。是否继续？",
-        okText: "接管并重启 Codex",
-      })
-    : true;
-  if (!confirmRestart) return;
+  const { collection, desktopCapsule } = state.value;
+  if (collection.restartCodexOnTakeover && desktopCapsule.desktopInstalled) {
+    const action = desktopCapsule.desktopRunning ? "重启" : "启动";
+    const confirmed = await confirmAction({
+      title: "接管本机 Codex 到本地服务",
+      content: `将备份 ~/.codex 配置并切换到本地 Codex 服务，随后${action} Codex 桌面端使配置生效。是否继续？`,
+      okText: `接管并${action} Codex`,
+    });
+    if (!confirmed) return;
+  }
 
   busy.value = true;
   try {
-    await serviceStore.applyCodexTakeover(null, runningDesktop);
+    await serviceStore.applyCodexTakeover();
     Message.success("已接管本机 Codex 配置并启动本地服务");
   } catch (cause) {
     Message.error(extractErrorMessage(cause));
@@ -217,6 +217,7 @@ function handleManageMembers(): void {
 
 let unlisten: UnlistenFn | null = null;
 let unlistenPricing: UnlistenFn | null = null;
+let removeVisibilityListener: (() => void) | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
 let disposed = false;
 
@@ -245,8 +246,15 @@ onMounted(async () => {
     // 非桌面预览环境静默跳过
   }
   if (disposed) return;
+  const handleVisibility = () => {
+    if (!disposed && !document.hidden && !busy.value) {
+      void serviceStore.reload(true);
+    }
+  };
+  document.addEventListener("visibilitychange", handleVisibility);
+  removeVisibilityListener = () => document.removeEventListener("visibilitychange", handleVisibility);
   timer = setInterval(() => {
-    if (!disposed && !busy.value) {
+    if (!disposed && !document.hidden && !busy.value) {
       void serviceStore.reload(true);
     }
   }, 4000);
@@ -254,6 +262,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  removeVisibilityListener?.();
+  removeVisibilityListener = null;
   unlisten?.();
   unlisten = null;
   unlistenPricing?.();

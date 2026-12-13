@@ -38,10 +38,12 @@ pub(crate) const WINDOW_PREFIX: &str = "wb-browser-";
 /// 默认模拟真实 macOS Safari 18.4 UA（与底层 WKWebView 引擎完全匹配，避免指纹冲突）。
 pub(crate) const DEFAULT_SAFARI_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
+/// 单会话 WebKit HTTP 磁盘缓存软上限（150 MiB，超出后仅清 Disk/Memory/Fetch 缓存，保留登录 Cookie 与本地存储）。
+pub(crate) const DEFAULT_HTTP_CACHE_MAX_BYTES: u64 = 150 * 1024 * 1024;
 /// 状态变更事件名。
 pub(crate) const EVENT_UPDATED: &str = "embedded-browser://updated";
 /// `DOM.setFileInputFiles` 单文件最大读取上限（50 MB，避免异常大文件撑爆 WebView 内存）。
-const MAX_UPLOAD_FILE_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 static EVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 static SESSIONS: OnceLock<Mutex<HashMap<String, SessionMeta>>> = OnceLock::new();
@@ -53,19 +55,61 @@ const INIT_BRIDGE_SCRIPT: &str = r#"
 
   const nodeToId = new WeakMap();
   const idToNode = new Map();
+  const MAX_TRACKED_NODES = 4096;
+  const nodeRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((id) => {
+        const ref = idToNode.get(id);
+        if (ref && ref.deref() === undefined) idToNode.delete(id);
+      })
+    : null;
   let nextNodeId = 2; // 1 保留给 #document
+  const pruneNodeMap = () => {
+    if (idToNode.size <= MAX_TRACKED_NODES) return;
+    for (const [k, ref] of idToNode) {
+      if (ref.deref() === undefined) idToNode.delete(k);
+      if (idToNode.size <= MAX_TRACKED_NODES) return;
+    }
+    while (idToNode.size > MAX_TRACKED_NODES) {
+      const oldest = idToNode.keys().next().value;
+      if (oldest === undefined) break;
+      idToNode.delete(oldest);
+    }
+  };
   const getNodeId = (el) => {
     if (!el) return 0;
     if (el === document) return 1;
     let id = nodeToId.get(el);
-    if (!id) {
-      id = nextNodeId++;
-      nodeToId.set(el, id);
-      idToNode.set(id, el);
+    if (id) {
+      const existing = idToNode.get(id);
+      if (existing && existing.deref() === el) return id;
+    }
+    id = nextNodeId++;
+    nodeToId.set(el, id);
+    if (typeof WeakRef === 'function') {
+      idToNode.set(id, new WeakRef(el));
+      if (nodeRegistry) nodeRegistry.register(el, id);
+      pruneNodeMap();
+    } else {
+      idToNode.set(id, { deref: () => el });
+      if (idToNode.size > MAX_TRACKED_NODES) {
+        const oldest = idToNode.keys().next().value;
+        if (oldest !== undefined) idToNode.delete(oldest);
+      }
     }
     return id;
   };
-  const getNodeById = (id) => (id === 1 ? document : idToNode.get(Number(id)) || null);
+  const getNodeById = (id) => {
+    if (id === 1) return document;
+    const key = Number(id);
+    const ref = idToNode.get(key);
+    if (!ref) return null;
+    const el = ref.deref();
+    if (!el) {
+      idToNode.delete(key);
+      return null;
+    }
+    return el;
+  };
 
   // 可选焦点模拟：后台隐藏时仍让页面认为处于激活状态，避免编辑器/动画暂停
   let focusEmulated = false;
@@ -147,28 +191,37 @@ const INIT_BRIDGE_SCRIPT: &str = r#"
 
   // 后台静音同步：隐藏模式下自动静音页面内 audio/video，切回前台恢复
   let hiddenMuted = false;
+  let muteScanTimer = null;
+  const muteMediaEl = (el) => {
+    if (!el.__wbOrigMutedSaved) {
+      el.__wbOrigMuted = Boolean(el.muted);
+      el.__wbOrigMutedSaved = true;
+    }
+    if (!el.muted) el.muted = true;
+  };
   const applyMediaMute = () => {
+    muteScanTimer = null;
     if (!hiddenMuted) return;
     try {
       for (const el of document.querySelectorAll('audio,video')) {
-        if (!el.__wbOrigMutedSaved) {
-          el.__wbOrigMuted = Boolean(el.muted);
-          el.__wbOrigMutedSaved = true;
-        }
-        el.muted = true;
+        muteMediaEl(el);
       }
     } catch {}
   };
+  const scheduleMediaMute = () => {
+    if (!hiddenMuted || muteScanTimer !== null) return;
+    muteScanTimer = setTimeout(applyMediaMute, 120);
+  };
   const setHiddenMuted = (flag) => {
     hiddenMuted = Boolean(flag);
+    if (!hiddenMuted && muteScanTimer !== null) {
+      clearTimeout(muteScanTimer);
+      muteScanTimer = null;
+    }
     try {
       for (const el of document.querySelectorAll('audio,video')) {
         if (hiddenMuted) {
-          if (!el.__wbOrigMutedSaved) {
-            el.__wbOrigMuted = Boolean(el.muted);
-            el.__wbOrigMutedSaved = true;
-          }
-          el.muted = true;
+          muteMediaEl(el);
         } else if (el.__wbOrigMutedSaved) {
           el.muted = Boolean(el.__wbOrigMuted);
           delete el.__wbOrigMutedSaved;
@@ -179,8 +232,23 @@ const INIT_BRIDGE_SCRIPT: &str = r#"
   if (typeof MutationObserver === 'function') {
     const startObserve = () => {
       if (!document.documentElement) return;
-      new MutationObserver(() => { if (hiddenMuted) applyMediaMute(); })
-        .observe(document.documentElement, { childList: true, subtree: true });
+      new MutationObserver((records) => {
+        if (!hiddenMuted) return;
+        let needScan = false;
+        for (const rec of records) {
+          for (const node of rec.addedNodes) {
+            if (!node || node.nodeType !== 1) continue;
+            const tag = node.tagName;
+            if (tag === 'AUDIO' || tag === 'VIDEO') {
+              muteMediaEl(node);
+            } else if (node.childElementCount > 0) {
+              needScan = true;
+            }
+          }
+          if (needScan) break;
+        }
+        if (needScan) scheduleMediaMute();
+      }).observe(document.documentElement, { childList: true, subtree: true });
     };
     if (document.documentElement) startObserve();
     else window.addEventListener('DOMContentLoaded', startObserve, { once: true });
@@ -194,7 +262,44 @@ const INIT_BRIDGE_SCRIPT: &str = r#"
     return out;
   };
 
-  let lastMouseTarget = null;
+  let lastMouseTargetRef = null;
+  const getLastMouseTarget = () => {
+    if (!lastMouseTargetRef) return null;
+    const el = lastMouseTargetRef.deref();
+    if (!el || !el.isConnected) {
+      lastMouseTargetRef = null;
+      return null;
+    }
+    return el;
+  };
+  const setLastMouseTarget = (el) => {
+    lastMouseTargetRef = el
+      ? (typeof WeakRef === 'function' ? new WeakRef(el) : { deref: () => el })
+      : null;
+  };
+
+  const assignFilesToInput = (nodeId, files) => {
+    const el = getNodeById(nodeId);
+    if (!el || el.tagName !== 'INPUT' || String(el.type || '').toLowerCase() !== 'file') {
+      throw new Error('目标节点不是有效的文件上传控件');
+    }
+    const dt = new DataTransfer();
+    for (const file of files) dt.items.add(file);
+    const prevTracker = el._valueTracker;
+    try {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
+      if (desc && typeof desc.set === 'function') desc.set.call(el, dt.files);
+      else el.files = dt.files;
+    } catch {
+      el.files = dt.files;
+    }
+    if (prevTracker && typeof prevTracker.setValue === 'function') {
+      try { prevTracker.setValue(''); } catch {}
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    return { count: dt.files.length };
+  };
 
   window.__wbPending = window.__wbPending || {};
   window.__wbBridge = {
@@ -227,33 +332,15 @@ const INIT_BRIDGE_SCRIPT: &str = r#"
       return flat;
     },
     setFileInputFiles(nodeId, filesSpec) {
-      const el = getNodeById(nodeId);
-      if (!el || el.tagName !== 'INPUT' || String(el.type || '').toLowerCase() !== 'file') {
-        throw new Error('目标节点不是有效的文件上传控件');
-      }
-      const dt = new DataTransfer();
+      const files = [];
       for (const spec of filesSpec || []) {
         const bytes = decodeBase64Bytes(spec.base64 || '');
-        const file = new File([bytes], String(spec.name || 'file'), {
+        files.push(new File([bytes], String(spec.name || 'file'), {
           type: String(spec.mime || 'application/octet-stream'),
           lastModified: Date.now(),
-        });
-        dt.items.add(file);
+        }));
       }
-      const prevTracker = el._valueTracker;
-      try {
-        const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files');
-        if (desc && typeof desc.set === 'function') desc.set.call(el, dt.files);
-        else el.files = dt.files;
-      } catch {
-        el.files = dt.files;
-      }
-      if (prevTracker && typeof prevTracker.setValue === 'function') {
-        try { prevTracker.setValue(''); } catch {}
-      }
-      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-      return { count: dt.files.length };
+      return assignFilesToInput(nodeId, files);
     },
     insertText(text) {
       const str = String(text ?? '');
@@ -431,13 +518,14 @@ const INIT_BRIDGE_SCRIPT: &str = r#"
         detail,
       };
       if (type === 'mouseMoved') {
-        if (lastMouseTarget && lastMouseTarget !== el) {
-          try { lastMouseTarget.dispatchEvent(new PointerEvent('pointerout', { ...base, pointerId: 1, pointerType: 'mouse' })); } catch {}
-          try { lastMouseTarget.dispatchEvent(new MouseEvent('mouseout', base)); } catch {}
+        const prevTarget = getLastMouseTarget();
+        if (prevTarget && prevTarget !== el) {
+          try { prevTarget.dispatchEvent(new PointerEvent('pointerout', { ...base, pointerId: 1, pointerType: 'mouse' })); } catch {}
+          try { prevTarget.dispatchEvent(new MouseEvent('mouseout', base)); } catch {}
           try { el.dispatchEvent(new PointerEvent('pointerover', { ...base, pointerId: 1, pointerType: 'mouse' })); } catch {}
           try { el.dispatchEvent(new MouseEvent('mouseover', base)); } catch {}
         }
-        lastMouseTarget = el;
+        setLastMouseTarget(el);
         try { el.dispatchEvent(new PointerEvent('pointermove', { ...base, pointerId: 1, pointerType: 'mouse' })); } catch {}
         el.dispatchEvent(new MouseEvent('mousemove', base));
       } else if (type === 'mousePressed') {
@@ -507,14 +595,108 @@ impl BrowserSessionOptions {
 #[derive(Debug, Clone)]
 struct SessionMeta {
     title: String,
+    width: f64,
+    height: f64,
     persistent: bool,
     hide_on_close: bool,
     mute_when_hidden: bool,
     user_agent: String,
+    /// 当前活跃底层窗口句柄指针，用于过滤回收重建时旧窗口延迟送达的 `Destroyed` 事件。
+    window_ptr: usize,
     /// 用户主动点红叉隐藏窗口的递增计数，供登录监听器识别手动关窗动作。
     hidden_by_user_seq: u64,
     /// 显式关闭中标记（放行 `CloseRequested` 不再拦截）。
     closing: bool,
+    /// 静默回收重建中标记（保留 CDP 桥接端口监听）。
+    recycling: bool,
+}
+
+fn webview_window_ptr(win: &WebviewWindow) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        win.ns_window().map(|p| p as usize).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win;
+        0
+    }
+}
+
+fn raw_window_ptr(win: &Window) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        win.ns_window().map(|p| p as usize).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win;
+        0
+    }
+}
+
+/// 空安全读取 `WebviewWindow` 当前 URL（规避 wry 0.57 在 macOS `WKWebView.URL == nil` 时调用 `unwrap()` 崩溃的问题）。
+fn safe_webview_url(win: &WebviewWindow, fallback: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::rc::autoreleasepool;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{MainThreadMarker, NSString};
+
+        let on_main = MainThreadMarker::new().is_some();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let fallback_owned = fallback.to_string();
+        if win
+            .with_webview(move |webview| {
+                let value = autoreleasepool(|_| unsafe {
+                    let wk_view = webview.inner() as *mut AnyObject;
+                    if wk_view.is_null() {
+                        return fallback_owned;
+                    }
+                    let url_obj: *mut AnyObject = msg_send![wk_view, URL];
+                    if url_obj.is_null() {
+                        return "about:blank".to_string();
+                    }
+                    let abs_ptr: *const NSString = msg_send![url_obj, absoluteString];
+                    abs_ptr
+                        .as_ref()
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "about:blank".to_string())
+                });
+                let _ = tx.try_send(value);
+            })
+            .is_err()
+        {
+            return fallback.to_string();
+        }
+        if on_main {
+            rx.try_recv().unwrap_or_else(|_| fallback.to_string())
+        } else {
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| fallback.to_string())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        win.url()
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| fallback.to_string())
+    }
+}
+
+/// 判断 URL 是否为空白休眠页（空串或 `about:blank`）。
+pub(crate) fn is_blank_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
+fn has_active_native_input() -> bool {
+    NATIVE_INPUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
 /// 暴露给前后端的内置浏览器会话状态快照。
@@ -988,6 +1170,281 @@ fn sync_hidden_mute(window: &WebviewWindow, mute: bool) {
     ));
 }
 
+/// 非阻塞复位页面桥接中的网络监听或焦点模拟开关（WebSocket 断开时清理残留状态）。
+pub(crate) fn reset_bridge_flags(app: &AppHandle, id: &str, clear_net: bool, clear_focus: bool) {
+    if !clear_net && !clear_focus {
+        return;
+    }
+    let Some(win) = find_window(app, id) else {
+        return;
+    };
+    let mut parts = Vec::with_capacity(2);
+    if clear_net {
+        parts.push("window.__wbBridge.setNetEnabled(false);");
+    }
+    if clear_focus {
+        parts.push("window.__wbBridge.setFocusEmulated(false);");
+    }
+    let _ = win.eval(format!(
+        "try {{ if (window.__wbBridge) {{ {} }} }} catch {{}}",
+        parts.join(" ")
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "WebKit", kind = "framework")]
+unsafe extern "C" {
+    static WKWebsiteDataTypeCookies: *const objc2_foundation::NSString;
+    static WKWebsiteDataTypeDiskCache: *const objc2_foundation::NSString;
+    static WKWebsiteDataTypeMemoryCache: *const objc2_foundation::NSString;
+    static WKWebsiteDataTypeFetchCache: *const objc2_foundation::NSString;
+}
+
+/// 刚以 `about:blank` 创建或回收的持久化 `WKWebView` 可能惰性延迟加载磁盘 Cookie；
+/// 仅在首次 `cookies()` 返回空时触达一次 `WKWebsiteDataStore.fetchDataRecordsOfTypes:`（零网络请求、不唤醒页面）。
+#[cfg(target_os = "macos")]
+fn hydrate_persistent_cookie_store(win: &WebviewWindow) {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{MainThreadMarker, NSSet, NSString};
+
+    if MainThreadMarker::new().is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let tx_slot = Arc::new(Mutex::new(Some(tx)));
+    let scheduled = win.with_webview(move |webview| unsafe {
+        let wk_view = webview.inner() as *mut AnyObject;
+        if wk_view.is_null() {
+            return;
+        }
+        let config: *mut AnyObject = msg_send![wk_view, configuration];
+        let data_store: *mut AnyObject = if config.is_null() {
+            std::ptr::null_mut()
+        } else {
+            msg_send![config, websiteDataStore]
+        };
+        let Some(cookie_type) = WKWebsiteDataTypeCookies.as_ref() else {
+            return;
+        };
+        if data_store.is_null() {
+            return;
+        }
+        let refs: [&NSString; 1] = [cookie_type];
+        let types = NSSet::from_slice(&refs);
+        let done_slot = Arc::clone(&tx_slot);
+        let done = RcBlock::new(move |_records: *mut AnyObject| {
+            if let Ok(mut guard) = done_slot.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.try_send(());
+                }
+            }
+        });
+        let _: () = msg_send![
+            data_store,
+            fetchDataRecordsOfTypes: &*types,
+            completionHandler: &*done
+        ];
+    });
+    if scheduled.is_ok() {
+        let _ = rx.recv_timeout(Duration::from_millis(1500));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn session_network_cache_bytes(app: &AppHandle, normalized_id: &str) -> u64 {
+    let Some(home) = dirs::home_dir() else {
+        return 0;
+    };
+    let bundle_id = app.config().identifier.as_str();
+    let store_uuid = uuid::Uuid::from_bytes(data_store_identifier_for(normalized_id))
+        .hyphenated()
+        .to_string();
+    let cache_dir = home
+        .join("Library/WebKit")
+        .join(bundle_id)
+        .join("WebsiteDataStore")
+        .join(store_uuid)
+        .join("NetworkCache");
+    if !cache_dir.is_dir() {
+        return 0;
+    }
+    walkdir::WalkDir::new(cache_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// 当持久化内置浏览器的 WebKit HTTP 磁盘缓存超出 `max_bytes` 时，
+/// 仅清理 DiskCache / MemoryCache / FetchCache，绝对保留 Cookie、LocalStorage 与 IndexedDB。
+pub(crate) fn purge_session_http_cache_if_needed(app: &AppHandle, id: &str, max_bytes: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(label) = window_label_for(id) else {
+            return false;
+        };
+        let normalized_id = label.trim_start_matches(WINDOW_PREFIX).to_string();
+        let bytes = session_network_cache_bytes(app, &normalized_id);
+        if bytes <= max_bytes {
+            return false;
+        }
+        let Some(win) = app.get_webview_window(&label) else {
+            return false;
+        };
+        let id_log = normalized_id.clone();
+        let size_mb = bytes as f64 / (1024.0 * 1024.0);
+        let scheduled = win.with_webview(move |webview| {
+            use block2::RcBlock;
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+            use objc2_foundation::{NSDate, NSSet, NSString};
+
+            unsafe {
+                let wk_view = webview.inner() as *mut AnyObject;
+                if wk_view.is_null() {
+                    return;
+                }
+                let config: *mut AnyObject = msg_send![wk_view, configuration];
+                if config.is_null() {
+                    return;
+                }
+                let data_store: *mut AnyObject = msg_send![config, websiteDataStore];
+                if data_store.is_null() {
+                    return;
+                }
+                let mut refs: Vec<&NSString> = Vec::with_capacity(3);
+                for raw in [
+                    WKWebsiteDataTypeDiskCache,
+                    WKWebsiteDataTypeMemoryCache,
+                    WKWebsiteDataTypeFetchCache,
+                ] {
+                    if let Some(s) = raw.as_ref() {
+                        refs.push(s);
+                    }
+                }
+                if refs.is_empty() {
+                    return;
+                }
+                let types = NSSet::from_slice(&refs);
+                let since = NSDate::dateWithTimeIntervalSince1970(0.0);
+                let done = RcBlock::new(move || {
+                    crate::applog::log_line!(
+                        "[embedded-browser] 已清理会话 {} 的 WebKit HTTP 缓存（清理前 {:.1} MiB，登录态已保留）",
+                        id_log,
+                        size_mb
+                    );
+                });
+                let _: () = msg_send![
+                    data_store,
+                    removeDataOfTypes: &*types,
+                    modifiedSince: &*since,
+                    completionHandler: &*done
+                ];
+            }
+        });
+        scheduled.is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, id, max_bytes);
+        false
+    }
+}
+
+/// 将处于后台隐藏状态的内置浏览器导航至 `about:blank`，立即卸载重型 SPA DOM、图片解码缓存与心跳连接。
+/// 窗口可见或正在执行原生输入时安全跳过并返回 `Ok(false)`。
+pub(crate) fn sleep_session_to_blank(app: &AppHandle, id: &str) -> Result<bool, String> {
+    if has_active_native_input() {
+        return Ok(false);
+    }
+    let Some(win) = find_window(app, id) else {
+        return Ok(false);
+    };
+    if win.is_visible().unwrap_or(false) {
+        return Ok(false);
+    }
+    let cur_url = safe_webview_url(&win, "about:blank");
+    if is_blank_url(&cur_url) {
+        purge_session_http_cache_if_needed(app, id, DEFAULT_HTTP_CACHE_MAX_BYTES);
+        return Ok(false);
+    }
+    let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
+    win.navigate(blank)
+        .map_err(|e| format!("内置浏览器休眠导航失败：{e}"))?;
+    reset_bridge_flags(app, id, true, true);
+    purge_session_http_cache_if_needed(app, id, DEFAULT_HTTP_CACHE_MAX_BYTES);
+    crate::applog::log_line!("[embedded-browser] 会话 {} 已空闲休眠至 about:blank", id);
+    Ok(true)
+}
+
+/// 保持 CDP 桥接端口监听不变的前提下，销毁并重建隐藏的 `about:blank` 窗口，
+/// 促使 macOS 立即退出膨胀的旧 `WebContent` 进程并归还物理/压缩内存（持久化登录态完整保留）。
+/// 窗口可见或正在执行原生输入时安全跳过并返回 `Ok(false)`。
+pub(crate) fn recycle_session_to_blank(app: &AppHandle, id: &str) -> Result<bool, String> {
+    if has_active_native_input() {
+        return Ok(false);
+    }
+    let label = window_label_for(id)?;
+    let normalized_id = label.trim_start_matches(WINDOW_PREFIX).to_string();
+    let Some(win) = app.get_webview_window(&label) else {
+        return Ok(false);
+    };
+    if win.is_visible().unwrap_or(false) {
+        return Ok(false);
+    }
+    let meta = {
+        let mut guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(&normalized_id) else {
+            return Ok(false);
+        };
+        if entry.recycling || entry.closing {
+            return Ok(false);
+        }
+        entry.recycling = true;
+        entry.closing = true;
+        entry.clone()
+    };
+
+    let _ = win.destroy().or_else(|_| win.close());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.get_webview_window(&label).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let opts = BrowserSessionOptions {
+        id: normalized_id.clone(),
+        title: meta.title,
+        initial_url: "about:blank".to_string(),
+        width: meta.width,
+        height: meta.height,
+        visible: false,
+        persistent: meta.persistent,
+        hide_on_close: meta.hide_on_close,
+        mute_when_hidden: meta.mute_when_hidden,
+        user_agent: Some(meta.user_agent),
+    };
+    if let Err(err) = ensure_session(app, opts) {
+        let mut guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&normalized_id) {
+            entry.recycling = false;
+            entry.closing = false;
+        }
+        return Err(err);
+    }
+    if meta.persistent {
+        purge_session_http_cache_if_needed(app, &normalized_id, DEFAULT_HTTP_CACHE_MAX_BYTES);
+    }
+    crate::applog::log_line!(
+        "[embedded-browser] 会话 {} 已回收 WebContent 进程并待命于 about:blank",
+        normalized_id
+    );
+    Ok(true)
+}
+
 /// 确保指定 ID 的内置 `WKWebView` 会话已创建；若已存在则按 `opts.visible` 切换显隐。
 pub(crate) fn ensure_session(
     app: &AppHandle,
@@ -1009,6 +1466,7 @@ pub(crate) fn ensure_session(
                 meta.hide_on_close = opts.hide_on_close;
                 meta.mute_when_hidden = opts.mute_when_hidden;
                 meta.closing = false;
+                meta.recycling = false;
             }
         }
         if opts.visible {
@@ -1021,19 +1479,26 @@ pub(crate) fn ensure_session(
             .ok_or_else(|| "内置浏览器会话状态读取失败".to_string());
     }
 
-    let meta = SessionMeta {
-        title: opts.title.clone(),
-        persistent: opts.persistent,
-        hide_on_close: opts.hide_on_close,
-        mute_when_hidden: opts.mute_when_hidden,
-        user_agent: ua.clone(),
-        hidden_by_user_seq: 0,
-        closing: false,
-    };
-    {
+    let prev_meta = {
         let mut guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.get(&normalized_id).cloned();
+        let meta = SessionMeta {
+            title: opts.title.clone(),
+            width: opts.width.max(480.0),
+            height: opts.height.max(360.0),
+            persistent: opts.persistent,
+            hide_on_close: opts.hide_on_close,
+            mute_when_hidden: opts.mute_when_hidden,
+            user_agent: ua.clone(),
+            window_ptr: 0,
+            hidden_by_user_seq: prev.as_ref().map(|m| m.hidden_by_user_seq).unwrap_or(0),
+            closing: false,
+            // 回收期保持 recycling=true 直至新窗口句柄写入，避免旧窗延迟送达的 Destroyed 误停桥接
+            recycling: prev.as_ref().map(|m| m.recycling).unwrap_or(false),
+        };
         guard.insert(normalized_id.clone(), meta);
-    }
+        prev
+    };
 
     let app_for_new_win = app.clone();
     let label_for_new_win = label.clone();
@@ -1071,10 +1536,24 @@ pub(crate) fn ensure_session(
         Ok(w) => w,
         Err(e) => {
             let mut guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&normalized_id);
+            if let Some(prev) = prev_meta {
+                guard.insert(normalized_id, prev);
+            } else {
+                guard.remove(&normalized_id);
+            }
             return Err(format!("创建内置浏览器窗口失败：{e}"));
         }
     };
+
+    let new_ptr = webview_window_ptr(&win);
+    {
+        let mut guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = guard.get_mut(&normalized_id) {
+            meta.window_ptr = new_ptr;
+            meta.recycling = false;
+            meta.closing = false;
+        }
+    }
 
     if opts.visible {
         let _ = show_window(&win, opts.mute_when_hidden);
@@ -1215,7 +1694,7 @@ pub(crate) fn get_session_info(app: &AppHandle, id: &str) -> Option<EmbeddedSess
         .unwrap_or_else(|e| e.into_inner())
         .get(&normalized_id)
         .cloned();
-    let url = win.url().map(|u| u.to_string()).unwrap_or_default();
+    let url = safe_webview_url(&win, "about:blank");
     let visible = win.is_visible().unwrap_or(false);
     let title = win
         .title()
@@ -1346,6 +1825,7 @@ pub(crate) fn eval_expression(
       window.__wbPending[{slot_json}] = {{ done: false }};
       Promise.resolve(__v).then(
         (val) => {{
+          if (!window.__wbPending || !Object.prototype.hasOwnProperty.call(window.__wbPending, {slot_json})) return;
           try {{
             window.__wbPending[{slot_json}] = {{ done: true, ok: true, isUndefined: val === undefined, value: val === undefined ? null : val }};
           }} catch (se) {{
@@ -1353,6 +1833,7 @@ pub(crate) fn eval_expression(
           }}
         }},
         (err) => {{
+          if (!window.__wbPending || !Object.prototype.hasOwnProperty.call(window.__wbPending, {slot_json})) return;
           window.__wbPending[{slot_json}] = {{ done: true, ok: false, error: __fmtErr(err) }};
         }}
       );
@@ -1408,6 +1889,7 @@ pub(crate) fn eval_expression(
   return JSON.stringify({{ __wbStatus: 'err', error: String(item.error || 'Promise rejected') }});
 }})()"#
             );
+            let mut poll_delay_ms = 35u64;
             loop {
                 let now = Instant::now();
                 if now >= deadline {
@@ -1416,7 +1898,12 @@ pub(crate) fn eval_expression(
                     ));
                     return Err(format!("异步脚本执行超时（{}ms）", timeout.as_millis()));
                 }
-                std::thread::sleep(Duration::from_millis(35));
+                std::thread::sleep(Duration::from_millis(poll_delay_ms));
+                poll_delay_ms = match poll_delay_ms {
+                    0..=35 => 60,
+                    36..=80 => 120,
+                    _ => 200,
+                };
                 let rem = deadline.saturating_duration_since(Instant::now());
                 let raw = eval_raw_blocking(&win, &poll_script, rem.min(Duration::from_secs(5)))?;
                 let Some(polled) = decode_wry_eval_payload(&raw) else {
@@ -1456,9 +1943,29 @@ pub(crate) fn eval_expression(
 /// 读取当前会话 `WKHTTPCookieStore` 全部 Cookie，转换为 CDP `Storage.getCookies` 标准格式。
 pub(crate) fn get_cookies_cdp(app: &AppHandle, id: &str) -> Result<Vec<Value>, String> {
     let win = find_window(app, id).ok_or_else(|| format!("内置浏览器会话不存在：{id}"))?;
-    let list = win
+    let mut list = win
         .cookies()
         .map_err(|e| format!("读取内置浏览器 Cookie 失败：{e}"))?;
+    #[cfg(target_os = "macos")]
+    if list.is_empty() {
+        let persistent = window_label_for(id)
+            .ok()
+            .and_then(|label| {
+                let normalized = label.trim_start_matches(WINDOW_PREFIX);
+                sessions_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(normalized)
+                    .map(|m| m.persistent)
+            })
+            .unwrap_or(false);
+        if persistent {
+            hydrate_persistent_cookie_store(&win);
+            if let Ok(reloaded) = win.cookies() {
+                list = reloaded;
+            }
+        }
+    }
     let out = list
         .into_iter()
         .map(|c| {
@@ -1549,7 +2056,70 @@ pub(crate) fn guess_mime_from_path(path: &Path) -> &'static str {
     }
 }
 
-/// 读取本地文件并通过 `DataTransfer` + `File` 注入指定 `<input type="file">` 节点。
+/// 查询内置浏览器会话对应 `WebContent` 子进程的 PID 与 macOS 权威物理内存占用（`ri_phys_footprint`，字节）。
+/// 非 macOS 或不可读取时优雅返回 `(None, None)`，不中断正常流程。
+pub(crate) fn get_session_memory_footprint(app: &AppHandle, id: &str) -> (Option<i32>, Option<u64>) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::runtime::AnyObject;
+        use objc2::{msg_send, sel};
+        use objc2_foundation::MainThreadMarker;
+
+        if MainThreadMarker::new().is_some() {
+            return (None, None);
+        }
+        let Some(win) = find_window(app, id) else {
+            return (None, None);
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<i32>>(1);
+        if win
+            .with_webview(move |webview| unsafe {
+                let wk_view = webview.inner() as *mut AnyObject;
+                if wk_view.is_null() {
+                    let _ = tx.try_send(None);
+                    return;
+                }
+                let selector = sel!(_webProcessIdentifier);
+                let supported: bool = msg_send![wk_view, respondsToSelector: selector];
+                if !supported {
+                    let _ = tx.try_send(None);
+                    return;
+                }
+                let pid: libc::pid_t = msg_send![wk_view, _webProcessIdentifier];
+                let _ = tx.try_send((pid > 0).then_some(pid));
+            })
+            .is_err()
+        {
+            return (None, None);
+        }
+        let Some(pid) = rx.recv_timeout(Duration::from_secs(1)).ok().flatten() else {
+            return (None, None);
+        };
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V4,
+                usage.as_mut_ptr() as *mut libc::rusage_info_t,
+            )
+        };
+        if rc == 0 {
+            let info = unsafe { usage.assume_init() };
+            (Some(pid), Some(info.ri_phys_footprint))
+        } else {
+            (Some(pid), None)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, id);
+        (None, None)
+    }
+}
+
+/// 读取本地文件并通过 `DataTransfer` + `File` 直接以 base64 注入指定 `<input type="file">` 节点。
+/// （目标页如豆包下发了 `CSP: upgrade-insecure-requests`，会导致 `WKWebView` 将明文回环
+/// `http://127.0.0.1` 升级为 `https://` 触发 TLS 握手失败与策略上报，故不走跨协议 `fetch`。）
 pub(crate) fn set_file_input_files(
     app: &AppHandle,
     id: &str,
@@ -1558,8 +2128,8 @@ pub(crate) fn set_file_input_files(
 ) -> Result<Value, String> {
     let mut specs = Vec::with_capacity(files.len());
     for raw in files {
-        let p = Path::new(raw.trim());
-        let meta = std::fs::metadata(p)
+        let p = std::path::PathBuf::from(raw.trim());
+        let meta = std::fs::metadata(&p)
             .map_err(|e| format!("无法访问上传文件（{}）：{e}", p.display()))?;
         if !meta.is_file() {
             return Err(format!("上传路径不是普通文件：{}", p.display()));
@@ -1572,16 +2142,17 @@ pub(crate) fn set_file_input_files(
                 p.display()
             ));
         }
-        let bytes = std::fs::read(p)
-            .map_err(|e| format!("读取上传文件失败（{}）：{e}", p.display()))?;
         let name = p
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("upload.bin")
             .to_string();
+        let mime = guess_mime_from_path(&p);
+        let bytes = std::fs::read(&p)
+            .map_err(|e| format!("读取上传文件失败（{}）：{e}", p.display()))?;
         specs.push(json!({
             "name": name,
-            "mime": guess_mime_from_path(p),
+            "mime": mime,
             "base64": STANDARD.encode(&bytes),
         }));
     }
@@ -1632,10 +2203,28 @@ pub(crate) fn handle_window_event(window: &Window, event: &WindowEvent) -> bool 
             }
         }
         WindowEvent::Destroyed => {
-            cdp_bridge::stop_bridge_for_session(&id);
-            let mut guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove(&id);
-            emit_updated(window.app_handle());
+            let event_ptr = raw_window_ptr(window);
+            let should_cleanup = {
+                let mut guard = sessions_map().lock().unwrap_or_else(|e| e.into_inner());
+                match guard.get(&id) {
+                    Some(meta)
+                        if meta.recycling
+                            || (meta.window_ptr != 0
+                                && event_ptr != 0
+                                && meta.window_ptr != event_ptr) =>
+                    {
+                        false
+                    }
+                    _ => {
+                        guard.remove(&id);
+                        true
+                    }
+                }
+            };
+            if should_cleanup {
+                cdp_bridge::stop_bridge_for_session(&id);
+                emit_updated(window.app_handle());
+            }
         }
         _ => {}
     }

@@ -13,16 +13,16 @@ use serde_json::{Value, json};
 use tauri::AppHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use url::Url;
 
 use crate::codex_service::cdp_ws::websocket_accept_key;
 
 use super::{
-    DEFAULT_SAFARI_UA, EvalOutcome, capture_session_png, close_session, eval_expression,
-    debug_geometry, send_native_mouse,
-    get_cookies_cdp, get_session_info, hide_session, navigate, reload, set_cookies_cdp,
-    set_file_input_files, show_session,
+    DEFAULT_SAFARI_UA, EvalOutcome, capture_session_png, close_session, debug_geometry,
+    eval_expression, get_cookies_cdp, get_session_info, get_session_memory_footprint, hide_session,
+    navigate, recycle_session_to_blank, reload, reset_bridge_flags, send_native_mouse,
+    set_cookies_cdp, set_file_input_files, show_session, sleep_session_to_blank,
 };
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
@@ -204,6 +204,9 @@ async fn read_http_head<R: AsyncRead + Unpin>(reader: &mut R) -> Result<HttpRequ
             return Err("连接已关闭".to_string());
         }
         buf.extend_from_slice(&chunk[..n]);
+        if !buf[0].is_ascii_uppercase() {
+            return Err("非明文 HTTP 请求".to_string());
+        }
         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
@@ -480,13 +483,38 @@ async fn handle_connection(
             let action = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("action="))
-                .unwrap_or("status");
-            let res = match action {
-                "show" => show_session(&app, &session_id).map(|i| json!({ "ok": true, "session": i })),
-                "hide" => hide_session(&app, &session_id).map(|i| json!({ "ok": true, "session": i })),
-                "status" => Ok(json!({ "ok": true, "session": get_session_info(&app, &session_id) })),
+                .unwrap_or("status")
+                .to_string();
+            let app_ctl = app.clone();
+            let sid_ctl = session_id.clone();
+            let res = tauri::async_runtime::spawn_blocking(move || match action.as_str() {
+                "show" => show_session(&app_ctl, &sid_ctl).map(|i| json!({ "ok": true, "session": i })),
+                "hide" => hide_session(&app_ctl, &sid_ctl).map(|i| json!({ "ok": true, "session": i })),
+                "sleep" => sleep_session_to_blank(&app_ctl, &sid_ctl).map(|slept| {
+                    json!({ "ok": true, "slept": slept, "session": get_session_info(&app_ctl, &sid_ctl) })
+                }),
+                "recycle" => recycle_session_to_blank(&app_ctl, &sid_ctl).map(|recycled| {
+                    json!({ "ok": true, "recycled": recycled, "session": get_session_info(&app_ctl, &sid_ctl) })
+                }),
+                "status" => {
+                    let session = get_session_info(&app_ctl, &sid_ctl);
+                    let (web_process_pid, memory_bytes) = if session.is_some() {
+                        get_session_memory_footprint(&app_ctl, &sid_ctl)
+                    } else {
+                        (None, None)
+                    };
+                    Ok(json!({
+                        "ok": true,
+                        "session": session,
+                        "webProcessPid": web_process_pid,
+                        "memoryBytes": memory_bytes,
+                    }))
+                }
                 other => Err(format!("未知控制动作：{other}")),
-            };
+            })
+            .await
+            .map_err(|e| format!("控制任务中断：{e}"))
+            .and_then(|inner| inner);
             match res {
                 Ok(v) => write_http_json(&mut stream, 200, "OK", &v).await,
                 Err(e) => write_http_json(&mut stream, 400, "Bad Request", &json!({ "ok": false, "error": e })).await,
@@ -509,6 +537,8 @@ async fn run_ws_session(
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let net_enabled = Arc::new(AtomicBool::new(false));
+    let focus_emulated = Arc::new(AtomicBool::new(false));
+    let net_notify = Arc::new(Notify::new());
     let conn_alive = Arc::new(AtomicBool::new(true));
     let input_owner = CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed);
 
@@ -524,19 +554,35 @@ async fn run_ws_session(
         }
     });
 
-    // 仅当客户端调用 Network.enable 后按 400ms 排空页面网络事件缓冲，推送标准 CDP 事件
+    // 仅当客户端调用 Network.enable 后按 400ms 排空页面网络事件缓冲；关闭期间零唤醒等待
     let net_flag_poll = Arc::clone(&net_enabled);
+    let net_notify_poll = Arc::clone(&net_notify);
     let alive_poll = Arc::clone(&conn_alive);
     let tx_poll = tx.clone();
     let app_poll = app.clone();
     let sid_poll = session_id.clone();
     let net_task = tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_millis(400)).await;
             if !alive_poll.load(Ordering::Relaxed) {
                 break;
             }
             if !net_flag_poll.load(Ordering::Relaxed) {
+                let notified = net_notify_poll.notified();
+                if !alive_poll.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !net_flag_poll.load(Ordering::Relaxed) {
+                    notified.await;
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+                _ = net_notify_poll.notified() => {
+                    continue;
+                }
+            }
+            if !alive_poll.load(Ordering::Relaxed) || !net_flag_poll.load(Ordering::Relaxed) {
                 continue;
             }
             let a = app_poll.clone();
@@ -628,6 +674,8 @@ async fn run_ws_session(
                         let sid_cmd = session_id.clone();
                         let tx_cmd = tx.clone();
                         let net_cmd = Arc::clone(&net_enabled);
+                        let focus_cmd = Arc::clone(&focus_emulated);
+                        let net_notify_cmd = Arc::clone(&net_notify);
                         let alive_cmd = Arc::clone(&conn_alive);
                         let should_close_browser = method == "Browser.close";
 
@@ -639,6 +687,8 @@ async fn run_ws_session(
                                 &method,
                                 params,
                                 net_cmd,
+                                focus_cmd,
+                                net_notify_cmd,
                                 input_owner,
                                 alive_cmd,
                             )
@@ -672,6 +722,10 @@ async fn run_ws_session(
     }
 
     conn_alive.store(false, Ordering::Relaxed);
+    let clear_net = net_enabled.swap(false, Ordering::Relaxed);
+    let clear_focus = focus_emulated.swap(false, Ordering::Relaxed);
+    net_notify.notify_waiters();
+    reset_bridge_flags(&app, &session_id, clear_net, clear_focus);
     let _ = super::release_native_input(input_owner);
     drop(tx);
     let _ = net_task.await;
@@ -686,6 +740,8 @@ async fn dispatch_cdp_method(
     method: &str,
     params: Value,
     net_enabled: Arc<AtomicBool>,
+    focus_emulated: Arc<AtomicBool>,
+    net_notify: Arc<Notify>,
     input_owner: u64,
     conn_alive: Arc<AtomicBool>,
 ) -> Result<Value, String> {
@@ -727,6 +783,7 @@ async fn dispatch_cdp_method(
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            focus_emulated.store(enabled, Ordering::Relaxed);
             let expr = format!(
                 "window.__wbBridge ? window.__wbBridge.setFocusEmulated({enabled}) : true"
             );
@@ -738,6 +795,7 @@ async fn dispatch_cdp_method(
         }
         "Network.enable" => {
             net_enabled.store(true, Ordering::Relaxed);
+            net_notify.notify_one();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 eval_expression(
                     &app,
@@ -752,6 +810,7 @@ async fn dispatch_cdp_method(
         }
         "Network.disable" => {
             net_enabled.store(false, Ordering::Relaxed);
+            net_notify.notify_one();
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 eval_expression(
                     &app,

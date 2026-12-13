@@ -3,7 +3,7 @@
     <h1 id="capture-title" class="wishbox-sr-only">截图翻译</h1>
     <VuiAlert v-if="error" type="danger" :message="error" flex :closable="false" />
     <VuiAlert
-      v-if="desktop && granted === false"
+      v-if="desktop && needsPermission"
       type="warning"
       title="需要屏幕录制权限"
       role="alert"
@@ -21,6 +21,9 @@
 
     <SettingsPanel v-if="desktop" :id="snaptransSettingsAnchor">
       <template #hotkeyActions>
+        <VuiButton size="small" tone="primary" :loading="starting" @click="beginCapture">
+          开始截图
+        </VuiButton>
         <VuiButton
           icon-before="v-refresh-cw"
           size="small"

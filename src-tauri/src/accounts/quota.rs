@@ -188,11 +188,18 @@ pub(crate) fn collect_additional_rate_limit_windows(body: &Value, out: &mut Vec<
         let Some(item) = item.as_object() else {
             continue;
         };
-        let limit_name = pick_string(item, &["limit_name", "metered_feature"]);
         let Some(rate_limit) = item.get("rate_limit").and_then(Value::as_object) else {
             continue;
         };
-        collect_rate_limit_windows(rate_limit, limit_name.as_deref(), out);
+        let limit_name = ["limit_name", "metered_feature"]
+            .into_iter()
+            .filter_map(|key| pick_string(item, &[key]))
+            .find(|name| !name.trim().is_empty());
+        collect_rate_limit_windows(
+            rate_limit,
+            Some(limit_name.as_deref().map(str::trim).unwrap_or("专项额度")),
+            out,
+        );
     }
 }
 
@@ -298,6 +305,10 @@ pub(crate) fn collect_usage_limits(value: &Value, path: &str, out: &mut Vec<Dete
             }
 
             for (key, child) in map {
+                // 附加窗口由专用解析保留来源，避免通用扫描生成无标记的重复额度。
+                if path.is_empty() && key == "additional_rate_limits" {
+                    continue;
+                }
                 let next_path = if path.is_empty() {
                     key.to_string()
                 } else {

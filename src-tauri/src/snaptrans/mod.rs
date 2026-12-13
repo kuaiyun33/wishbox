@@ -24,7 +24,7 @@ pub use capture::{crop, frozen_frame};
 pub use clipboard::{write_clipboard, write_clipboard_image};
 pub use export::save_image;
 pub use hotkey::{hotkey_status, plugin as hotkey_plugin, set_hotkey};
-pub(crate) use overlay::{OVERLAY_PREFIX, overlay_destroyed, start_from_hotkey};
+pub(crate) use overlay::{OVERLAY_PREFIX, overlay_destroyed, start_from_hotkey, start_interactive};
 pub use overlay::{close_overlays, overlay_ready, show_main, start};
 pub use permission::{open_screen_settings, permission, request_permission};
 pub use pin::{close_pin, pin, pin_payload};

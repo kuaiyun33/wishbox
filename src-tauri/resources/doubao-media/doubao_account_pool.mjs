@@ -334,7 +334,7 @@ export function findAccountByPort(port) {
 export function sanitizeAccountEntry(acc, live = null, now = Date.now()) {
   const cooling = acc.cooldownUntil > now
   const remainingSec = cooling ? Math.ceil((acc.cooldownUntil - now) / 1000) : 0
-  const hasVerification = Boolean(live?.hasVerification)
+  const hasVerification = live?.hasVerification ?? null
   const cdpAlive = live ? Boolean(live.cdpAlive ?? live.ok) : undefined
   const loggedIn = live ? (live.loggedIn ?? null) : undefined
 

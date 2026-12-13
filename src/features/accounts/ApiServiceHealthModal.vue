@@ -15,8 +15,8 @@ import MemberIcon from "../../components/MemberIcon.vue";
 import { useCodexServiceStore } from "../../stores/codexService";
 import { extractErrorMessage } from "../codex-service/format";
 import {
+  apiServiceIssueTagColor,
   formatQuotaPoolPercent,
-  type ApiServiceHealthIssue,
   type ApiServicePoolHealthSummary,
 } from "./api-service-quota-pool";
 
@@ -39,12 +39,6 @@ const error = ref("");
 const recoverableIds = computed(() =>
   props.summary.issues.filter((item) => item.recoverable).map((item) => item.accountId),
 );
-
-function issueTagColor(issue: ApiServiceHealthIssue): "orange" | "red" | "neutral" {
-  if (issue.kind === "paused" || issue.kind === "cooldown" || issue.kind === "quota") return "orange";
-  if (issue.kind === "missing") return "neutral";
-  return "red";
-}
 
 async function handleRecoverSingle(accountId: string): Promise<void> {
   if (busyAccountId.value || recoveringAll.value) return;
@@ -115,6 +109,10 @@ function handleReauthorize(accountId: string): void {
             <strong :class="{ 'is-danger': summary.abnormal > 0 }">{{ summary.abnormal }}</strong>
           </div>
           <div class="api-health-stat">
+            <span>额度受限</span>
+            <strong :class="{ 'is-warn': summary.quotaLimited > 0 }">{{ summary.quotaLimited }}</strong>
+          </div>
+          <div class="api-health-stat">
             <span>冷却中</span>
             <strong :class="{ 'is-warn': summary.cooldown > 0 }">{{ summary.cooldown }}</strong>
           </div>
@@ -122,11 +120,15 @@ function handleReauthorize(accountId: string): void {
             <span>已暂停</span>
             <strong :class="{ 'is-warn': summary.paused > 0 }">{{ summary.paused }}</strong>
           </div>
+          <div v-if="summary.inactive > 0" class="api-health-stat">
+            <span>暂未就绪</span>
+            <strong>{{ summary.inactive }}</strong>
+          </div>
         </div>
 
         <Alert v-if="error" type="error" closable>{{ error }}</Alert>
 
-        <div v-if="!summary.issues.length" class="api-health-all-good">
+        <div v-if="summary.total > 0 && !summary.issues.length" class="api-health-all-good">
           <ShieldCheck :size="20" />
           <div>
             <strong>所有账号状态正常</strong>
@@ -149,7 +151,7 @@ function handleReauthorize(accountId: string): void {
                 </small>
               </div>
               <div class="api-health-issue-card__tags">
-                <Tag size="small" :color="issueTagColor(issue)">{{ issue.kindLabel }}</Tag>
+                <Tag size="small" :color="apiServiceIssueTagColor(issue.kind)">{{ issue.kindLabel }}</Tag>
                 <Tag size="small" :color="issue.planColor">
                   <template v-if="!issue.isApiKey" #icon><MemberIcon /></template>
                   {{ issue.planLabel }}

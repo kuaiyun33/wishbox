@@ -557,6 +557,7 @@ const mock = () => {
       accountIds: [],
       pausedAccountIds: [],
       desktopCapsuleEnabled: true,
+      restartCodexOnTakeover: true,
       logRetentionDays: 30,
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -566,6 +567,7 @@ const mock = () => {
     baseUrl: "http://127.0.0.1:1455/v1",
     lanBaseUrl: null,
     modelIds: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"],
+    modelIdsByKey: { primary: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"] },
     modelPricingPresets: [
       { modelId: "gpt-5.4", inputUsdPerMillion: 2.5, outputUsdPerMillion: 15.0, cachedInputUsdPerMillion: 0.25 },
     ],
@@ -584,7 +586,9 @@ const mock = () => {
     quotaOverview: {
       totalAccounts: 0,
       availableAccounts: 0,
+      inactiveAccounts: 0,
       pausedAccounts: 0,
+      quotaLimitedAccounts: 0,
       coolingAccounts: 0,
       abnormalAccounts: 0,
       fiveHourRemainingPercent: 86,
@@ -816,6 +820,9 @@ const mock = () => {
           codexServiceState.desktopCapsule.active = Boolean(codexServiceState.running && args.enabled);
           codexServiceState.desktopCapsule.injected = codexServiceState.desktopCapsule.active;
           return structuredClone(codexServiceState);
+        case "codex_service_set_restart_on_takeover":
+          codexServiceState.collection.restartCodexOnTakeover = args.enabled;
+          return null;
         case "codex_service_append_members": {
           const added = [];
           const skipped = [];
@@ -2203,8 +2210,18 @@ try {
 
     await ev(`document.querySelector('[data-testid="api-card-activate-btn"]').click()`);
     await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '切换到 API 服务'`);
+    const launchSwitch = "document.querySelector('.api-launch-switch-row [role=switch]')";
+    assert.equal(await ev(`${launchSwitch}.getAttribute('aria-checked')`), "true");
+    await ev(`${launchSwitch}.click()`);
+    await waitFor(`${launchSwitch}?.getAttribute('aria-checked') === 'false' && !${launchSwitch}.disabled`);
+    assert.ok(await ev("__fixture.calls.some(([c, a]) => c === 'codex_service_set_restart_on_takeover' && a.enabled === false)"));
+    await clickText('[role="dialog"] button', "取消");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await ev(`document.querySelector('[data-testid="api-card-activate-btn"]').click()`);
+    await waitFor(`${launchSwitch}?.getAttribute('aria-checked') === 'false'`);
     await clickText('[role="dialog"] button', "启用并切换到 API 服务");
     await waitFor('!document.querySelector("[role=dialog]")');
+    assert.ok(await ev("__fixture.calls.some(([c, a]) => c === 'codex_service_apply_codex_takeover' && !('restartCodex' in a))"));
     await waitFor(`document.querySelector('[data-testid="api-service-current-tag"]')?.innerText.trim() === '当前'`);
     await waitFor(`document.querySelector('[data-testid="api-service-status-tag"]')?.innerText.trim() === '运行中'`);
     // 停用服务恢复初始态以便后续 Codex 服务页测试继续验证“启动服务”
@@ -2218,6 +2235,11 @@ try {
     await assertMemberBadgeIcon('[data-testid="cs-overview-plan-badge"]');
     await clickText(".cs-hero button", "启动服务");
     await waitFor(`document.querySelector('.cs-hero')?.innerText.includes('运行中')`);
+    await clickText(".cs-hero button", "在线测试");
+    await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '在线接口与对话测试'`);
+    await waitFor(`document.querySelector('[role="dialog"]')?.innerText.includes('gpt-5.4')`);
+    await clickText('[role="dialog"] button', "关闭");
+    await waitFor('!document.querySelector("[role=dialog]")');
     await clickText("main button", "网络配置");
     await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '网络与端口配置'`);
     await key("Escape", "Escape");
@@ -2258,7 +2280,25 @@ try {
     await waitFor('!document.querySelector("[role=dialog]")');
 
     await clickCsTab("模型与定价");
-    await waitFor(`document.querySelector('main')?.innerText.includes('对外可用模型目录')`);
+    for (const width of [840, 1040]) {
+      await resize(width);
+      await waitFor(`(() => {
+        const toolbar = document.querySelector('.cs-model-toolbar');
+        const search = toolbar?.querySelector('.cs-model-search')?.getBoundingClientRect();
+        const buttons = toolbar?.querySelectorAll('button.vui-button');
+        if (!search?.width || buttons.length !== 4) return false;
+        const bounds = toolbar.getBoundingClientRect();
+        return [...buttons].every(button => {
+          const box = button.getBoundingClientRect();
+          return box.top === search.top && box.height === search.height &&
+            box.left >= search.right && box.right <= bounds.right + 1;
+        });
+      })()`);
+    }
+    await input('.cs-model-search input', '5.3-codex');
+    await waitFor(`document.querySelectorAll('.cs-model-card').length === 1 &&
+      document.querySelector('.cs-model-card strong')?.textContent === 'gpt-5.3-codex'`);
+    await input('.cs-model-search input', '');
     await clickText("main button", "别名与过滤");
     await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '模型别名与过滤规则'`);
     await clickText('[role="dialog"] button', "取消");

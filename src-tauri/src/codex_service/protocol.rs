@@ -1,9 +1,11 @@
 //! Codex 服务多协议转换层（OpenAI Responses / Chat Completions / Anthropic Messages / Gemini / Ollama 目录）与流式用量探针。
 
-use super::models::{CodexServiceCollection, ServiceApiKey, builtin_codex_model_ids};
+use super::model_catalog::{AccountCatalogs, account_model_ids};
+use super::models::{CodexServiceCollection, ServiceApiKey};
+use super::routing::{account_allows_model, scoped_account_ids_for_key};
 use crate::accounts::AccountProfile;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::Instant;
 use uuid::Uuid;
@@ -47,54 +49,80 @@ pub(crate) fn matches_any_pattern(patterns: &[String], model: &str) -> bool {
     patterns.iter().any(|pat| matches_model_pattern(pat, model))
 }
 
-/// 生成全局可见模型列表（已应用别名、隐藏模型、池内 API Provider 模型）。
+/// 汇总指定账号范围内的上游模型，应用账号规则、全局别名及客户端 Key 策略。
 pub(crate) fn effective_model_catalog(
     collection: &CodexServiceCollection,
     profiles: &[AccountProfile],
+    catalogs: &AccountCatalogs,
     api_key: Option<&ServiceApiKey>,
 ) -> Vec<String> {
-    let member_set: HashSet<&str> = collection.account_ids.iter().map(String::as_str).collect();
-    let mut base_models: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    effective_models(collection, profiles, catalogs, api_key)
+        .into_iter()
+        .map(|model| model.id)
+        .collect()
+}
 
-    let mut push_unique = |id: String| {
-        let trimmed = id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if seen.insert(lower) {
-            base_models.push(trimmed.to_string());
-        }
-    };
+struct CatalogModel<'a> {
+    id: String,
+    details: Option<&'a Map<String, Value>>,
+    aliased: bool,
+}
 
-    let has_oauth_member = profiles.iter().any(|p| {
-        (member_set.is_empty() || member_set.contains(p.id.as_str())) && p.api_config.is_none()
+fn effective_models<'a>(
+    collection: &CodexServiceCollection,
+    profiles: &[AccountProfile],
+    catalogs: &'a AccountCatalogs,
+    api_key: Option<&ServiceApiKey>,
+) -> Vec<CatalogModel<'a>> {
+    let member_ids = api_key.map_or(collection.account_ids.as_slice(), |key| {
+        scoped_account_ids_for_key(collection, key)
     });
-    if has_oauth_member || member_set.is_empty() {
-        for model in builtin_codex_model_ids() {
-            push_unique(model);
-        }
-    }
+    let member_set: HashSet<&str> = member_ids.iter().map(String::as_str).collect();
+    let mut base_models: Vec<CatalogModel<'a>> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+
     for profile in profiles {
-        if !member_set.is_empty() && !member_set.contains(profile.id.as_str()) {
+        if !member_set.contains(profile.id.as_str())
+            || !profile.enabled
+            || collection.paused_account_ids.contains(&profile.id)
+        {
             continue;
         }
-        if let Some(api_cfg) = &profile.api_config {
-            push_unique(api_cfg.model.clone());
+        for id in account_model_ids(profile, catalogs).iter().map(|id| id.trim()) {
+            if id.is_empty() || !account_allows_model(collection, &profile.id, id) {
+                continue;
+            }
+            let normalized = id.to_ascii_lowercase();
+            let details = catalogs
+                .get(&profile.id)
+                .and_then(|entry| entry.model_details.as_ref())
+                .and_then(|details| details.get(&normalized));
+            let index = seen.entry(normalized).or_insert_with(|| {
+                let index = base_models.len();
+                base_models.push(CatalogModel {
+                    id: id.to_owned(),
+                    details,
+                    aliased: false,
+                });
+                index
+            });
+            if base_models[*index].details.is_none() {
+                base_models[*index].details = details;
+            }
         }
     }
 
     // 应用模型别名：非 fork 别名替换原模型，fork 别名同时保留原模型与别名
-    let mut aliased: Vec<String> = Vec::new();
+    let mut aliased: Vec<CatalogModel<'a>> = Vec::new();
     let mut aliased_seen: HashSet<String> = HashSet::new();
-    let mut push_aliased = |id: String| {
-        let trimmed = id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if aliased_seen.insert(trimmed.to_ascii_lowercase()) {
-            aliased.push(trimmed.to_string());
+    let mut push_aliased = |id: &str, source: &CatalogModel<'a>| {
+        let id = id.trim();
+        if !id.is_empty() && aliased_seen.insert(id.to_ascii_lowercase()) {
+            aliased.push(CatalogModel {
+                id: id.to_owned(),
+                details: source.details,
+                aliased: id != source.id,
+            });
         }
     };
 
@@ -102,27 +130,22 @@ pub(crate) fn effective_model_catalog(
         let matching_rules: Vec<_> = collection
             .model_aliases
             .iter()
-            .filter(|rule| rule.source_model.eq_ignore_ascii_case(model))
+            .filter(|rule| rule.source_model.eq_ignore_ascii_case(&model.id))
             .collect();
         if matching_rules.is_empty() {
-            push_aliased(model.clone());
+            push_aliased(&model.id, model);
         } else {
             let keep_source = matching_rules.iter().any(|r| r.fork);
             if keep_source {
-                push_aliased(model.clone());
+                push_aliased(&model.id, model);
             }
             for rule in matching_rules {
-                push_aliased(rule.alias.clone());
+                push_aliased(&rule.alias, model);
             }
         }
     }
-    // 独立声明的别名也保证暴露出来（例如为 Claude Code 映射 claude-sonnet-4-5 => gpt-5.4）
-    for rule in &collection.model_aliases {
-        push_aliased(rule.alias.clone());
-    }
-
     // 全局隐藏模型过滤
-    aliased.retain(|model| !matches_any_pattern(&collection.excluded_models, model));
+    aliased.retain(|model| !matches_any_pattern(&collection.excluded_models, &model.id));
 
     // API Key 级过滤与前缀
     if let Some(key) = api_key {
@@ -132,23 +155,68 @@ pub(crate) fn effective_model_catalog(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         aliased.retain(|model| {
-            if !key.allowed_models.is_empty() && !matches_any_pattern(&key.allowed_models, model) {
+            if !key.allowed_models.is_empty() && !matches_any_pattern(&key.allowed_models, &model.id) {
                 return false;
             }
-            if matches_any_pattern(&key.excluded_models, model) {
+            if matches_any_pattern(&key.excluded_models, &model.id) {
                 return false;
             }
             true
         });
         if let Some(prefix) = prefix {
-            aliased = aliased
-                .into_iter()
-                .map(|model| format!("{prefix}{model}"))
-                .collect();
+            for model in &mut aliased {
+                model.id.insert_str(0, prefix);
+            }
         }
     }
 
     aliased
+}
+
+/// 保留上游的模型能力描述，并使用客户端请求时应发送的模型 ID。
+pub(super) fn build_codex_model_catalog(
+    collection: &CodexServiceCollection,
+    profiles: &[AccountProfile],
+    catalogs: &AccountCatalogs,
+    key: &ServiceApiKey,
+) -> Value {
+    let models: Vec<_> = effective_models(collection, profiles, catalogs, Some(key))
+        .into_iter()
+        .map(|model| {
+            let mut entry = model.details.cloned().unwrap_or_default();
+            // Codex 会拒绝含有不完整条目的整个目录，因此补齐客户端必填字段。
+            for (field, default) in [
+                ("shell_type", json!("unified_exec")),
+                ("supported_reasoning_levels", json!([])),
+                ("priority", json!(i32::MAX)),
+                ("support_verbosity", json!(false)),
+                ("truncation_policy", json!({ "mode": "tokens", "limit": 10_000 })),
+                ("experimental_supported_tools", json!([])),
+                ("input_modalities", json!(["text"])),
+            ] {
+                if entry.get(field).is_none_or(Value::is_null) {
+                    entry.insert(field.to_owned(), default);
+                }
+            }
+            if entry.get("base_instructions").and_then(Value::as_str).is_none()
+                && entry
+                    .get("model_messages")
+                    .and_then(|messages| messages.get("instructions_template"))
+                    .and_then(Value::as_str)
+                    .is_none()
+            {
+                entry.insert("base_instructions".into(), json!(""));
+            }
+            if model.aliased || entry.get("display_name").and_then(Value::as_str).is_none() {
+                entry.insert("display_name".into(), json!(&model.id));
+            }
+            entry.insert("slug".into(), json!(model.id));
+            entry.insert("visibility".into(), json!("list"));
+            entry.insert("supported_in_api".into(), json!(true));
+            entry
+        })
+        .collect();
+    json!({ "models": models })
 }
 
 /// 解析客户端请求中的模型：校验 Key 前缀/白名单/黑名单 -> 解析别名 -> 返回 (规范请求模型, 上游源模型)。

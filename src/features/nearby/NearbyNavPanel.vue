@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ArrowRightLeft, Copy, History, Plus, Settings2, Users } from "@lucide/vue";
 import { computed } from "vue";
+import { VuiSkeleton } from "vueui";
 import type { NearbyMember } from "../../types/nearby";
 import { memberDeviceIcon, memberRoleLabel, type NearbySection } from "./format";
 
@@ -13,6 +14,8 @@ const props = defineProps<{
   activeTransferCount: number;
   endpoint: string;
   desktop: boolean;
+  initializing: boolean;
+  settingsUnavailable: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -22,7 +25,6 @@ const emit = defineEmits<{
 }>();
 
 const onlineRatio = computed(() => {
-  if (props.status === "connecting") return "连接中";
   if (props.status !== "online") return "";
   const online = props.members.filter((item) => item.isOnline).length;
   return `${online}/${props.members.length}`;
@@ -30,18 +32,19 @@ const onlineRatio = computed(() => {
 </script>
 
 <template>
-  <div class="nb-nav">
+  <div class="nb-nav" :inert="initializing || settingsUnavailable" :aria-busy="initializing">
     <button
       type="button"
       class="nb-nav-item nb-nav-item--primary"
       :class="{ 'is-active': section === 'chat' }"
       :aria-current="section === 'chat' ? 'page' : undefined"
-      :title="`共享群组 · ${onlineLabel}`"
+      :title="status === 'online' ? `共享群组 · ${onlineLabel}` : '共享群组'"
       @click="emit('select', 'chat')"
     >
       <Users :size="16" class="nb-nav-item__icon" aria-hidden="true" />
       <span class="nb-nav-item__label">共享群组</span>
-      <span v-if="unread > 0 && section !== 'chat'" class="nb-badge">
+      <VuiSkeleton v-if="initializing" :width="24" :height="9" active round aria-hidden="true" />
+      <span v-else-if="unread > 0 && section !== 'chat'" class="nb-badge">
         {{ unread > 99 ? "99+" : unread }}
       </span>
       <span v-else-if="onlineRatio" class="nb-nav-item__meta">
@@ -51,7 +54,19 @@ const onlineRatio = computed(() => {
     </button>
 
     <section class="nb-nav__members" aria-label="群成员列表">
-      <template v-if="members.length">
+      <template v-if="initializing">
+        <div class="nb-nav__label" aria-hidden="true">成员</div>
+        <div class="nb-nav__member-scroll" aria-hidden="true">
+          <div v-for="row in 3" :key="row" class="nb-member-row nb-member-row--skeleton">
+            <VuiSkeleton :width="22" circle active />
+            <div class="nb-member-row__text">
+              <VuiSkeleton :width="row === 2 ? 54 : 74" :height="10" active round />
+              <VuiSkeleton :width="38" :height="8" active round />
+            </div>
+          </div>
+        </div>
+      </template>
+      <template v-else-if="members.length">
         <div class="nb-nav__label">
           <span>成员</span>
           <span>{{ members.length }}</span>
@@ -79,7 +94,9 @@ const onlineRatio = computed(() => {
           </button>
         </div>
       </template>
-      <p v-else class="nb-nav__hint">加入群组后，设备会显示在这里。</p>
+      <p v-else-if="!settingsUnavailable" class="nb-nav__hint">
+        {{ endpoint ? "暂无群成员" : "加入群组后，设备会显示在这里。" }}
+      </p>
     </section>
 
     <footer class="nb-nav__foot">
@@ -143,8 +160,11 @@ const onlineRatio = computed(() => {
         </div>
       </nav>
 
+      <div v-if="initializing" class="nb-endpoint-row nb-endpoint-row--skeleton" aria-hidden="true">
+        <VuiSkeleton :width="86" :height="9" active round />
+      </div>
       <button
-        v-if="endpoint"
+        v-else-if="endpoint && !settingsUnavailable"
         type="button"
         class="nb-endpoint-row"
         :title="`点击复制电脑地址：${endpoint}`"

@@ -712,7 +712,12 @@ fn handle_http_request(app: AppHandle, mut request: Request) {
         };
         let store = load_store(&app).ok();
         let profiles = store.as_ref().map(|s| s.profiles.as_slice()).unwrap_or(&[]);
-        let models = effective_model_catalog(&collection, profiles, matched_key);
+        let models = effective_model_catalog(
+            &collection,
+            profiles,
+            &super::model_catalog::read(&app),
+            matched_key,
+        );
         let payload = match path.as_str() {
             "/v1beta/models" => build_gemini_models_json(&models),
             "/api/tags" => build_ollama_tags_json(&models),
@@ -1450,7 +1455,7 @@ fn upstream_client_cache() -> &'static Mutex<UpstreamClientCache> {
     UPSTREAM_CLIENT_CACHE.get_or_init(|| Mutex::new(UpstreamClientCache::default()))
 }
 
-fn resolve_proxy_url(
+pub(super) fn resolve_proxy_url(
     collection: &CodexServiceCollection,
     global_proxy: &ProxySettings,
 ) -> Option<String> {
@@ -2542,8 +2547,17 @@ fn handle_proxy_request(
         }
         skip_next_retry_sleep = false;
 
-        let current_store = load_store(&app).unwrap_or_else(|_| store.clone());
-        let selected = match select_upstream_account(
+        let mut current_store = load_store(&app).unwrap_or_else(|_| store.clone());
+        if !is_image {
+            super::model_catalog::retain_accounts_advertising_model(
+                collection,
+                api_key,
+                &mut current_store.profiles,
+                &super::model_catalog::read(&app),
+                &upstream_model,
+            );
+        }
+        let (selected, conn_guard) = match reserve_upstream_account(
             collection,
             api_key,
             &current_store.profiles,
@@ -2613,7 +2627,6 @@ fn handle_proxy_request(
         )
         .map_err(|e| fail(500, "client_error", e))?;
 
-        let conn_guard = acquire_connection(&selected.id, is_image);
         let mut auth_json = match decrypt_secret(&selected.encrypted_auth_json, &master_key)
             .and_then(|bytes| String::from_utf8(bytes).map_err(display_err))
         {
@@ -3376,11 +3389,6 @@ fn send_to_upstream(
     }
 
     // 分支 B：ChatGPT Codex OAuth 账号（完整透传粘性路由与会话缓存头）
-    let access_token = auth
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "OAuth 账号缺少 access_token".to_string())?;
-
     let effective_speed = collection
         .account_speeds
         .get(&profile.id)
@@ -3405,30 +3413,42 @@ fn send_to_upstream(
         CHATGPT_CODEX_RESPONSES_URL
     };
 
-    let mut req = apply_header_pairs(client.post(url), &outbound_headers)
-        .bearer_auth(access_token)
+    let req = apply_header_pairs(client.post(url), &outbound_headers)
         .header("content-type", "application/json")
         .header("accept", accept);
 
-    let chatgpt_account_id = profile
-        .summary
-        .account_id
-        .as_deref()
-        .or_else(|| auth.pointer("/tokens/account_id").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(account_id) = chatgpt_account_id {
-        req = req.header("chatgpt-account-id", account_id);
-    }
-
     let body_bytes =
         serde_json::to_vec(&responses_body).map_err(|e| format!("序列化上游请求体失败：{e}"))?;
-    let resp = req
+    let resp = authenticate_codex_oauth_request(req, profile, &auth)?
         .body(body_bytes)
         .send()
         .map_err(|e| format!("请求 ChatGPT Codex 上游失败：{}", format_error_chain(&e)))?;
 
     Ok((resp, "codex_oauth_responses".to_string(), upstream_model.to_string()))
+}
+
+/// 为官方 Codex 请求附加 OAuth 凭据与账号标识。
+pub(super) fn authenticate_codex_oauth_request(
+    request: reqwest::blocking::RequestBuilder,
+    profile: &AccountProfile,
+    auth: &Value,
+) -> Result<reqwest::blocking::RequestBuilder, String> {
+    let access_token = auth
+        .pointer("/tokens/access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "OAuth 账号缺少 access_token".to_string())?;
+    let request = request.bearer_auth(access_token);
+    let account_id = profile
+        .summary
+        .account_id
+        .as_deref()
+        .or_else(|| auth.pointer("/tokens/account_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    Ok(match account_id {
+        Some(id) => request.header("chatgpt-account-id", id),
+        None => request,
+    })
 }
 
 fn summarize_http_error(body: &[u8], status: u16) -> String {

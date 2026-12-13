@@ -250,25 +250,21 @@ pub(crate) fn profile_auth_is_expired_or_invalid(
     let id_token_expired = summary
         .id_token_exp
         .is_some_and(|exp| exp <= now.timestamp());
-    let relogin_required = usage.last_token_refresh_status.as_deref() == Some("relogin_required");
-    let invalid_refresh_error = usage
-        .last_token_refresh_error
-        .as_deref()
-        .is_some_and(token_error_is_invalid);
-    let invalid_probe_error = usage
-        .last_error
-        .as_deref()
-        .is_some_and(token_error_is_invalid);
-    let unauthorized_probe = matches!(
-        usage.last_probe_status.as_deref(),
-        Some("401") | Some("403") | Some("unauthorized") | Some("forbidden")
-    );
-
     subscription_expired
         || access_token_expired
         || id_token_expired
-        || relogin_required
-        || invalid_refresh_error
-        || invalid_probe_error
-        || unauthorized_probe
+        || usage_has_credential_failure(usage)
+}
+
+/// 判断探测是否确认了鉴权失败。
+pub(crate) fn is_unauthorized_probe_status(status: Option<&str>) -> bool {
+    matches!(status, Some("401" | "403" | "unauthorized" | "forbidden"))
+}
+
+/// 判断持久化探测和令牌刷新记录中是否有明确的鉴权失败。
+pub(crate) fn usage_has_credential_failure(usage: &UsageStats) -> bool {
+    usage.last_token_refresh_status.as_deref() == Some("relogin_required")
+        || usage.last_token_refresh_error.as_deref().is_some_and(token_error_is_invalid)
+        || usage.last_error.as_deref().is_some_and(token_error_is_invalid)
+        || is_unauthorized_probe_status(usage.last_probe_status.as_deref())
 }

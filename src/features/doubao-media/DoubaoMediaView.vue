@@ -153,6 +153,7 @@ function handleMoreMenu(action: string): void {
 }
 
 let unlisten: UnlistenFn | null = null;
+let removeVisibilityListener: (() => void) | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
 let disposed = false;
 
@@ -173,8 +174,15 @@ onMounted(async () => {
     // 非桌面预览环境静默跳过
   }
   if (disposed) return;
+  const handleVisibility = () => {
+    if (!disposed && !document.hidden && !busy.value) {
+      void store.reload(true);
+    }
+  };
+  document.addEventListener("visibilitychange", handleVisibility);
+  removeVisibilityListener = () => document.removeEventListener("visibilitychange", handleVisibility);
   timer = setInterval(() => {
-    if (!disposed && !busy.value) {
+    if (!disposed && !document.hidden && !busy.value) {
       void store.reload(true);
     }
   }, 5000);
@@ -182,6 +190,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true;
+  removeVisibilityListener?.();
+  removeVisibilityListener = null;
   unlisten?.();
   unlisten = null;
   if (timer) {

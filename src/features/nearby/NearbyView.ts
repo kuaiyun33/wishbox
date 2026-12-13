@@ -3,6 +3,7 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   ChevronRight,
+  CircleAlert,
   Copy,
   Eye,
   Folder,
@@ -45,6 +46,7 @@ import {
   VuiPopover,
   VuiProgress,
   VuiSelect,
+  VuiSkeleton,
   VuiSwitch,
   VuiTag,
 } from "vueui";
@@ -146,6 +148,7 @@ export default defineComponent({
     ArrowDownLeft,
     ArrowUpRight,
     ChevronRight,
+    CircleAlert,
     Copy,
     Eye,
     Folder,
@@ -188,6 +191,7 @@ export default defineComponent({
     VuiPopover,
     VuiProgress,
     VuiSelect,
+    VuiSkeleton,
     VuiSwitch,
     VuiTag,
   },
@@ -1034,7 +1038,7 @@ export default defineComponent({
     }
 
     function globalKey(event: KeyboardEvent) {
-      if (showJoin.value || confirmation.value || preview.value || (!event.metaKey && !event.ctrlKey)) return;
+      if (store.initializing || store.settingsError || showJoin.value || confirmation.value || preview.value || (!event.metaKey && !event.ctrlKey)) return;
       const key = event.key.toLowerCase();
       if (key === "f") {
         event.preventDefault();

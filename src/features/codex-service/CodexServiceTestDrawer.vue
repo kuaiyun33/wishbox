@@ -32,32 +32,28 @@ const protocolOptions = [
   { value: "anthropic_messages", label: "Anthropic Messages (/v1/messages)" },
 ];
 
-const modelOptions = computed(() => {
-  const ids = store.state?.modelIds ?? ["gpt-5.4"];
-  return ids.map((id) => ({ value: id, label: id }));
-});
+const modelIds = computed(() => store.state?.modelIdsByKey[draft.apiKeyId] ?? []);
+const modelOptions = computed(() => modelIds.value.map((id) => ({ value: id, label: id })));
 
 const keyOptions = computed(() =>
-  (store.state?.collection.apiKeys ?? []).map((k) => ({
+  (store.state?.collection.apiKeys ?? []).filter((key) => key.enabled).map((k) => ({
     value: k.id,
-    label: `${k.label}${k.enabled ? "" : "（已禁用）"}`,
+    label: k.label,
   })),
 );
 
-watch(visible, (open) => {
+watch([visible, keyOptions, modelIds], ([open, keys, models]) => {
   if (!open) return;
-  const models = store.state?.modelIds ?? [];
-  if (models.length && !models.includes(draft.model)) {
-    draft.model = models[0];
+  if (!keys.some((key) => key.value === draft.apiKeyId)) {
+    const key = keys[0]?.value ?? "";
+    draft.apiKeyId = key;
+    models = store.state?.modelIdsByKey[key] ?? [];
   }
-  const keys = store.state?.collection.apiKeys ?? [];
-  if (keys.length && !keys.some((k) => k.id === draft.apiKeyId)) {
-    draft.apiKeyId = keys[0].id;
-  }
+  if (!models.includes(draft.model)) draft.model = models[0] ?? "";
 });
 
 async function runTest(): Promise<void> {
-  if (testing.value) return;
+  if (testing.value || !modelIds.value.includes(draft.model)) return;
   testing.value = true;
   result.value = null;
   try {
@@ -101,7 +97,7 @@ async function runTest(): Promise<void> {
         </FormItem>
         <div class="cs-form-grid-two">
           <FormItem label="测试模型">
-            <Select v-model:value="draft.model" :options="modelOptions" searchable />
+            <Select v-model:value="draft.model" :options="modelOptions" placeholder="当前 Key 暂无模型" searchable />
           </FormItem>
           <FormItem label="客户端 API Key">
             <Select v-model:value="draft.apiKeyId" :options="keyOptions" />
@@ -134,7 +130,7 @@ async function runTest(): Promise<void> {
     </div>
 
     <template #footer>
-      <Button type="primary" icon-before="v-play" :loading="testing" @click="runTest">
+      <Button type="primary" icon-before="v-play" :loading="testing" :disabled="!modelIds.includes(draft.model)" @click="runTest">
         发送测试请求
       </Button>
       <Button @click="visible = false">关闭</Button>

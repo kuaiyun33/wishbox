@@ -19,8 +19,11 @@ import { useAccountsStore } from "../../stores/accounts";
 import { useCodexServiceStore } from "../../stores/codexService";
 import type { AccountProfileView } from "../../types/accounts";
 import type { AccountHealthState, AccountSpeedTier, AccountUsageStat } from "../../types/codexService";
-import { isProfileAbnormal, planBadgeColor } from "../accounts/profile-format";
-import { formatCooldownRemaining } from "../accounts/api-service-quota-pool";
+import { planBadgeColor } from "../accounts/profile-format";
+import {
+  formatCooldownRemaining,
+  summarizeApiServicePoolHealth,
+} from "../accounts/api-service-quota-pool";
 import MemberIcon from "../../components/MemberIcon.vue";
 import CodexServiceRoutingDrawer from "./CodexServiceRoutingDrawer.vue";
 import {
@@ -30,7 +33,6 @@ import {
   formatUsd,
   parseLinesList,
   ROUTING_STRATEGY_OPTIONS,
-  schedulerReasonLabel,
   SPEED_TIER_OPTIONS,
 } from "./format";
 
@@ -76,24 +78,24 @@ const dailyAccountStatsMap = computed(() => {
 });
 
 const memberProfiles = computed(() => {
-  const ids = col.value?.accountIds ?? [];
+  const ids = new Set(col.value?.accountIds ?? []);
   const profileMap = new Map(allProfiles.value.map((p) => [p.id, p]));
-  return ids.map((id) => profileMap.get(id)).filter((p): p is AccountProfileView => Boolean(p));
+  return [...ids].map((id) => profileMap.get(id)).filter((p): p is AccountProfileView => Boolean(p));
+});
+
+const memberIssues = computed(() => {
+  const summary = summarizeApiServicePoolHealth(
+    memberProfiles.value,
+    col.value?.accountIds ?? [],
+    serviceStore.state?.accountHealth,
+    col.value?.pausedAccountIds,
+  );
+  return new Map(summary.issues.map((issue) => [issue.accountId, issue]));
 });
 
 const activeStrategyMeta = computed(() =>
   ROUTING_STRATEGY_OPTIONS.find((item) => item.value === (col.value?.routingStrategy ?? "auto")),
 );
-
-function isCoolingReason(reason: string | null | undefined): boolean {
-  return (
-    reason === "cooling" ||
-    reason === "account_cooling" ||
-    reason === "quota_exhausted" ||
-    reason === "hourly_quota_floor" ||
-    reason === "weekly_quota_floor"
-  );
-}
 
 function hasRecoverableCooldown(health: AccountHealthState | undefined): boolean {
   if (!health || health.paused) return false;
@@ -104,28 +106,18 @@ function hasRecoverableCooldown(health: AccountHealthState | undefined): boolean
   );
 }
 
-function isMemberAbnormal(profile: AccountProfileView): boolean {
-  if (isProfileAbnormal(profile)) return true;
-  const health = healthMap.value.get(profile.id);
-  if (health && !health.paused && !health.available && !isCoolingReason(health.schedulerReason)) {
-    return true;
-  }
-  return false;
-}
-
-function memberStatusColor(health: AccountHealthState | undefined): "green" | "orange" | "red" {
-  if (!health || health.available) return "green";
-  if (health.paused || isCoolingReason(health.schedulerReason)) return "orange";
-  return "red";
+function memberStatusColor(accountId: string): "green" | "orange" | "red" {
+  const kind = memberIssues.value.get(accountId)?.kind;
+  if (!kind) return "green";
+  return kind === "auth" || kind === "unavailable" ? "red" : "orange";
 }
 
 function memberCooldownHint(health: AccountHealthState | undefined): string {
-  if (!health || health.paused || health.available || health.cooldownRemainingMs <= 0) return "";
-  const label =
-    health.schedulerReason === "cooling" || health.schedulerReason === "account_cooling"
-      ? "冷却剩余"
-      : "预计重置";
-  return `${label} ${formatCooldownRemaining(health.cooldownRemainingMs)}`;
+  if (!health) return "";
+  const issue = memberIssues.value.get(health.accountId);
+  if (!issue || issue.cooldownRemainingMs <= 0) return "";
+  const label = issue.kind === "quota" ? "预计重置" : "冷却剩余";
+  return `${label} ${formatCooldownRemaining(issue.cooldownRemainingMs)}`;
 }
 
 const recoverableMemberCount = computed(() =>
@@ -311,7 +303,7 @@ async function saveMemberPolicy(): Promise<void> {
           class="cs-member-card"
           :class="{
             'is-highlight': serviceStore.focusAccountId === profile.id,
-            'is-abnormal': isMemberAbnormal(profile),
+            'is-abnormal': memberStatusColor(profile.id) === 'red',
           }"
         >
           <div class="cs-member-card__head">
@@ -322,14 +314,8 @@ async function saveMemberPolicy(): Promise<void> {
               </small>
             </div>
             <div class="cs-panel__actions">
-              <Tag size="small" :color="memberStatusColor(healthMap.get(profile.id))">
-                {{
-                  healthMap.get(profile.id)?.paused
-                    ? "已暂停"
-                    : healthMap.get(profile.id)?.available
-                      ? "可用"
-                      : schedulerReasonLabel(healthMap.get(profile.id)?.schedulerReason)
-                }}
+              <Tag size="small" :color="memberStatusColor(profile.id)">
+                {{ memberIssues.get(profile.id)?.kindLabel ?? "可用" }}
               </Tag>
               <Tag size="small" :color="profile.apiConfig ? 'cyan' : planBadgeColor(profile)" data-testid="cs-member-plan-badge">
                 <template v-if="!profile.apiConfig" #icon><MemberIcon /></template>

@@ -265,6 +265,15 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   color: var(--app-text);
 }
 
+.nb-member-row--skeleton {
+  height: 38px;
+  cursor: default;
+}
+
+.nb-member-row--skeleton .nb-member-row__text {
+  gap: 4px;
+}
+
 .nb-member-row__icon {
   flex: none;
   color: var(--app-muted);
@@ -366,6 +375,10 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   color: var(--app-text);
 }
 
+.nb-endpoint-row--skeleton {
+  cursor: default;
+}
+
 .nb-endpoint-row span {
   flex: 1;
   min-width: 0;
@@ -441,6 +454,21 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.nb-topbar__loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-inline-start: 4px;
+  color: var(--app-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.nb-skeleton-actions {
+  gap: 13px;
+  padding-inline: 6px;
 }
 
 .nb-status-link {
@@ -533,6 +561,51 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   background: var(--app-surface);
   overflow-anchor: none;
   overscroll-behavior: contain;
+}
+
+.nb-skeleton-timeline {
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  gap: 17px;
+  overflow: hidden;
+}
+
+.nb-skeleton-time {
+  align-self: center;
+}
+
+.nb-skeleton-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.nb-skeleton-message--outgoing {
+  flex-direction: row-reverse;
+}
+
+.nb-skeleton-message__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(52%, 224px);
+}
+
+.nb-skeleton-message--outgoing .nb-skeleton-message__body {
+  align-items: flex-end;
+  width: min(40%, 168px);
+}
+
+.nb-skeleton-bubble {
+  border-radius: 10px;
+}
+
+.nb-skeleton-input {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding-inline: 2px;
 }
 
 .nearby-message-list {
@@ -782,6 +855,21 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   font-size: 12.5px;
   line-height: 1.6;
   color: var(--app-muted);
+}
+
+.nb-settings-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nb-shell .vui-skeleton--active,
+  .nb-topbar__loading .nb-spin {
+    animation: none;
+  }
 }
 
 /* ── 一体化输入区 ── */

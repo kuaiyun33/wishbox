@@ -158,7 +158,7 @@ test("按套餐聚合额度池：按等级排序并累加同窗口剩余百分�
 
   const summary = summarizeApiServiceQuotaPool(
     [plusA, plusB, proA, apiSource],
-    ["plus-a", "plus-b", "plus-a", "pro-a", "api-a"],
+    ["plus-a", "plus-b", "plus-a", "pro-a", "api-a", "missing-id"],
   );
 
   assert.equal(summary.totalMembers, 4);
@@ -177,7 +177,7 @@ test("按套餐聚合额度池：按等级排序并累加同窗口剩余百分�
   assert.equal(formatQuotaPoolPercent(plusPlan.windows[1].totalPercent), "122%");
 });
 
-test("健康状态统计能区分可用、冷却、鉴权失败、额度受限、暂停与缺失", () => {
+test("健康统计跳过残留成员，并分别计算额度受限、冷却和真实账号异常", () => {
   const okAcc = makeProfile({ id: "ok", alias: "正常号" });
   const coolAcc = makeProfile({ id: "cool", alias: "冷却号" });
   const authAcc = makeProfile({
@@ -191,6 +191,7 @@ test("健康状态统计能区分可用、冷却、鉴权失败、额度受限�
   });
   const quotaAcc = makeProfile({ id: "quota", alias: "额度号" });
   const pausedAcc = makeProfile({ id: "paused", alias: "暂停号" });
+  const disabledAcc = makeProfile({ id: "disabled", alias: "禁用号", enabled: false });
 
   const healthList: AccountHealthState[] = [
     makeHealth({ accountId: "ok", available: true }),
@@ -200,7 +201,8 @@ test("健康状态统计能区分可用、冷却、鉴权失败、额度受限�
       cooldownRemainingMs: 90_000,
       schedulerReason: "cooling",
       consecutiveFailures: 2,
-      lastFailureMessage: "HTTP 502",
+      lastFailureStatus: 429,
+      lastFailureMessage: "短期限流",
     }),
     makeHealth({
       accountId: "auth",
@@ -222,19 +224,18 @@ test("健康状态统计能区分可用、冷却、鉴权失败、额度受限�
   ];
 
   const summary = summarizeApiServicePoolHealth(
-    [okAcc, coolAcc, authAcc, quotaAcc, pausedAcc],
-    ["ok", "cool", "auth", "quota", "paused", "missing-id"],
+    [okAcc, coolAcc, authAcc, quotaAcc, pausedAcc, disabledAcc],
+    ["ok", "cool", "auth", "quota", "paused", "disabled", "missing-id", "ok"],
     healthList,
     ["paused"],
   );
 
   assert.equal(summary.total, 6);
   assert.equal(summary.available, 1);
-  // 对齐 cockpit-tools：额度受限/耗尽等待重置归入冷却，不再误计入异常
-  assert.equal(summary.cooldown, 2);
+  assert.equal(summary.cooldown, 1);
   assert.equal(summary.paused, 1);
-  assert.equal(summary.abnormal, 2);
-  assert.equal(summary.missing, 1);
+  assert.equal(summary.abnormal, 1);
+  assert.equal(summary.inactive, 1);
   assert.equal(summary.authError, 1);
   assert.equal(summary.quotaLimited, 1);
   assert.equal(summary.hasIssue, true);
@@ -249,7 +250,7 @@ test("健康状态统计能区分可用、冷却、鉴权失败、额度受限�
 
   const quotaIssue = summary.issues.find((item) => item.accountId === "quota");
   assert.equal(quotaIssue?.kind, "quota");
-  assert.equal(quotaIssue?.kindLabel, "额度冷却");
+  assert.equal(quotaIssue?.kindLabel, "额度受限");
   assert.equal(quotaIssue?.recoverable, false);
 });
 
@@ -307,10 +308,25 @@ test("冷却到期按实时时钟自动解除，且历史 lastFailureStatus 不�
 
   assert.equal(summary.total, 5);
   assert.equal(summary.available, 4);
-  assert.equal(summary.cooldown, 1);
+  assert.equal(summary.cooldown, 0);
   assert.equal(summary.quotaLimited, 1);
   assert.equal(summary.abnormal, 0);
+  assert.equal(summary.issues[0]?.kindLabel, "额度耗尽");
   assert.match(summary.issues[0]?.detailText ?? "", /3 天 2 小时/);
+
+  const quotaSummary = summarizeApiServiceQuotaPool(
+    [expiredQuota, activeQuota],
+    ["exp-quota", "act-quota", "missing-id"],
+    healthList,
+    [],
+    now,
+  );
+  assert.equal(quotaSummary.totalMembers, 2);
+  assert.equal(quotaSummary.visiblePlans[0].availableCount, 1);
+  assert.deepEqual(quotaSummary.visiblePlans[0].members.map((item) => item.issue), [
+    null,
+    { kind: "quota", kindLabel: "额度耗尽" },
+  ]);
 });
 
 test("CLI 启动命令正确执行单引号转义并包含目录与环境变量", () => {

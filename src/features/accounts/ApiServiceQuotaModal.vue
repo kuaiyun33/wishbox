@@ -9,6 +9,7 @@ import {
 } from "vueui";
 import MemberIcon from "../../components/MemberIcon.vue";
 import {
+  apiServiceIssueTagColor,
   formatQuotaPoolPercent,
   type ApiServiceQuotaPoolSummary,
 } from "./api-service-quota-pool";
@@ -79,8 +80,9 @@ defineProps<{
                   </small>
                 </div>
                 <div class="api-quota-member-row__right">
-                  <Tag v-if="member.paused" size="small" color="orange">已暂停</Tag>
-                  <Tag v-else-if="!member.available" size="small" color="red">异常</Tag>
+                  <Tag v-if="member.issue" size="small" :color="apiServiceIssueTagColor(member.issue.kind)">
+                    {{ member.issue.kindLabel }}
+                  </Tag>
                   <span v-for="win in member.windows" :key="win.key" class="api-quota-member-pill">
                     {{ win.label }} {{ formatQuotaPoolPercent(win.percent) }}
                   </span>

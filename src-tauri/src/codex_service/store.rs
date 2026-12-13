@@ -108,6 +108,7 @@ fn default_collection() -> CodexServiceCollection {
         account_ids: Vec::new(),
         paused_account_ids: Vec::new(),
         desktop_capsule_enabled: true,
+        restart_codex_on_takeover: true,
         log_retention_days: 30,
         created_at: now,
         updated_at: now,

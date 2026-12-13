@@ -13,13 +13,17 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
+  CdpSession,
   DoubaoBridge,
   DEFAULT_APP_EXE,
   DEFAULT_CDP_PORT,
   MAC_CHROME_UA,
   FileLock,
   isCdpAlive,
+  isDoubaoChatUrl,
   isDoubaoProcessRunning,
+  listTargets,
+  openWebSocket,
   imageKey,
   downloadImage,
   videoKey,
@@ -59,6 +63,50 @@ import { handleVerificationFailure } from './nightwatch/integrate.mjs'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 export const WORKSPACE_ROOT = getDataDir()
 const SESSION_LEDGER_CAP = 200
+const STATUS_PROBE_TIMEOUT_MS = 4000
+const DOUBAO_AUTH_COOKIE_NAMES = new Set([
+  'sessionid',
+  'sessionid_ss',
+  'sid_tt',
+  'sid_guard',
+  'uid_tt',
+  'uid_tt_ss',
+  'passport_auth_status',
+  'passport_auth_status_ss',
+  'sso_uid_tt',
+  'sso_uid_tt_ss',
+])
+
+function isBlankTargetUrl(url = '') {
+  const s = String(url || '').trim().toLowerCase()
+  return !s || s === 'about:blank'
+}
+
+function isDoubaoAuthCookie(cookie) {
+  if (!cookie || !cookie.value || !DOUBAO_AUTH_COOKIE_NAMES.has(cookie.name)) return false
+  const domain = String(cookie.domain || '').trim().toLowerCase().replace(/^\./, '')
+  return domain === 'doubao.com' || domain.endsWith('.doubao.com') || domain === 'bytedance.com' || domain.endsWith('.bytedance.com')
+}
+
+async function probeSleepingCookies(wsUrl) {
+  const ws = await openWebSocket(wsUrl, STATUS_PROBE_TIMEOUT_MS)
+  const sess = new CdpSession(ws, { webSocketDebuggerUrl: wsUrl })
+  try {
+    const res = await sess.send('Storage.getCookies', {}, STATUS_PROBE_TIMEOUT_MS)
+    if (!Array.isArray(res?.cookies)) throw new Error('休眠工位 Cookie 读取失败：返回值结构异常')
+    return res.cookies.some(isDoubaoAuthCookie)
+  } finally {
+    sess.close()
+  }
+}
+
+function removeTempFileQuietly(filePath, keepPath = '') {
+  if (!filePath) return
+  try {
+    if (keepPath && path.resolve(filePath) === path.resolve(keepPath)) return
+    fs.rmSync(filePath, { force: true })
+  } catch { /* ignore cleanup failure */ }
+}
 
 function getSessionLedgerFile() {
   return path.join(getDataDir(), 'doubao_sessions.json')
@@ -452,21 +500,210 @@ async function clearEditorWithHotkey(session) {
   return true
 }
 
-/** 切到新版豆包的「对话」模式（避免停留在「工作/本地电脑」模式）。 */
-export async function ensureDialogMode(session) {
-  const tabCoord = await session.evaluate(`(() => {
-    const maxTabTop = Math.max(320, Math.round(window.innerHeight * 0.48));
-    const btns = [...document.querySelectorAll('button,[role="button"]')].filter(b => b.getBoundingClientRect().width > 0);
-    const hasWork = btns.some(b => (b.innerText || b.textContent || '').trim() === '工作' && b.getBoundingClientRect().top < maxTabTop);
-    const dialog = btns.find(b => (b.innerText || b.textContent || '').trim() === '对话' && b.getBoundingClientRect().top < maxTabTop);
-    if (!hasWork || !dialog) return null;
-    const r = dialog.getBoundingClientRect();
-    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+/** 切回豆包普通「对话」模式（同时兼容新版左上角「豆包工作」工作台退出入口、切换弹层与旧版顶部「工作/对话」Tab）。 */
+export async function ensureDialogMode(session, { allowResetToHome = true } = {}) {
+  const readModeState = async () => await session.evaluate(`(() => {
+    const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim()
+    const compact = (s) => clean(s).replace(/\\s+/g, '')
+    const isVis = (el) => {
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    }
+    const chip = document.querySelector('[data-testid="workspace-switch-chip"]')
+    const chipVis = isVis(chip)
+    const chipText = chipVis ? compact(chip.innerText || chip.textContent) : ''
+    const inChipWorkspace = Boolean(chipText && chipText !== '豆包' && /工作|agent|团队|空间/i.test(chipText))
+    const exitWb = [...document.querySelectorAll('button,[role="button"]')].find((el) => {
+      if (!isVis(el)) return false
+      const aria = clean(el.getAttribute('aria-label'))
+      const title = clean(el.getAttribute('title'))
+      const txt = clean(el.innerText || el.textContent)
+      return /退出(?:当前)?工作台/.test(aria) || /退出(?:当前)?工作台/.test(title) || /^退出(?:当前)?工作台$/.test(txt)
+    }) || null
+    const hasGenAgent = [...document.querySelectorAll('[data-testid="general-agent-skill-button"],[data-testid="general-agent-plugin-button"],[data-testid="chat_input_action_mode"]')]
+      .some(isVis)
+    const maxTabTop = Math.max(320, Math.round(window.innerHeight * 0.48))
+    const btns = [...document.querySelectorAll('button,[role="button"]')].filter(isVis)
+    const hasNormalSkillEntry = btns.some((b) => {
+      if (b.getBoundingClientRect().top < maxTabTop * 0.6) return false
+      const t = clean(b.innerText || b.textContent)
+      const tid = b.getAttribute('data-testid') || ''
+      return tid === 'skill_bar_button_17' || /^(?:图片生成|图像生成|视频生成|更多技能)$/.test(t) || /Seedream|Seedance|保留背景|透明背景/.test(t)
+    })
+    const hasWork = btns.some((b) => clean(b.innerText || b.textContent) === '工作' && b.getBoundingClientRect().top < maxTabTop)
+    const dialog = hasWork
+      ? (btns.find((b) => clean(b.innerText || b.textContent) === '对话' && b.getBoundingClientRect().top < maxTabTop) || null)
+      : null
+    const coord = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    }
+    return {
+      url: String(location.href || ''),
+      chipVis,
+      chipText,
+      inChipWorkspace,
+      exitWbCoord: coord(exitWb),
+      chipCoord: chipVis ? coord(chip) : null,
+      hasGenAgent,
+      hasNormalSkillEntry,
+      dialogCoord: coord(dialog),
+    }
   })()`).catch(() => null)
-  if (tabCoord) {
-    await clickAt(session, tabCoord.x, tabCoord.y)
-    await sleep(900)
+
+  const isInWorkMode = (st) => {
+    if (!st) return false
+    if (st.inChipWorkspace || st.exitWbCoord) return true
+    if (st.hasNormalSkillEntry) return false
+    if (st.dialogCoord) return true
+    const isOnThread = Boolean(st.url && /\/chat\/(?:local_)?\d+/.test(st.url))
+    return Boolean(st.hasGenAgent && (!st.chipVis || (allowResetToHome && isOnThread)))
   }
+
+  const fireElClick = async (finderBody) => await session.evaluate(`(() => {
+    const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim()
+    const compact = (s) => clean(s).replace(/\\s+/g, '')
+    const isVis = (el) => {
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    }
+    const fire = (target) => {
+      if (!target) return null
+      const r = target.getBoundingClientRect()
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2
+      const o = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }
+      try { target.dispatchEvent(new PointerEvent('pointerdown', o)) } catch {}
+      try { target.dispatchEvent(new MouseEvent('mousedown', o)) } catch {}
+      try { target.dispatchEvent(new PointerEvent('pointerup', o)) } catch {}
+      try { target.dispatchEvent(new MouseEvent('mouseup', o)) } catch {}
+      try { target.dispatchEvent(new MouseEvent('click', { ...o, detail: 1 })) } catch {}
+      try { target.click?.() } catch {}
+      return { x: Math.round(cx), y: Math.round(cy), text: clean(target.innerText || target.textContent || target.getAttribute('aria-label')) }
+    }
+    ${finderBody}
+  })()`).catch(() => null)
+
+  const waitUntil = async (pred, timeoutMs = 2800) => {
+    const end = Date.now() + timeoutMs
+    let cur = await readModeState()
+    while (Date.now() < end && !pred(cur)) {
+      await sleep(300)
+      cur = await readModeState()
+    }
+    return cur
+  }
+
+  let st = await readModeState()
+  if (!isInWorkMode(st)) return true
+  let legacyDialogClicked = false
+
+  for (let round = 0; round < 3 && isInWorkMode(st); round++) {
+    // 1) 旧版顶部并排「工作 / 对话」Tab（无其他工作台特征时最多点一次，避免静态常驻 Tab 空转 3 轮）
+    if (st.dialogCoord && (!legacyDialogClicked || st.inChipWorkspace || st.exitWbCoord || st.hasGenAgent)) {
+      legacyDialogClicked = true
+      await clickAt(session, st.dialogCoord.x, st.dialogCoord.y)
+      st = await waitUntil((s) => !isInWorkMode(s), 1200)
+      if (!isInWorkMode(st)) return true
+      if (st.inChipWorkspace || st.exitWbCoord || st.hasGenAgent || !st.hasNormalSkillEntry) {
+        await fireElClick(`
+          const maxTabTop = Math.max(320, Math.round(window.innerHeight * 0.48))
+          const el = [...document.querySelectorAll('button,[role="button"]')].find((b) => isVis(b) && clean(b.innerText || b.textContent) === '对话' && b.getBoundingClientRect().top < maxTabTop)
+          return fire(el)
+        `)
+        st = await waitUntil((s) => !isInWorkMode(s), 1200)
+        if (!isInWorkMode(st)) return true
+      }
+      if (!st.inChipWorkspace && !st.exitWbCoord && !st.hasGenAgent) return true
+    }
+
+    // 2) 新版左侧栏折叠时先展开，以露出「退出当前工作台」与「workspace-switch-chip」
+    if ((st.hasGenAgent || st.inChipWorkspace) && !st.exitWbCoord && !st.chipVis) {
+      const opened = await fireElClick(`
+        const el = [...document.querySelectorAll('[data-testid="siderbar_open_btn"],[data-testid="sidebar_open_btn"],button,[role="button"]')].find((b) => {
+          if (!isVis(b)) return false
+          const tid = b.getAttribute('data-testid') || ''
+          const aria = clean(b.getAttribute('aria-label'))
+          return tid === 'siderbar_open_btn' || tid === 'sidebar_open_btn' || /展开侧栏|打开侧栏|显示侧栏/.test(aria)
+        })
+        return fire(el)
+      `)
+      if (opened) {
+        await sleep(450)
+        st = await readModeState()
+      }
+    }
+
+    // 3) 新版一键「退出当前工作台」按钮
+    if (st.exitWbCoord) {
+      await fireElClick(`
+        const el = [...document.querySelectorAll('button,[role="button"]')].find((b) => {
+          if (!isVis(b)) return false
+          const aria = clean(b.getAttribute('aria-label'))
+          const title = clean(b.getAttribute('title'))
+          const txt = clean(b.innerText || b.textContent)
+          return /退出(?:当前)?工作台/.test(aria) || /退出(?:当前)?工作台/.test(title) || /^退出(?:当前)?工作台$/.test(txt)
+        })
+        return fire(el)
+      `)
+      st = await waitUntil((s) => s && !s.inChipWorkspace && !s.exitWbCoord, 2000)
+      if (st?.exitWbCoord) {
+        await clickAt(session, st.exitWbCoord.x, st.exitWbCoord.y)
+        st = await waitUntil((s) => s && !s.inChipWorkspace && !s.exitWbCoord, 2000)
+      }
+    }
+
+    // 4) 兜底：通过左上角 [data-testid="workspace-switch-chip"] 切换菜单切回「豆包 / 日常对话」
+    if (st && (st.inChipWorkspace || (st.hasGenAgent && !st.exitWbCoord)) && st.chipCoord) {
+      await fireElClick(`return fire(document.querySelector('[data-testid="workspace-switch-chip"]'))`)
+      await sleep(450)
+      let picked = await fireElClick(`
+        const chip = document.querySelector('[data-testid="workspace-switch-chip"]')
+        const cands = [...document.querySelectorAll('[role="menuitem"],[role="option"],button,[role="button"],div,span')].filter((el) => {
+          if (!isVis(el) || (chip && (chip === el || chip.contains(el)))) return false
+          const t = compact(el.innerText || el.textContent)
+          return /^(?:退出(?:当前)?工作台|日常对话|普通对话|对话模式|返回豆包|豆包)$/.test(t)
+        })
+        cands.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)
+        const raw = cands[0]
+        return fire(raw?.closest?.('[role="menuitem"],[role="option"],button,[role="button"]') || raw)
+      `)
+      if (!picked) {
+        await clickAt(session, st.chipCoord.x, st.chipCoord.y)
+        await sleep(450)
+        picked = await fireElClick(`
+          const chip = document.querySelector('[data-testid="workspace-switch-chip"]')
+          const cands = [...document.querySelectorAll('[role="menuitem"],[role="option"],button,[role="button"],div,span')].filter((el) => {
+            if (!isVis(el) || (chip && (chip === el || chip.contains(el)))) return false
+            const t = compact(el.innerText || el.textContent)
+            return /^(?:退出(?:当前)?工作台|日常对话|普通对话|对话模式|返回豆包|豆包)$/.test(t)
+          })
+          cands.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length)
+          const raw = cands[0]
+          return fire(raw?.closest?.('[role="menuitem"],[role="option"],button,[role="button"]') || raw)
+        `)
+      }
+      if (picked) {
+        st = await waitUntil((s) => s && !s.inChipWorkspace && !s.exitWbCoord, 2800)
+      } else {
+        await pressEsc(session)
+        await sleep(250)
+      }
+    }
+
+    // 5) 若工作台本身已退出，但当前 URL 仍停留在 Agent 历史会话导致工具栏还是云电脑/插件，回到 /chat/ 新对话页
+    const isOnThread = Boolean(st?.url && /\/chat\/(?:local_)?\d+/.test(st.url))
+    if (allowResetToHome && isOnThread && st && !st.inChipWorkspace && !st.exitWbCoord && st.hasGenAgent && !st.hasNormalSkillEntry) {
+      await session.send('Page.navigate', { url: 'https://www.doubao.com/chat/' }).catch(async () => {
+        await session.evaluate(`location.href = 'https://www.doubao.com/chat/'`).catch(() => {})
+      })
+      await sleep(1000)
+      st = await waitUntil((s) => !isInWorkMode(s) || s?.hasNormalSkillEntry, 3500)
+    }
+  }
+  return !isInWorkMode(st)
 }
 
 /** 退出当前已激活的底部技能胶囊（如「图片生成」「视频生成」或「音乐生成」）。 */
@@ -751,9 +988,9 @@ print(json.dumps(out, ensure_ascii=True))
 }
 
 /** 确保开启「图片生成」技能（默认 Seedream 5.5），等待 SPA 渲染、动态适配侧栏折叠与窗口高度，并闭环校验比例与透明背景状态。 */
-export async function ensureSeedreamSettings(session, { ratio = '1:1', transparent = false, waitToolbarMs = 8000 } = {}) {
+export async function ensureSeedreamSettings(session, { ratio = '1:1', transparent = false, waitToolbarMs = 8000, allowResetToHome = true } = {}) {
   await dismissBlockingModals(session)
-  await ensureDialogMode(session)
+  await ensureDialogMode(session, { allowResetToHome })
 
   const readToolbar = async () => await session.evaluate(`(() => {
     const composer = document.querySelector('div.tiptap.ProseMirror, [contenteditable="true"]')?.getBoundingClientRect()
@@ -820,12 +1057,34 @@ export async function ensureSeedreamSettings(session, { ratio = '1:1', transpare
         await dispatchPointerClickAt(session, imgBtn.x, imgBtn.y, imgBtn.text, true)
       }
     } else {
-      const moreBtn = tb.find((b) => b.text === '更多技能' || b.text === '技能')
+      const moreBtn = tb.find((b) => b.text === '更多技能' || b.text === '技能' || b.text === '更多')
       if (moreBtn) {
         await clickAt(session, moreBtn.x, moreBtn.y)
-        await sleep(500)
-        const opt = (await findPopOption('图片生成')) || (await findPopOption('图像生成'))
-        if (opt) await clickAt(session, opt.x, opt.y)
+        await sleep(450)
+        let optLabel = '图片生成'
+        let opt = await findPopOption('图片生成')
+        if (!opt) {
+          opt = await findPopOption('图像生成')
+          if (opt) optLabel = '图像生成'
+        }
+        if (!opt) {
+          await dispatchPointerClickAt(session, moreBtn.x, moreBtn.y, moreBtn.text, true)
+          await sleep(500)
+          opt = await findPopOption('图片生成')
+          if (opt) {
+            optLabel = '图片生成'
+          } else {
+            opt = await findPopOption('图像生成')
+            if (opt) optLabel = '图像生成'
+          }
+        }
+        if (opt) {
+          await clickAt(session, opt.x, opt.y)
+          await sleep(250)
+          if (!isSeedreamBar(await readToolbar())) {
+            await dispatchPointerClickAt(session, opt.x, opt.y, optLabel, false)
+          }
+        }
       }
     }
 
@@ -1532,57 +1791,66 @@ export function finalizeAudioWithFfmpeg(srcMedia, dstAudio, { lufs = -14, trimSe
   return postprocessAudioCrossPlatform(srcMedia, dstAudio, { lufs, trimSec })
 }
 
+/** 只读探测工位 CDP 连接及当前页面状态，保留页面状态未知的情况。 */
 export async function getDoubaoStatus(portOrAccount = DEFAULT_CDP_PORT) {
   const isObj = portOrAccount && typeof portOrAccount === 'object'
   const account = isObj ? portOrAccount : (findAccountByPort(portOrAccount) || null)
   const port = Number(isObj ? (portOrAccount.cdpPort ?? portOrAccount.port) : portOrAccount) || DEFAULT_CDP_PORT
   const accountId = account?.id || (isObj ? (portOrAccount.id || '') : '')
   const accountLabel = account?.label || (isObj ? (portOrAccount.label || '') : '')
-  const profileDir = account ? getAccountProfileDir(account) : undefined
-  const sessionFile = getAccountSessionFile(accountId || DEFAULT_ACCOUNT_ID)
-  const browserExe = resolveBrowserExe() || DEFAULT_APP_EXE
-  const alive = await isCdpAlive(port)
-  if (!alive) {
-    const running = await isDoubaoProcessRunning(port, profileDir)
-    return {
-      ok: false,
-      cdpAlive: false,
-      doubaoRunning: running,
-      hasVerification: false,
-      ready: false,
-      isolatedSilent: true,
-      port,
-      accountId: accountId || DEFAULT_ACCOUNT_ID,
-      accountLabel: accountLabel || '主账号 #1',
-      appExe: browserExe,
-    }
+  const cdpAlive = await isCdpAlive(port)
+  const status = {
+    ok: false,
+    cdpAlive,
+    loggedIn: null,
+    hasVerification: null,
+    ready: false,
+    isolatedSilent: true,
+    port,
+    accountId: accountId || DEFAULT_ACCOUNT_ID,
+    accountLabel: accountLabel || '主账号 #1',
+    appExe: resolveBrowserExe() || DEFAULT_APP_EXE,
   }
-  const bridge = new DoubaoBridge({ port, appExe: browserExe, autoLaunch: false, sessionFile, profileDir })
+  if (!cdpAlive) {
+    const profileDir = account ? getAccountProfileDir(account) : undefined
+    const running = await isDoubaoProcessRunning(port, profileDir)
+    return { ...status, doubaoRunning: running }
+  }
   try {
-    await bridge.connect()
-    const loggedIn = await bridge.isLoggedIn()
-    // 健康检查只读页面，不能派发验证操作，也不能把“任务已启动”当成“验证通过”。
-    // 读取失败向上传递，让调用方返回不可用，禁止默认为没有弹窗。
-    const hasVerification = await bridge.detectVerificationChallenge()
-    const accountHint = loggedIn === true ? await bridge.getAccountHint().catch(() => '') : ''
-    const href = await bridge.session.evaluate('location.href').catch(() => '')
-    return {
-      ok: true,
-      cdpAlive: true,
-      loggedIn,
-      hasVerification,
-      accountHint,
-      // 此字段仅表示当前页面就绪；账号是否可分配由账号池的暂停状态和 healthyNow 决定。
-      ready: Boolean(loggedIn === true && !hasVerification),
-      isolatedSilent: true,
-      href,
-      port,
-      accountId: accountId || DEFAULT_ACCOUNT_ID,
-      accountLabel: accountLabel || '主账号 #1',
-      appExe: browserExe,
+    const targets = await listTargets(port, { signal: AbortSignal.timeout(STATUS_PROBE_TIMEOUT_MS) })
+    if (!Array.isArray(targets)) throw new Error('CDP 页面列表读取失败：返回值结构异常')
+    const chatTargets = targets.filter((t) => t?.webSocketDebuggerUrl && isDoubaoChatUrl(t.url))
+    const chatTarget = chatTargets.find((t) => t.type === 'page') || chatTargets[0]
+    if (chatTarget) {
+      const { loggedIn, hasVerification, accountHint, href } =
+        await DoubaoBridge.probePageSnapshot(chatTarget, STATUS_PROBE_TIMEOUT_MS)
+      return {
+        ...status,
+        ok: true,
+        loggedIn,
+        hasVerification,
+        accountHint,
+        href,
+        ready: loggedIn === true && !hasVerification,
+      }
     }
-  } finally {
-    bridge.close()
+    const blankTarget = targets.find((t) => t?.type === 'page' && t.webSocketDebuggerUrl && isBlankTargetUrl(t.url))
+    if (blankTarget) {
+      // 休眠待命页只读取 Cookie Store，保持 WebContent 休眠。
+      const loggedIn = await probeSleepingCookies(blankTarget.webSocketDebuggerUrl)
+      return {
+        ...status,
+        ok: true,
+        loggedIn,
+        accountHint: account?.accountHint || '',
+        ready: loggedIn,
+        sleeping: true,
+        href: 'about:blank',
+      }
+    }
+    return { ...status, error: 'CDP 在线，等待豆包聊天页可读' }
+  } catch (error) {
+    return { ...status, error: String(error?.message || error) }
   }
 }
 
@@ -1595,7 +1863,7 @@ export async function getAllDoubaoStatuses({ pendingById = null } = {}) {
         ok: false,
         cdpAlive: false,
         loggedIn: null,
-        hasVerification: false,
+        hasVerification: null,
         ready: false,
         port: acc.cdpPort,
         accountId: acc.id,
@@ -1612,11 +1880,11 @@ export async function getAllDoubaoStatuses({ pendingById = null } = {}) {
   for (const st of rawStatuses) {
     liveById.set(st.accountId, st)
     // 非忙碌账号根据只读探活自动自愈 offline/login_required；若检测到人机验证弹窗，即使当前账号忙碌也立即落盘暂停标记，避免继续派发新任务
-    if (st.cdpAlive && (!st.pending || st.hasVerification === true)) {
+    if (st.cdpAlive && typeof st.hasVerification === 'boolean' && (!st.pending || st.hasVerification)) {
       syncAccountLiveProbe(st.accountId, {
         cdpAlive: st.cdpAlive,
         loggedIn: st.pending ? null : st.loggedIn,
-        hasVerification: Boolean(st.hasVerification),
+        hasVerification: st.hasVerification,
         accountHint: st.pending ? '' : (st.accountHint || ''),
       })
     }
@@ -1652,7 +1920,7 @@ export async function getAllDoubaoStatuses({ pendingById = null } = {}) {
     rawStatuses.find((s) => s.ready && pool.accounts.find((a) => a.id === s.accountId)?.enabled) ||
     rawStatuses.find((s) => s.accountId === DEFAULT_ACCOUNT_ID) ||
     rawStatuses[0] ||
-    { ok: false, cdpAlive: false, loggedIn: null, hasVerification: false, ready: false, port: DEFAULT_CDP_PORT }
+    { ok: false, cdpAlive: false, loggedIn: null, hasVerification: null, ready: false, port: DEFAULT_CDP_PORT }
 
   return {
     accounts: rawStatuses,
@@ -1696,7 +1964,7 @@ export async function refreshDoubaoAccountPool({ id = '', pendingById = null, on
       ok: false,
       cdpAlive: false,
       loggedIn: null,
-      hasVerification: false,
+      hasVerification: null,
       ready: false,
       port: acc.cdpPort,
       accountId: acc.id,
@@ -1704,7 +1972,7 @@ export async function refreshDoubaoAccountPool({ id = '', pendingById = null, on
       error: String(e?.message || e),
     }))
     liveById.set(acc.id, { ...st, pending: 0 })
-    if (acc.enabled && st.cdpAlive) {
+    if (acc.enabled && st.cdpAlive && typeof st.hasVerification === 'boolean') {
       syncAccountLiveProbe(acc.id, {
         cdpAlive: st.cdpAlive,
         loggedIn: st.loggedIn,
@@ -1998,7 +2266,7 @@ async function generateOneImage(bridge, {
     await sleep(600)
   }
 
-  let toolbar = await ensureSeedreamSettings(bridge.session, { ratio: effectiveRatio, transparent: wantTransparent })
+  let toolbar = await ensureSeedreamSettings(bridge.session, { ratio: effectiveRatio, transparent: wantTransparent, allowResetToHome: !isContinuing })
   const bgMismatch = () =>
     (wantTransparent && !toolbar.some((t) => t.includes('透明背景'))) ||
     (!wantTransparent && toolbar.some((t) => t.includes('透明背景')))
@@ -2010,7 +2278,7 @@ async function generateOneImage(bridge, {
     }
     await sleep(1200)
     await dismissBlockingModals(bridge.session)
-    toolbar = await ensureSeedreamSettings(bridge.session, { ratio: effectiveRatio, transparent: wantTransparent, waitToolbarMs: 10000 })
+    toolbar = await ensureSeedreamSettings(bridge.session, { ratio: effectiveRatio, transparent: wantTransparent, waitToolbarMs: 10000, allowResetToHome: !isContinuing })
   }
   if (wantTransparent && !toolbar.some((t) => t.includes('透明背景'))) {
     throw createDoubaoStructuredError(`未能成功开启豆包「透明背景」开关，当前工具栏: ${JSON.stringify(toolbar)}（非账号故障，未触发冷却）`, {
@@ -2216,10 +2484,17 @@ async function generateOneImage(bridge, {
   const tmpDir = path.join(getDataDir(), 'doubao_raw')
   fs.mkdirSync(tmpDir, { recursive: true })
   const rawFile = path.join(tmpDir, `raw_${Date.now()}.png`)
-  const dl = await downloadImage(urls[urls.length - 1], rawFile)
-
   const absOut = path.resolve(WORKSPACE_ROOT, outPath)
-  const fin = finalizeImageForUrhoX(dl.file, absOut, size, writeXml)
+  let downloadedFile = ''
+  let fin
+  try {
+    const dl = await downloadImage(urls[urls.length - 1], rawFile)
+    downloadedFile = dl?.file || ''
+    fin = finalizeImageForUrhoX(dl.file, absOut, size, writeXml)
+  } finally {
+    removeTempFileQuietly(downloadedFile, absOut)
+    removeTempFileQuietly(rawFile, absOut)
+  }
 
   const ledger = finalConvId ? upsertSessionLedger({
     conversationId: finalConvId,
@@ -4332,9 +4607,16 @@ export async function continueDoubaoConversation({
           const tmpDir = path.join(getDataDir(), 'doubao_raw')
           fs.mkdirSync(tmpDir, { recursive: true })
           const rawFile = path.join(tmpDir, `raw_cont_${Date.now()}.png`)
-          const dl = await downloadImage(urls[urls.length - 1], rawFile)
           const absOut = path.resolve(WORKSPACE_ROOT, out)
-          savedImage = finalizeImageForUrhoX(dl.file, absOut, size, writeXml)
+          let downloadedFile = ''
+          try {
+            const dl = await downloadImage(urls[urls.length - 1], rawFile)
+            downloadedFile = dl?.file || ''
+            savedImage = finalizeImageForUrhoX(dl.file, absOut, size, writeXml)
+          } finally {
+            removeTempFileQuietly(downloadedFile, absOut)
+            removeTempFileQuietly(rawFile, absOut)
+          }
         } catch { /* optional */ }
       }
 
@@ -4695,6 +4977,8 @@ export async function runDoubaoMusic({
     sessionFile: getAccountSessionFile(account.id),
     profileDir: getAccountProfileDir(account),
   })
+  let onMsg = null
+  let networkEnabled = false
   try {
     await bridge.connect()
     if ((await bridge.isLoggedIn()) === false) {
@@ -4710,6 +4994,7 @@ export async function runDoubaoMusic({
     }
 
     await bridge.session.send('Network.enable').catch(() => {})
+    networkEnabled = true
     const candidateUrls = new Map() // url -> { kind, mime, size }
     const reqMeta = new Map()
 
@@ -4723,7 +5008,7 @@ export async function runDoubaoMusic({
       return false
     }
 
-    const onMsg = (ev) => {
+    onMsg = (ev) => {
       try {
         const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : '')
         if (msg.method === 'Network.responseReceived') {
@@ -4861,11 +5146,15 @@ export async function runDoubaoMusic({
     if (buf.length < 4096) throw new Error(`下载的音频体积过小 (${buf.length} bytes)，疑似非有效音频流`)
 
     const tmpRaw = path.join(getDataDir(), 'doubao_raw', `music_${Date.now()}.bin`)
-    fs.mkdirSync(path.dirname(tmpRaw), { recursive: true })
-    fs.writeFileSync(tmpRaw, buf)
-
     const absOut = path.resolve(getDataDir(), out)
-    const meta = finalizeAudioWithFfmpeg(tmpRaw, absOut, { lufs, trimSec })
+    let meta
+    try {
+      fs.mkdirSync(path.dirname(tmpRaw), { recursive: true })
+      fs.writeFileSync(tmpRaw, buf)
+      meta = finalizeAudioWithFfmpeg(tmpRaw, absOut, { lufs, trimSec })
+    } finally {
+      removeTempFileQuietly(tmpRaw, absOut)
+    }
     const finalFile = meta.file || absOut
     return {
       ok: true,
@@ -4883,6 +5172,12 @@ export async function runDoubaoMusic({
       seconds: Number(((Date.now() - t0) / 1000).toFixed(1)),
     }
   } finally {
+    if (onMsg && bridge.session?.ws) {
+      try { bridge.session.ws.removeEventListener('message', onMsg) } catch {}
+    }
+    if (networkEnabled && bridge.session) {
+      await bridge.session.send('Network.disable').catch(() => {})
+    }
     bridge.close()
     lock.release()
   }

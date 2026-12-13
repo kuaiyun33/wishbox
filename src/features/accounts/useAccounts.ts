@@ -311,16 +311,25 @@ export function useAccounts() {
   let unlisten: UnlistenFn | undefined;
   let unlistenService: UnlistenFn | undefined;
   let clock: ReturnType<typeof setInterval> | undefined;
+  let removeVisibilityListener: (() => void) | undefined;
   let polling = false;
+  const pollNow = async () => {
+    now.value = Date.now();
+    if (document.hidden || busy.value || polling || disposed) return;
+    polling = true;
+    try {
+      await Promise.all([accounts.reload(), codexService.reload(true)]);
+    } catch { /* 原版的三秒本地读回失败时，保留界面并在下一轮重试 */ }
+    finally { polling = false; }
+  };
   onMounted(async () => {
-    clock = setInterval(async () => {
-      now.value = Date.now();
-      if (busy.value || polling || disposed) return;
-      polling = true;
-      try {
-        await Promise.all([accounts.reload(), codexService.reload(true)]);
-      } catch { /* 原版的三秒本地读回失败时，保留界面并在下一轮重试 */ }
-      finally { polling = false; }
+    const handleVisibility = () => {
+      if (!document.hidden && !disposed) void pollNow();
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    removeVisibilityListener = () => document.removeEventListener("visibilitychange", handleVisibility);
+    clock = setInterval(() => {
+      if (!document.hidden) void pollNow();
     }, 3000);
     // refresh() 内部已通过 reload() 并发调用 accounts.reload() 与 codexService.reload(true)
     await refresh();
@@ -336,7 +345,7 @@ export function useAccounts() {
       if (disposed) offSvc(); else unlistenService = offSvc;
     } catch { /* 静默跳过 */ }
   });
-  onScopeDispose(() => { disposed = true; unlisten?.(); unlistenService?.(); clearInterval(clock); });
+  onScopeDispose(() => { disposed = true; removeVisibilityListener?.(); unlisten?.(); unlistenService?.(); clearInterval(clock); });
 
   return { store, scan, now, busy, loaded, error, search, expiry, status, page, pageSize, addVisible, editProfile, detailProfile, apiDetailProfile, addingApiProfileId, reauthProfile,
     settingsVisible, configVisible, transferVisible, eventsVisible, currentId, apiServiceRunning, apiServiceAttached, isInApiPool, isApiPaused, addToApiPool, snapshotProfileVersions, appendImportedToApiPool, openApiDetail, openProfileDetail,

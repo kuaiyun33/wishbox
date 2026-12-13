@@ -15,7 +15,7 @@ pub(crate) mod notice;
 mod snaptrans_file;
 mod sound;
 mod speech;
-mod store;
+pub(crate) mod store;
 mod tray;
 
 use std::path::PathBuf;

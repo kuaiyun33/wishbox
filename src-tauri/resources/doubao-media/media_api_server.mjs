@@ -34,6 +34,7 @@ import {
 } from './doubao_media.mjs'
 import {
   loadAccountPool,
+  getAccountLockFile,
   getAccountPoolPublicState,
   addDoubaoAccount,
   updateDoubaoAccount,
@@ -129,8 +130,265 @@ function getAccountQueue(accountId = 'default') {
   }
   return q
 }
+/** 按账号记录最近业务活跃时间与回收前累计任务数，用于空闲自动休眠及按任务数/内存水位回收 WebContent 进程。 */
+const accountIdleState = new Map()
+const IDLE_SLEEP_MS = 60 * 1000
+const IDLE_RECYCLE_MS = 120 * 1000
+const BATCH_RECYCLE_TASK_THRESHOLD = 8
+const BATCH_RECYCLE_IDLE_MS = 5 * 1000
+const MEMORY_RECYCLE_BYTES = 900 * 1024 * 1024
+const MEMORY_RECYCLE_IDLE_MS = 5 * 1000
+const IDLE_SWEEP_INTERVAL_MS = 30 * 1000
+const POST_TASK_SWEEP_DELAY_MS = 6 * 1000
+const DISK_MAINT_INTERVAL_MS = 6 * 60 * 60 * 1000
+const MAX_LOG_BYTES = 5 * 1024 * 1024
+const KEEP_LOG_TAIL_BYTES = 1 * 1024 * 1024
+const ORPHAN_RAW_MAX_AGE_MS = 30 * 60 * 1000
+const API_OUT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+const API_OUT_KEEP_MIN = 50
+const NIGHTWATCH_KEEP_DIRS = 20
+
+let postTaskSweepTimer = null
+function schedulePostTaskIdleSweep() {
+  if (postTaskSweepTimer) clearTimeout(postTaskSweepTimer)
+  postTaskSweepTimer = setTimeout(() => {
+    postTaskSweepTimer = null
+    void runIdleWorkerMaintenance()
+  }, POST_TASK_SWEEP_DELAY_MS)
+  postTaskSweepTimer.unref()
+}
+
 function runInAccountQueue(accountId, fn) {
-  return getAccountQueue(accountId).run(fn)
+  const key = String(accountId || 'default')
+  const queue = getAccountQueue(key)
+  return queue.run(async () => {
+    try {
+      return await fn()
+    } finally {
+      const prev = accountIdleState.get(key) || { lastActivityAt: 0, tasksSinceRecycle: 0, slept: false, recycled: false }
+      accountIdleState.set(key, {
+        lastActivityAt: Date.now(),
+        tasksSinceRecycle: prev.tasksSinceRecycle + 1,
+        slept: false,
+        recycled: false,
+      })
+      if (queue.pending <= 1) {
+        schedulePostTaskIdleSweep()
+      }
+    }
+  })
+}
+
+function isExternalLockActive(accountId) {
+  try {
+    const lockPath = getAccountLockFile(accountId)
+    if (!fs.existsSync(lockPath)) return false
+    const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'))
+    const pid = Number(raw?.pid || 0)
+    if (!pid || pid === process.pid) return false
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function fetchLocalJson(url, timeoutMs = 2500) {
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, { signal: ac.signal })
+    if (!res.ok) return null
+    return await res.json()
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+let idleSweepRunning = false
+async function runIdleWorkerMaintenance() {
+  if (idleSweepRunning) return
+  idleSweepRunning = true
+  try {
+    const pool = loadAccountPool()
+    const now = Date.now()
+    for (const acc of pool.accounts) {
+      if (!acc?.enabled || !acc.cdpPort) continue
+      if (acc.status === 'needs_verify' || acc.status === 'login_required') continue
+      const key = String(acc.id || 'default')
+      const queue = getAccountQueue(key)
+      if (queue.pending > 0 || isExternalLockActive(key)) continue
+
+      let st = accountIdleState.get(key)
+      if (st?.recycled && (now - (st.lastCheckAt || st.lastActivityAt || 0)) < 5 * 60 * 1000) continue
+
+      // 单次本地控制面查询即可同时确认内置浏览器身份、可见性、当前 URL 与真实物理内存占用
+      const ctl = await fetchLocalJson(`http://127.0.0.1:${acc.cdpPort}/wishbox/control?action=status`, 1500)
+      const session = ctl?.ok ? ctl.session : null
+      if (!session || session.visible === true) continue
+
+      const url = String(session.url || '').trim().toLowerCase()
+      const isBlank = !url || url === 'about:blank'
+      const memoryBytes = Number(ctl.memoryBytes || 0)
+
+      if (st?.recycled) {
+        if (isBlank) {
+          accountIdleState.set(key, { ...st, lastCheckAt: now })
+          continue
+        }
+        st = { lastActivityAt: now, tasksSinceRecycle: 0, slept: false, recycled: false, lastCheckAt: now }
+        accountIdleState.set(key, st)
+        continue
+      }
+
+      if (!st) {
+        if (isBlank) continue
+        // 网关重启后接管到仍停留在活跃页的工位，从首次巡检开始计算空闲时间
+        st = { lastActivityAt: now, tasksSinceRecycle: 0, slept: false, recycled: false }
+        accountIdleState.set(key, st)
+        continue
+      }
+
+      const idleMs = now - st.lastActivityAt
+      let action = ''
+      let reason = ''
+      if (!isBlank && memoryBytes >= MEMORY_RECYCLE_BYTES && idleMs >= MEMORY_RECYCLE_IDLE_MS) {
+        action = 'recycle'
+        reason = 'memory'
+      } else if (!isBlank && st.tasksSinceRecycle >= BATCH_RECYCLE_TASK_THRESHOLD && idleMs >= BATCH_RECYCLE_IDLE_MS) {
+        action = 'recycle'
+        reason = 'batch'
+      } else if (!isBlank && idleMs >= IDLE_SLEEP_MS) {
+        action = 'sleep'
+        reason = 'idle'
+      } else if (isBlank && !st.recycled && idleMs >= IDLE_RECYCLE_MS) {
+        action = 'recycle'
+        reason = 'idle'
+      }
+      if (!action) continue
+
+      await queue.run(async () => {
+        if (queue.pending > 1 || isExternalLockActive(key)) return
+        const latestAcc = loadAccountPool().accounts.find((a) => a.id === acc.id)
+        if (!latestAcc || latestAcc.status === 'needs_verify' || latestAcc.status === 'login_required') return
+        const resp = await fetchLocalJson(`http://127.0.0.1:${acc.cdpPort}/wishbox/control?action=${action}`, 6000)
+        if (resp?.ok) {
+          const cur = accountIdleState.get(key) || st
+          const memoryMB = memoryBytes > 0 ? Math.round(memoryBytes / (1024 * 1024)) : null
+          if (action === 'recycle' && resp.recycled) {
+            accountIdleState.set(key, { ...cur, tasksSinceRecycle: 0, slept: true, recycled: true })
+            invalidateHealthCache()
+            appendServerLog({ event: 'worker_idle_recycled', reason, accountId: acc.id, cdpPort: acc.cdpPort, idleSec: Math.round(idleMs / 1000), ...(memoryMB != null ? { memoryMB } : {}) })
+          } else if (action === 'sleep' && resp.slept) {
+            accountIdleState.set(key, { ...cur, slept: true })
+            invalidateHealthCache()
+            appendServerLog({ event: 'worker_idle_slept', reason, accountId: acc.id, cdpPort: acc.cdpPort, idleSec: Math.round(idleMs / 1000), ...(memoryMB != null ? { memoryMB } : {}) })
+          }
+        }
+      })
+    }
+  } catch {
+    // 空闲回收失败不影响业务主流程
+  } finally {
+    idleSweepRunning = false
+  }
+}
+
+function trimLogFileIfOversized(filePath) {
+  try {
+    const st = fs.statSync(filePath)
+    if (!st.isFile() || st.size <= MAX_LOG_BYTES) return
+    const fd = fs.openSync(filePath, 'r')
+    try {
+      const start = Math.max(0, st.size - KEEP_LOG_TAIL_BYTES)
+      const len = st.size - start
+      const buf = Buffer.alloc(len)
+      fs.readSync(fd, buf, 0, len, start)
+      const firstNl = buf.indexOf(0x0a)
+      const trimmed = firstNl >= 0 && firstNl + 1 < buf.length ? buf.subarray(firstNl + 1) : buf
+      fs.writeFileSync(filePath, trimmed)
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {}
+}
+
+function runDiskMaintenance() {
+  const now = Date.now()
+  let removedRaw = 0
+  let removedApiOut = 0
+  let removedNightwatch = 0
+
+  // 1) 清理超过 30 分钟的孤儿临时下载文件（正常情况下生成结束后已立即删除）
+  try {
+    const rawDir = path.join(DATA_DIR, 'doubao_raw')
+    if (fs.existsSync(rawDir)) {
+      for (const entry of fs.readdirSync(rawDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue
+        const full = path.join(rawDir, entry.name)
+        try {
+          const st = fs.statSync(full)
+          if (now - st.mtimeMs >= ORPHAN_RAW_MAX_AGE_MS) {
+            fs.rmSync(full, { force: true })
+            removedRaw++
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  // 2) 默认输出目录 api_out 保留最近 50 个或 7 天内的文件（不影响调用方指定到项目目录的文件）
+  try {
+    const outDir = path.join(DATA_DIR, 'api_out')
+    if (fs.existsSync(outDir)) {
+      const mediaFiles = fs.readdirSync(outDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && !e.name.endsWith('.xml'))
+        .map((e) => {
+          const full = path.join(outDir, e.name)
+          try { return { full, mtimeMs: fs.statSync(full).mtimeMs } } catch { return null }
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      for (const item of mediaFiles.slice(API_OUT_KEEP_MIN)) {
+        if (now - item.mtimeMs < API_OUT_MAX_AGE_MS) continue
+        try {
+          fs.rmSync(item.full, { force: true })
+          fs.rmSync(item.full.replace(/\.\w+$/, '.xml'), { force: true })
+          removedApiOut++
+        } catch {}
+      }
+    }
+  } catch {}
+
+  // 3) nightwatch 验证证据目录仅保留最近 20 次记录
+  try {
+    const nwDir = path.join(DATA_DIR, 'nightwatch')
+    if (fs.existsSync(nwDir)) {
+      const dirs = fs.readdirSync(nwDir, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => {
+          const full = path.join(nwDir, e.name)
+          try { return { full, name: e.name, mtimeMs: fs.statSync(full).mtimeMs } } catch { return null }
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name))
+      for (const dir of dirs.slice(NIGHTWATCH_KEEP_DIRS)) {
+        try {
+          fs.rmSync(dir.full, { recursive: true, force: true })
+          removedNightwatch++
+        } catch {}
+      }
+    }
+  } catch {}
+
+  trimLogFileIfOversized(LOG_FILE)
+  trimLogFileIfOversized(path.join(DATA_DIR, 'nightwatch.log'))
+
+  if (removedRaw > 0 || removedApiOut > 0 || removedNightwatch > 0) {
+    appendServerLog({ event: 'disk_maintenance', removedRaw, removedApiOut, removedNightwatch })
+  }
 }
 function getPendingByAccount() {
   const out = {}
@@ -154,9 +412,14 @@ function getTotalDoubaoPending() {
 const stats = { startedAt: new Date().toISOString(), imagesOk: 0, videosOk: 0, audioOk: 0, speechOk: 0, errors: 0 }
 const LOG_FILE = path.join(DATA_DIR, 'media_api_server.log')
 
+let serverLogWrites = 0
 function appendServerLog(obj) {
   try {
     fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true })
+    if (++serverLogWrites >= 50) {
+      serverLogWrites = 0
+      trimLogFileIfOversized(LOG_FILE)
+    }
     fs.appendFileSync(LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), ...obj }) + '\n', 'utf8')
   } catch {}
 }
@@ -234,7 +497,8 @@ function inferRatioFromSize(size = '', ratio = '') {
   return '1:1'
 }
 
-const HEALTH_CACHE_TTL_MS = 3000
+const HEALTH_CACHE_TTL_MS = 25000
+const HEALTH_CACHE_DEGRADED_TTL_MS = 5000
 let healthCacheEntry = null
 let healthInflightPromise = null
 
@@ -356,7 +620,8 @@ async function handleHealth(url, res) {
   }
 
   const forceRefresh = isTruthyQueryParam(url, 'refresh') || isTruthyQueryParam(url, 'nocache')
-  if (!forceRefresh && healthCacheEntry && (Date.now() - healthCacheEntry.at) < HEALTH_CACHE_TTL_MS) {
+  const cacheTtl = healthCacheEntry?.payload?.imageReady ? HEALTH_CACHE_TTL_MS : HEALTH_CACHE_DEGRADED_TTL_MS
+  if (!forceRefresh && healthCacheEntry && (Date.now() - healthCacheEntry.at) < cacheTtl) {
     const pendingById = getPendingByAccount()
     return sendJson(res, 200, {
       ...healthCacheEntry.payload,
@@ -463,7 +728,8 @@ async function load() {
   }
 }
 load();
-setInterval(load, 5000);
+setInterval(() => { if (!document.hidden) load(); }, 10000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
 </script>
 </body>
 </html>`
@@ -1491,4 +1757,14 @@ server.listen(PORT, HOST, () => {
   initTimer.unref()
   const loopTimer = setInterval(() => { void runScheduledQuotaChecks() }, 30000)
   loopTimer.unref()
+
+  // 定时巡检空闲内置工位（3 分钟休眠至 about:blank，6 分钟或每满 12 次任务后回收 WebContent 进程）
+  const idleTimer = setInterval(() => { void runIdleWorkerMaintenance() }, IDLE_SWEEP_INTERVAL_MS)
+  idleTimer.unref()
+
+  // 启动后延迟 15 秒及每 6 小时清理孤儿临时下载文件、过期默认产物与超大日志
+  const diskInitTimer = setTimeout(() => { runDiskMaintenance() }, 15000)
+  diskInitTimer.unref()
+  const diskLoopTimer = setInterval(() => { runDiskMaintenance() }, DISK_MAINT_INTERVAL_MS)
+  diskLoopTimer.unref()
 })

@@ -375,6 +375,9 @@ pub(crate) struct CodexServiceCollection {
     /// Codex 桌面端底栏状态胶囊开关（默认开启，API 启动时自动注入并持续更新）。
     #[serde(default = "default_true")]
     pub(crate) desktop_capsule_enabled: bool,
+    /// 切换到 API 服务时启动或重启 Codex 桌面端的偏好。
+    #[serde(default = "default_true")]
+    pub(crate) restart_codex_on_takeover: bool,
     #[serde(default = "default_log_retention_days")]
     pub(crate) log_retention_days: u32,
     #[serde(default)]
@@ -577,6 +580,8 @@ pub(crate) struct PoolQuotaOverview {
     pub(crate) available_accounts: usize,
     pub(crate) paused_accounts: usize,
     pub(crate) cooling_accounts: usize,
+    pub(crate) quota_limited_accounts: usize,
+    pub(crate) inactive_accounts: usize,
     pub(crate) abnormal_accounts: usize,
     pub(crate) five_hour_remaining_percent: Option<f64>,
     pub(crate) weekly_remaining_percent: Option<f64>,
@@ -632,6 +637,7 @@ pub(crate) struct CodexServiceState {
     pub(crate) base_url: String,
     pub(crate) lan_base_url: Option<String>,
     pub(crate) model_ids: Vec<String>,
+    pub(crate) model_ids_by_key: HashMap<String, Vec<String>>,
     pub(crate) model_pricing_presets: Vec<ModelPricing>,
     pub(crate) last_error: Option<String>,
     pub(crate) default_profile: ProfileAttachmentState,
@@ -833,53 +839,6 @@ pub(crate) fn default_model_pricing_presets() -> Vec<ModelPricing> {
     ]
 }
 
-/// 读取本机 Codex CLI 缓存的实时可见模型列表（若无缓存则返回空）。
-#[cfg(not(test))]
-fn discover_local_codex_cached_models() -> Vec<String> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let path = home.join(".codex").join("models_cache.json");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
-    };
-    let arr = val
-        .as_array()
-        .or_else(|| val.get("models").and_then(|v| v.as_array()))
-        .or_else(|| val.get("data").and_then(|v| v.as_array()));
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let visibility = item
-            .get("visibility")
-            .and_then(|v| v.as_str())
-            .unwrap_or("list");
-        if visibility.eq_ignore_ascii_case("hide") {
-            continue;
-        }
-        if let Some(slug) = item
-            .get("slug")
-            .or_else(|| item.get("id"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(slug.to_string());
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-fn discover_local_codex_cached_models() -> Vec<String> {
-    Vec::new()
-}
-
 /// Codex CLI 快速启动方案。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -889,29 +848,4 @@ pub(crate) struct CliLaunchPlan {
     pub(crate) working_dir: String,
     pub(crate) key_label: String,
     pub(crate) launched: bool,
-}
-
-/// 内置 Codex OAuth 支持的默认模型列表（优先合并本机 ~/.codex/models_cache.json 实时可见模型）。
-pub(crate) fn builtin_codex_model_ids() -> Vec<String> {
-    let mut out = discover_local_codex_cached_models();
-    let fallbacks = [
-        "gpt-5.4",
-        "gpt-5.4-mini",
-        "gpt-5.3-codex",
-        "gpt-5.2-codex",
-        "gpt-5.2",
-        "gpt-5.1-codex",
-        "gpt-5.1-codex-max",
-        "gpt-5.1-codex-mini",
-        "gpt-5-codex",
-        "gpt-5",
-        "o3",
-        "o4-mini",
-    ];
-    for id in fallbacks {
-        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(id)) {
-            out.push(id.to_string());
-        }
-    }
-    out
 }

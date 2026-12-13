@@ -1558,6 +1558,12 @@ command = "demo-server"
         assert!(usage.last_token_refresh_at.is_none());
         assert!(usage.last_token_refresh_status.is_none());
         assert!(usage.last_token_refresh_error.is_none());
+
+        usage.last_probe_status = Some("401".to_string());
+        usage.last_error = Some("HTTP 401 Unauthorized".to_string());
+        clear_stale_auth_failure(&mut usage);
+        assert!(!usage_has_credential_failure(&usage));
+        assert_eq!(usage.hourly_used, 3);
     }
 
     #[test]
@@ -1854,6 +1860,39 @@ command = "demo-server"
                 && item.used_percent == Some(8)
                 && item.remaining_percent == Some(92)
         }));
+    }
+
+    #[test]
+    fn detects_weekly_primary_and_labels_unnamed_additional_window() {
+        let mut body = serde_json::json!({
+            "rate_limit": {
+                "primary_window": { "used_percent": 12, "limit_window_seconds": 604800 },
+                "secondary_window": null
+            },
+            "additional_rate_limits": [{
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 100,
+                        "limit_window_seconds": 18000,
+                        "window": "5h",
+                        "limit": 100,
+                        "remaining": 0
+                    }
+                }
+            }]
+        });
+        for label in [None, Some(""), Some("  ")] {
+            if let Some(label) = label {
+                body["additional_rate_limits"][0]["limit_name"] = serde_json::json!(label);
+            }
+            let detected = detect_usage_limits(&body);
+            assert_eq!(detected.len(), 2);
+            assert_eq!(detected[0].window, "1周");
+            assert_eq!(detected[0].label.as_deref(), Some("1周"));
+            assert_eq!(detected[0].remaining_percent, Some(88));
+            assert_eq!(detected[1].window, "5小时");
+            assert_eq!(detected[1].label.as_deref(), Some("专项额度 5小时"));
+        }
     }
 
     #[test]

@@ -134,13 +134,13 @@ fn capture(_app: &AppHandle) -> Result<Vec<super::FrozenFrame>, String> {
     Err("截屏失败：截图翻译只支持 macOS".to_string())
 }
 
-/// 快捷键按下后的入口
+/// 启动内建截图翻译并处理录屏权限。
 ///
 /// 注：在后台线程调用。未授权时不建遮罩：显示主窗口、发事件让它切到 /snaptrans，并请求一次权限
-pub(crate) fn start_from_hotkey(app: &AppHandle) {
+pub(crate) fn start_interactive(app: &AppHandle) -> Result<(), String> {
     if crate::winlog::enabled() {
-        log_line!("[snaptrans] 截图翻译快捷键触发");
-        crate::winlog::log(app, "截图快捷键触发时");
+        log_line!("[snaptrans] 开始截图翻译");
+        crate::winlog::log(app, "开始截图翻译时");
     }
     if !permission::permission().granted {
         log_line!("[snaptrans] 没有屏幕录制权限，转去主窗口引导");
@@ -153,10 +153,15 @@ pub(crate) fn start_from_hotkey(app: &AppHandle) {
         if let Err(error) = permission::request_permission(app) {
             log_line!("[snaptrans] 请求屏幕录制权限失败：{error}");
         }
-        return;
+        return Ok(());
     }
-    if let Err(error) = start(app) {
-        log_line!("[snaptrans] 快捷键启动截图翻译失败：{error}");
+    start(app).map(|_| ())
+}
+
+/// 在后台响应截图快捷键和菜单栏。
+pub(crate) fn start_from_hotkey(app: &AppHandle) {
+    if let Err(error) = start_interactive(app) {
+        crate::settings::notice::show(app, error);
     }
 }
 
@@ -177,7 +182,9 @@ pub(crate) fn recapture(app: &AppHandle) {
         log_line!("[snaptrans] 重新截图时关闭遮罩失败：{error}");
         return;
     }
-    start_from_hotkey(app);
+    if let Err(error) = start_interactive(app) {
+        log_line!("[snaptrans] 重新截图失败：{error}");
+    }
 }
 
 /// 是否还有遮罩窗口

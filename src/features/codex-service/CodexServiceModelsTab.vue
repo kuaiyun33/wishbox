@@ -7,13 +7,14 @@ import {
   VuiTooltip as Tooltip,
 } from "vueui";
 import { Message } from "../shared/account-controls";
-import { BadgeDollarSign, Boxes, Copy, RefreshCw, Search, Wand2 } from "@lucide/vue";
+import { BadgeDollarSign, Copy, RefreshCw, Search, Wand2 } from "@lucide/vue";
 import { computed, onMounted, ref } from "vue";
 import { useCodexServiceStore } from "../../stores/codexService";
 import { useModelPricingStore } from "../../stores/modelPricing";
 import { describePricingSync, extractPricingError } from "../../types/modelPricing";
 import ModelPricingDrawer from "../pricing/ModelPricingDrawer.vue";
 import CodexServiceModelRulesDrawer from "./CodexServiceModelRulesDrawer.vue";
+import { extractErrorMessage } from "./format";
 
 const store = useCodexServiceStore();
 const pricingStore = useModelPricingStore();
@@ -54,6 +55,24 @@ async function copyModel(id: string): Promise<void> {
   }
 }
 
+/** 手动刷新参与服务的 OAuth 账号模型。 */
+async function handleRefreshModels(): Promise<void> {
+  try {
+    const { updatedAccounts, failedAccounts, firstError } = await store.refreshModels();
+    if (failedAccounts > 0) {
+      const detail = firstError ? `（${firstError}）` : "";
+      Message.warning(`已刷新 ${updatedAccounts} 个账号，${failedAccounts} 个账号刷新失败${detail}`);
+    } else if (updatedAccounts > 0) {
+      Message.success(`已刷新 ${updatedAccounts} 个账号的模型目录`);
+    } else {
+      Message.info("当前没有可刷新的 OAuth 账号");
+    }
+  } catch (cause) {
+    Message.error(extractErrorMessage(cause));
+  }
+}
+
+/** 更新模型价格目录。 */
 async function handleSyncCatalog(): Promise<void> {
   try {
     const result = await pricingStore.syncCatalog();
@@ -72,42 +91,51 @@ onMounted(() => {
 <template>
   <div class="cs-grid-stack">
     <section class="cs-panel">
-      <div class="cs-panel__head">
-        <h2><Boxes :size="15" /> 对外可用模型目录（{{ filteredModels.length }}）</h2>
-        <div class="cs-panel__actions">
-          <Button size="small" variant="soft" tone="neutral" @click="rulesDrawerVisible = true">
-            <template #icon-before><Wand2 :size="13" /></template>
-            别名与过滤
-            <template v-if="(col?.modelAliases.length ?? 0) + (col?.excludedModels.length ?? 0) > 0">
-              （{{ (col?.modelAliases.length ?? 0) + (col?.excludedModels.length ?? 0) }}）
-            </template>
-          </Button>
-          <Tooltip content="从 models.dev 一键更新官方单价，自定义价格不会被覆盖">
-            <Button
-              size="small"
-              variant="soft"
-              tone="neutral"
-              :loading="pricingStore.syncing"
-              @click="handleSyncCatalog"
-            >
-              <template #icon-before><RefreshCw :size="13" /></template>
-              更新价目
-            </Button>
-          </Tooltip>
-          <Button size="small" type="primary" @click="pricingDrawerVisible = true">
-            <template #icon-before><BadgeDollarSign :size="14" /></template>
-            模型单价表
-          </Button>
+      <div class="cs-model-toolbar">
+        <div class="cs-model-search">
+          <Input v-model:value="search" placeholder="筛选模型" aria-label="筛选模型 ID 或别名来源" clearable>
+            <template #prefix><Search :size="14" /></template>
+          </Input>
         </div>
+        <Tooltip content="从账号上游立即获取模型。应用运行时每 30 分钟自动刷新。">
+          <Button
+            variant="soft"
+            tone="neutral"
+            :loading="store.refreshingModels"
+            @click="handleRefreshModels"
+          >
+            <template #icon-before><RefreshCw :size="13" /></template>
+            刷新模型
+          </Button>
+        </Tooltip>
+        <Button variant="soft" tone="neutral" @click="rulesDrawerVisible = true">
+          <template #icon-before><Wand2 :size="13" /></template>
+          别名与过滤
+          <template v-if="(col?.modelAliases.length ?? 0) + (col?.excludedModels.length ?? 0) > 0">
+            （{{ (col?.modelAliases.length ?? 0) + (col?.excludedModels.length ?? 0) }}）
+          </template>
+        </Button>
+        <Tooltip content="从 models.dev 一键更新官方单价，自定义价格不会被覆盖">
+          <Button
+            variant="soft"
+            tone="neutral"
+            :loading="pricingStore.syncing"
+            @click="handleSyncCatalog"
+          >
+            <template #icon-before><RefreshCw :size="13" /></template>
+            更新价目
+          </Button>
+        </Tooltip>
+        <Button type="primary" @click="pricingDrawerVisible = true">
+          <template #icon-before><BadgeDollarSign :size="14" /></template>
+          模型单价表
+        </Button>
       </div>
 
-      <div class="cs-model-search">
-        <Input v-model:value="search" placeholder="筛选模型 ID 或别名来源..." clearable>
-          <template #prefix><Search :size="14" /></template>
-        </Input>
-      </div>
-
-      <Empty v-if="!filteredModels.length" description="没有匹配的对外模型" />
+      <Empty
+        v-if="!filteredModels.length"
+        :description="search.trim() ? '没有匹配的对外模型' : store.refreshingModels ? '正在获取账号模型' : '暂无对外模型，可点击「刷新模型」重新获取'"
+      />
       <div v-else class="cs-model-grid">
         <button
           v-for="item in filteredModels"

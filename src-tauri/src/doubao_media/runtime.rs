@@ -523,23 +523,18 @@ pub(crate) struct ProcessSnapshot {
     pub gateway_pids: Vec<i32>,
 }
 
-pub(crate) fn inspect_process_tree(profile_dir: &Path, cdp_port: u16) -> ProcessSnapshot {
-    let mut snap = ProcessSnapshot::default();
-    let profile_str = profile_dir.display().to_string();
-    let port_flag = format!("--remote-debugging-port={cdp_port}");
+type PsRow = (i32, i32, String);
+
+fn read_ps_rows() -> Vec<PsRow> {
     let Ok(output) = Command::new("/bin/ps")
         .args(["-ax", "-o", "pid=,ppid=,command="])
         .stdin(Stdio::null())
         .output()
     else {
-        return snap;
+        return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut rows: Vec<(i32, i32, String)> = Vec::new();
-    let mut worker_set: HashSet<i32> = HashSet::new();
-    let mut root_set: HashSet<i32> = HashSet::new();
-    let self_pid = std::process::id() as i32;
-
+    let mut rows = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         let mut parts = trimmed.splitn(3, char::is_whitespace);
@@ -550,24 +545,39 @@ pub(crate) fn inspect_process_tree(profile_dir: &Path, cdp_port: u16) -> Process
         let cmd = rest_parts.next().unwrap_or("").trim().to_string();
         let Ok(pid) = pid_s.parse::<i32>() else { continue };
         let Ok(ppid) = ppid_s.parse::<i32>() else { continue };
+        rows.push((pid, ppid, cmd));
+    }
+    rows
+}
 
+fn inspect_process_tree_from_rows(rows: &[PsRow], profile_dir: &Path, cdp_port: u16) -> ProcessSnapshot {
+    let mut snap = ProcessSnapshot::default();
+    if rows.is_empty() {
+        return snap;
+    }
+    let profile_str = profile_dir.display().to_string();
+    let port_flag = format!("--remote-debugging-port={cdp_port}");
+    let mut worker_set: HashSet<i32> = HashSet::new();
+    let mut root_set: HashSet<i32> = HashSet::new();
+    let self_pid = std::process::id() as i32;
+
+    for (pid, _, cmd) in rows {
         if cmd.contains(&profile_str) || cmd.contains(&port_flag) {
-            worker_set.insert(pid);
+            worker_set.insert(*pid);
             if !cmd.contains("--type=") {
-                root_set.insert(pid);
+                root_set.insert(*pid);
             }
         }
-        if pid != self_pid && cmd.contains("media_api_server.mjs") {
-            snap.gateway_pids.push(pid);
+        if *pid != self_pid && cmd.contains("media_api_server.mjs") {
+            snap.gateway_pids.push(*pid);
         }
-        rows.push((pid, ppid, cmd));
     }
 
     // 递归合并子进程
     let mut changed = true;
     while changed {
         changed = false;
-        for (pid, ppid, _) in &rows {
+        for (pid, ppid, _) in rows {
             if worker_set.contains(ppid) && !worker_set.contains(pid) {
                 worker_set.insert(*pid);
                 changed = true;
@@ -575,7 +585,7 @@ pub(crate) fn inspect_process_tree(profile_dir: &Path, cdp_port: u16) -> Process
         }
     }
 
-    for (pid, _, cmd) in &rows {
+    for (pid, _, cmd) in rows {
         if worker_set.contains(pid) {
             continue;
         }
@@ -591,6 +601,11 @@ pub(crate) fn inspect_process_tree(profile_dir: &Path, cdp_port: u16) -> Process
     snap.worker_pids = worker_set.into_iter().collect();
     snap.worker_root_pids = root_set.into_iter().collect();
     snap
+}
+
+pub(crate) fn inspect_process_tree(profile_dir: &Path, cdp_port: u16) -> ProcessSnapshot {
+    let rows = read_ps_rows();
+    inspect_process_tree_from_rows(&rows, profile_dir, cdp_port)
 }
 
 fn fetch_browser_ws_url(port: u16) -> Option<String> {
@@ -627,14 +642,9 @@ fn is_doubao_auth_cookie(cookie: &Value) -> bool {
 }
 
 /// 通过 CDP `Storage.getCookies` 在内存中抓取豆包域 Cookie（严禁打印或落日志）。
-fn snapshot_doubao_cookies(port: u16) -> Vec<Value> {
-    let Some(ws) = fetch_browser_ws_url(port) else {
-        return Vec::new();
-    };
-    let Ok(res) = cdp_call(&ws, port, "Storage.getCookies", json!({}), Duration::from_millis(2500))
-    else {
-        return Vec::new();
-    };
+fn snapshot_doubao_cookies(port: u16) -> Option<Vec<Value>> {
+    let ws = fetch_browser_ws_url(port)?;
+    let res = cdp_call(&ws, port, "Storage.getCookies", json!({}), Duration::from_millis(2500)).ok()?;
     res.get("cookies")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -647,7 +657,6 @@ fn snapshot_doubao_cookies(port: u16) -> Vec<Value> {
                 .cloned()
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn count_auth_cookies(cookies: &[Value]) -> usize {
@@ -697,7 +706,7 @@ fn restore_missing_auth_cookies(port: u16, saved: &[Value]) -> usize {
     let Some(ws) = fetch_browser_ws_url(port) else {
         return 0;
     };
-    let current = snapshot_doubao_cookies(port);
+    let current = snapshot_doubao_cookies(port).unwrap_or_default();
     let existing: HashSet<(String, String)> = current
         .iter()
         .filter_map(|c| {
@@ -755,7 +764,7 @@ fn restore_missing_auth_cookies(port: u16, saved: &[Value]) -> usize {
 pub(crate) struct CdpProbeDetail {
     pub cdp_alive: bool,
     pub logged_in: Option<bool>,
-    pub has_verification: bool,
+    pub has_verification: Option<bool>,
     pub account_hint: String,
     pub href: String,
     pub error: Option<String>,
@@ -793,6 +802,21 @@ pub(crate) fn probe_cdp_worker_detail(port: u16) -> CdpProbeDetail {
             && (url.contains("doubao.com/chat") || url.contains("doubao-chat/chat"))
     });
     let Some(page) = chat else {
+        let blank_page = targets.iter().find(|t| {
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            t.get("type").and_then(Value::as_str) == Some("page")
+                && crate::embedded_browser::is_blank_url(url)
+        });
+        if blank_page.is_some() {
+            // 休眠待命页：仅读取持久化 Cookie Store 判定登录态，不唤醒渲染或导航回重页面
+            return CdpProbeDetail {
+                cdp_alive: true,
+                logged_in: snapshot_doubao_cookies(port)
+                    .map(|cookies| count_auth_cookies(&cookies) > 0),
+                href: "about:blank".to_string(),
+                ..Default::default()
+            };
+        }
         return CdpProbeDetail {
             cdp_alive: true,
             ..Default::default()
@@ -817,7 +841,7 @@ pub(crate) fn probe_cdp_worker_detail(port: u16) -> CdpProbeDetail {
 
     let expr = r#"(() => {
       try {
-        if (document.readyState === 'loading') return { loggedIn: null, hasVerification: false, accountHint: '' };
+        if (document.readyState === 'loading') return null;
         let loggedIn = null;
         const explicitLogin = document.querySelector('[data-testid="to_login_button"]');
         if (explicitLogin) {
@@ -826,8 +850,9 @@ pub(crate) fn probe_cdp_worker_detail(port: u16) -> CdpProbeDetail {
         }
         if (loggedIn === null) {
           const hasLoginBtn = [...document.querySelectorAll('button,[role="button"]')].some((b) => {
+            if ((b.textContent || '').trim() !== '登录') return false;
             const r = b.getBoundingClientRect();
-            return r.width > 40 && r.height > 20 && (b.innerText || '').trim() === '登录';
+            return r.width > 40 && r.height > 20;
           });
           if (hasLoginBtn) loggedIn = false;
         }
@@ -848,9 +873,13 @@ pub(crate) fn probe_cdp_worker_detail(port: u16) -> CdpProbeDetail {
         }
         if (!hasVerification) {
           for (const el of document.querySelectorAll('[role="dialog"],[aria-modal="true"],[class*="modal" i],[class*="dialog" i],[class*="popup" i],[class*="overlay" i]')) {
-            if (!isVis(el, 180, 100)) continue;
-            const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-            if (txt && txt.length < 600 && /安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|点击.*完成验证|验证你是真人|请选择所有符合.*描述的图片|并拖拽到下方|拖拽到这里/.test(txt)) {
+            const rawTxt = el.textContent || '';
+            if (!rawTxt || rawTxt.length > 1600) continue;
+            const txt = rawTxt.replace(/\s+/g, ' ').trim();
+            if (txt.length >= 600 || !/安全验证|人机验证|请完成.*验证|拖动滑块|向右滑动|请按顺序点击|点击.*完成验证|验证你是真人|请选择所有符合.*描述的图片|并拖拽到下方|拖拽到这里/.test(txt)) {
+              continue;
+            }
+            if (isVis(el, 180, 100)) {
               hasVerification = true;
               break;
             }
@@ -869,17 +898,14 @@ pub(crate) fn probe_cdp_worker_detail(port: u16) -> CdpProbeDetail {
           }
         }
         return { loggedIn, hasVerification, accountHint };
-      } catch { return { loggedIn: null, hasVerification: false, accountHint: '' }; }
+      } catch { return null; }
     })()"#;
 
     match cdp_evaluate(ws, port, expr, Duration::from_millis(1800)) {
         Ok(Value::Object(map)) => CdpProbeDetail {
             cdp_alive: true,
             logged_in: map.get("loggedIn").and_then(Value::as_bool),
-            has_verification: map
-                .get("hasVerification")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            has_verification: map.get("hasVerification").and_then(Value::as_bool),
             account_hint: map
                 .get("accountHint")
                 .and_then(Value::as_str)
@@ -1051,10 +1077,12 @@ pub(crate) fn start_account_worker_record(
             }
         }
         let win_title = format!("随心百宝 · 豆包工位：{} (CDP {})", rec.label, rec.cdp_port);
+        // 后台静默启动时停在 about:blank 低占用待命，首个实际任务或切到前台时再按需导航至豆包聊天页
+        let initial_url = if visible { DOUBAO_WEB_CHAT_URL } else { "about:blank" };
         let mut opts = crate::embedded_browser::BrowserSessionOptions::new(
             rec.session_id.clone(),
             win_title,
-            DOUBAO_WEB_CHAT_URL,
+            initial_url,
         );
         opts.width = 1280.0;
         opts.height = 860.0;
@@ -1065,7 +1093,17 @@ pub(crate) fn start_account_worker_record(
 
         let already = crate::embedded_browser::has_session(app, &rec.session_id);
         let was_visible = already && crate::embedded_browser::is_session_visible(app, &rec.session_id);
-        crate::embedded_browser::ensure_session(app, opts)?;
+        let info = crate::embedded_browser::ensure_session(app, opts)?;
+        if visible && crate::embedded_browser::is_blank_url(&info.url) {
+            let _ = crate::embedded_browser::navigate(app, &rec.session_id, DOUBAO_WEB_CHAT_URL);
+        }
+        if !already {
+            crate::embedded_browser::purge_session_http_cache_if_needed(
+                app,
+                &rec.session_id,
+                crate::embedded_browser::DEFAULT_HTTP_CACHE_MAX_BYTES,
+            );
+        }
         crate::embedded_browser::cdp_bridge::ensure_bridge(app, &rec.session_id, rec.cdp_port)?;
         store::write_account_worker_mode_in(data_dir, &rec.id, desired_mode);
 
@@ -1190,7 +1228,7 @@ pub(crate) fn hide_account_worker(app: &AppHandle, account_id: Option<&str>) -> 
             let _ = crate::embedded_browser::hide_session(app, &rec.session_id)?;
             store::write_account_worker_mode_in(&data_dir, &rec.id, "headless");
             let probe = probe_cdp_worker_detail(rec.cdp_port);
-            if probe.logged_in == Some(true) && !probe.has_verification {
+            if probe.logged_in == Some(true) && probe.has_verification == Some(false) {
                 let hint = (!probe.account_hint.is_empty()).then_some(probe.account_hint.as_str());
                 store::mark_doubao_account_healthy_in(&data_dir, &rec.id, hint);
             }
@@ -1206,7 +1244,7 @@ pub(crate) fn hide_account_worker(app: &AppHandle, account_id: Option<&str>) -> 
     }
     start_account_worker_record(app, &cfg, &data_dir, &rec, false)?;
     let probe = probe_cdp_worker_detail(rec.cdp_port);
-    if probe.logged_in == Some(true) && !probe.has_verification {
+    if probe.logged_in == Some(true) && probe.has_verification == Some(false) {
         let hint = (!probe.account_hint.is_empty()).then_some(probe.account_hint.as_str());
         store::mark_doubao_account_healthy_in(&data_dir, &rec.id, hint);
     }
@@ -1330,12 +1368,14 @@ pub(crate) fn start_account_login_flow(
                 if !probe.cdp_alive {
                     break;
                 }
-                if probe.logged_in == Some(true) && !probe.has_verification {
+                if probe.logged_in == Some(true) && probe.has_verification == Some(false) {
                     if !probe.account_hint.is_empty() {
                         last_hint = probe.account_hint;
                     }
                     dom_ok_streak = dom_ok_streak.saturating_add(1);
-                    let auth_cnt = count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port));
+                    let auth_cnt = count_auth_cookies(
+                        &snapshot_doubao_cookies(rec_clone.cdp_port).unwrap_or_default(),
+                    );
                     if auth_cnt > 0 {
                         cookie_ok_streak = cookie_ok_streak.saturating_add(1);
                     } else {
@@ -1374,7 +1414,7 @@ pub(crate) fn start_account_login_flow(
                 }
                 if detected_login {
                     let final_auth_cnt =
-                        count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port));
+                        count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port).unwrap_or_default());
                     set_last_error(None);
                     push_activity(
                         "success",
@@ -1407,7 +1447,7 @@ pub(crate) fn start_account_login_flow(
                 if current_login_watcher_gen(&rec_clone.id) != my_gen {
                     return;
                 }
-                saved_cookies = snapshot_doubao_cookies(rec_clone.cdp_port);
+                saved_cookies = snapshot_doubao_cookies(rec_clone.cdp_port).unwrap_or_default();
             }
 
             let Ok(dd) = store::data_dir(&app_clone) else {
@@ -1450,7 +1490,7 @@ pub(crate) fn start_account_login_flow(
                     std::thread::sleep(Duration::from_millis(600));
                 }
                 let final_auth_cnt =
-                    count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port));
+                    count_auth_cookies(&snapshot_doubao_cookies(rec_clone.cdp_port).unwrap_or_default());
                 if headless_logged_in {
                     set_last_error(None);
                     let hint = (!last_hint.is_empty()).then_some(last_hint.as_str());
@@ -1512,7 +1552,7 @@ pub(crate) fn probe_gateway_health_fast(port: u16) -> Option<Value> {
     resp.json::<Value>().ok()
 }
 
-/// 探测本地 HTTP 网关完整 `/v1/health`（超时 6s，配合网关 3s 内存缓存与并发合并）。
+/// 探测本地 HTTP 网关完整 `/v1/health`（超时 6s，复用网关缓存与并发合并）。
 pub(crate) fn probe_gateway_health(port: u16) -> Option<Value> {
     let client = no_proxy_client(6).ok()?;
     let url = format!("http://127.0.0.1:{port}/v1/health");
@@ -1521,6 +1561,13 @@ pub(crate) fn probe_gateway_health(port: u16) -> Option<Value> {
         return None;
     }
     resp.json::<Value>().ok()
+}
+
+/// 完整快照超时时独立确认网关存活，避免页面探测超时被当作网关离线。
+pub(crate) fn probe_gateway_snapshot(port: u16) -> (Option<Value>, bool) {
+    let health = probe_gateway_health(port);
+    let running = health.is_some() || probe_gateway_health_fast(port).is_some();
+    (health, running)
 }
 
 /// 扫描进程表中非僵尸态 `media_api_server.mjs` 进程，返回 `(has_any, has_foreign)`。
@@ -2442,7 +2489,7 @@ pub(crate) fn inspect_live_statuses(
 ) -> (WorkerStatus, GatewayStatus, DoubaoAccountPoolState) {
     let pool_file = store::load_accounts_pool_file_in(data_dir, cfg);
     let session_counts = store::count_sessions_by_account(data_dir);
-    let health_opt = probe_gateway_health(cfg.gateway_port);
+    let (health_opt, gateway_running) = probe_gateway_snapshot(cfg.gateway_port);
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     // 若网关在线，优先复用 /v1/health 返回的 doubaoAccounts 实时快照，避免重复 CDP 探测
@@ -2490,9 +2537,10 @@ pub(crate) fn inspect_live_statuses(
     let mut total_visible_windows = 0usize;
     let mut personal_doubao_count = 0usize;
 
+    let ps_rows = read_ps_rows();
     for (idx, rec) in pool_file.accounts.iter().enumerate() {
         let pdir = store::account_profile_dir_in(data_dir, rec);
-        let procs = inspect_process_tree(&pdir, rec.cdp_port);
+        let procs = inspect_process_tree_from_rows(&ps_rows, &pdir, rec.cdp_port);
         if idx == 0 {
             personal_doubao_count = procs.personal_doubao_count;
         }
@@ -2506,7 +2554,7 @@ pub(crate) fn inspect_live_statuses(
                 (
                     item.get("cdpAlive").and_then(Value::as_bool).unwrap_or(false),
                     item.get("loggedIn").and_then(Value::as_bool),
-                    item.get("hasVerification").and_then(Value::as_bool).unwrap_or(false),
+                    item.get("hasVerification").and_then(Value::as_bool),
                     item.get("href").and_then(Value::as_str).unwrap_or("").to_string(),
                     item.get("accountHint").and_then(Value::as_str).unwrap_or("").to_string(),
                 )
@@ -2519,7 +2567,7 @@ pub(crate) fn inspect_live_statuses(
                     p.account_hint.clone(),
                 )
             } else {
-                (false, None, false, String::new(), String::new())
+                (false, None, None, String::new(), String::new())
             };
 
         let acc_mode = if !cdp_alive && acc_proc_count == 0 {
@@ -2573,7 +2621,7 @@ pub(crate) fn inspect_live_statuses(
         let cooling = rem_sec > 0;
         let effective_status = if !rec.enabled {
             "disabled".to_string()
-        } else if has_verification || rec.status == "needs_verify" {
+        } else if has_verification == Some(true) || rec.status == "needs_verify" {
             "needs_verify".to_string()
         } else if logged_in == Some(false) || (rec.status == "login_required" && logged_in != Some(true)) {
             "login_required".to_string()
@@ -2614,7 +2662,7 @@ pub(crate) fn inspect_live_statuses(
             && effective_status == "healthy"
             && cdp_alive
             && logged_in == Some(true)
-            && !has_verification;
+            && has_verification != Some(true);
 
         let pending = pending_map
             .and_then(|m| m.get(&rec.id))
@@ -2802,7 +2850,7 @@ pub(crate) fn inspect_live_statuses(
         }
     } else {
         GatewayStatus {
-            running: false,
+            running: gateway_running,
             port: cfg.gateway_port,
             base_url: format!("http://127.0.0.1:{}", cfg.gateway_port),
             doubao_pending: 0,

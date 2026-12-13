@@ -1,0 +1,11 @@
+.backup-settings__detail {
+  margin: 0;
+  color: var(--app-text-2);
+  font-size: var(--vui-font-size-s);
+  line-height: var(--vui-line-height-short);
+}
+
+.backup-settings__path {
+  overflow-wrap: anywhere;
+  user-select: text;
+}

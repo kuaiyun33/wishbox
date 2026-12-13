@@ -339,8 +339,12 @@ pub(crate) fn clear_stale_auth_failure(usage: &mut UsageStats) {
     if usage
         .last_error
         .as_deref()
-        .is_some_and(refresh_error_requires_relogin)
+        .is_some_and(token_error_is_invalid)
     {
+        usage.last_error = None;
+    }
+    if is_unauthorized_probe_status(usage.last_probe_status.as_deref()) {
+        usage.last_probe_status = None;
         usage.last_error = None;
     }
 }

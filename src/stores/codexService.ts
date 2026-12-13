@@ -10,6 +10,7 @@ import type {
   ClaudeCodeSettingsPreview,
   CliLaunchPlan,
   ClientBaseUrlHost,
+  CodexModelRefreshReport,
   CodexServiceState,
   CustomRoutingRule,
   ModelAliasRule,
@@ -30,6 +31,7 @@ export const useCodexServiceStore = defineStore("codexService", () => {
   const state = ref<CodexServiceState | null>(null);
   const loaded = ref(false);
   const loading = ref(false);
+  const refreshingModels = ref(false);
   const error = ref("");
   const activeTab = ref<CodexServiceTab>("overview");
   const focusAccountId = ref<string | null>(null);
@@ -50,6 +52,19 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     | { ok: false; message: string };
   let inflightReload: Promise<ReloadOutcome> | null = null;
   let pendingVisibleReloads = 0;
+
+  /** 刷新账号模型，并等待共享状态读到刷新后的目录。 */
+  async function refreshModels(): Promise<CodexModelRefreshReport> {
+    refreshingModels.value = true;
+    try {
+      const result = await invoke<CodexModelRefreshReport>("codex_service_refresh_models");
+      await inflightReload;
+      await reload(true);
+      return result;
+    } finally {
+      refreshingModels.value = false;
+    }
+  }
 
   async function reload(silent = false): Promise<CodexServiceState | null> {
     // 复用在飞状态拉取，同时通过计数器保持 silent=false 的 loading 与 error 语义
@@ -156,6 +171,13 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     return next;
   }
 
+  /** 写入接管偏好，并同步当前页面共享的配置。 */
+  async function setRestartOnTakeover(enabled: boolean): Promise<void> {
+    await invoke("codex_service_set_restart_on_takeover", { enabled });
+    await inflightReload;
+    if (state.value) state.value.collection.restartCodexOnTakeover = enabled;
+  }
+
   async function launchCodexDesktop(relaunchIfRunning = true): Promise<CodexServiceState> {
     const next = await invoke<CodexServiceState>("codex_service_launch_codex_desktop", {
       relaunchIfRunning,
@@ -166,11 +188,9 @@ export const useCodexServiceStore = defineStore("codexService", () => {
 
   async function applyCodexTakeover(
     keyId?: string | null,
-    restartCodex = false,
   ): Promise<CodexServiceState> {
     const next = await invoke<CodexServiceState>("codex_service_apply_codex_takeover", {
       keyId: keyId ?? null,
-      restartCodex,
     });
     state.value = next;
     return next;
@@ -437,6 +457,7 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     state,
     loaded,
     loading,
+    refreshingModels,
     error,
     activeTab,
     focusAccountId,
@@ -445,6 +466,7 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     isAccountInPool,
     isAccountPaused,
     reload,
+    refreshModels,
     toggleEnabled,
     restart,
     updatePort,
@@ -453,6 +475,7 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     updateNetwork,
     updateTimeouts,
     setDesktopCapsule,
+    setRestartOnTakeover,
     launchCodexDesktop,
     applyCodexTakeover,
     restoreCodexTakeover,
