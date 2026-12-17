@@ -5,8 +5,9 @@ use super::browser::{
     BrowserRunError, BrowserRunRequest, EmailCodeAnswer, EmailCodePrompt, LoginBrowserDriver,
 };
 use super::core::{
-    classify_auth_error, classify_auth_error_with_hint, extract_email_code, fetch_email_code,
-    parse_batch, parse_credential, totp_code, totp_remaining_ms, with_pickup_url,
+    classify_auth_error, classify_auth_error_with_hint, compose_credential, extract_email_code,
+    fetch_email_code, parse_batch, parse_credential, totp_code, totp_remaining_ms,
+    with_pickup_url,
 };
 use super::diagnostics::{
     build_screenshot_filename, is_valid_png, prune_screenshots_dir, resolve_safe_screenshot_path,
@@ -95,6 +96,23 @@ fn parses_both_seller_credential_shapes_and_fullwidth_dashes() {
     assert_eq!(fullwidth.email, "cn@example.com");
     assert_eq!(fullwidth.password, "Pass#1");
     assert_eq!(fullwidth.totp_secret, "JBSWY3DPEHPK3PXP");
+}
+
+#[test]
+fn composes_rotated_credential_and_keeps_pickup_url() {
+    assert_eq!(
+        compose_credential("a@b.c", "Pass#1", "JBSWY3DPEHPK3PXP", ""),
+        "a@b.c----Pass#1----JBSWY3DPEHPK3PXP"
+    );
+    assert_eq!(
+        compose_credential(
+            "a@b.c",
+            "Pass#1",
+            "JBSWY3DPEHPK3PXP",
+            " https://pickup.example/code "
+        ),
+        "a@b.c----Pass#1----JBSWY3DPEHPK3PXP----https://pickup.example/code"
+    );
 }
 
 #[test]

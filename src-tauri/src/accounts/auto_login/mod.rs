@@ -11,6 +11,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod e2e;
 pub(crate) mod manager;
 pub(crate) mod secrets;
+pub(crate) mod twofa_rotation;
 
 #[cfg(test)]
 mod tests;
@@ -360,6 +361,84 @@ pub(crate) fn cmd_start_saved(
 
 pub(crate) fn cmd_reauth(app: &AppHandle, email: String) -> Result<AutoLoginState, String> {
     ensure_manager(app)?.reauth(&email)
+}
+
+/// 一键更换指定已存账号的 ChatGPT 2FA，并把新密钥加密回存。
+///
+/// 复用自动登录的无痕 WebView 与 TOTP 能力：先在 ChatGPT 网页完成登录，
+/// 再进入安全设置关闭旧验证器、启用新验证器，最后把页面生成的新密钥写回本机密钥库。
+pub(crate) async fn cmd_change_twofa(app: AppHandle, email: String) -> Result<String, String> {
+    let data_dir = crate::accounts::app_data_dir(&app)?;
+    let master_key = crate::accounts::load_master_key(&app)?;
+    let db_path = data_dir.join(SECRETS_DB_FILE);
+    let store = LoginSecretsStore::open(&db_path, master_key)?;
+    let credential = store.get(&email)?;
+    let parsed = core::parse_credential(&credential)?;
+    let proxy = crate::accounts::load_store(&app)?.settings.probe_proxy;
+    let http_client = crate::accounts::build_probe_client(&proxy)?;
+
+    let progress_app = app.clone();
+    let progress_email = parsed.email.clone();
+    let on_progress: Arc<dyn Fn(&str, &str) + Send + Sync> =
+        Arc::new(move |phase, message| {
+            let _ = progress_app.emit(
+                "twofa://progress",
+                serde_json::json!({
+                    "email": progress_email,
+                    "phase": phase,
+                    "message": message,
+                }),
+            );
+        });
+    let request_email_code: Arc<
+        dyn Fn(
+                browser::EmailCodePrompt,
+            ) -> Pin<Box<dyn Future<Output = Result<browser::EmailCodeAnswer, String>> + Send>>
+            + Send
+            + Sync,
+    > = Arc::new(|_prompt| {
+        Box::pin(async { Err("更换 2FA 暂不支持邮箱验证码".to_string()) })
+    });
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let request = twofa_rotation::TwofaRotateRequest {
+        email: parsed.email.clone(),
+        password: parsed.password.clone(),
+        current_totp: parsed.totp_secret.clone(),
+        pickup_url: parsed.pickup_url.clone(),
+        proxy,
+        http_client,
+        window_slot: 0,
+        callbacks: browser::BrowserRunCallbacks {
+            on_progress,
+            request_email_code,
+            on_pickup_url_update: Arc::new(|_| {}),
+        },
+        cancel_rx,
+    };
+    let outcome = twofa_rotation::run_window(app.clone(), request)
+        .await
+        .map_err(|error| error.message)?;
+    let next = core::compose_credential(
+        &parsed.email,
+        &parsed.password,
+        &outcome.new_totp,
+        &parsed.pickup_url,
+    );
+    store.upsert(&next, chrono::Utc::now().timestamp_millis())?;
+    let stored = store.get(&parsed.email)?;
+    let verified = core::parse_credential(&stored)?;
+    if verified.totp_secret != outcome.new_totp {
+        return Err("新密钥回存后校验不一致".to_string());
+    }
+    let _ = app.emit(
+        "twofa://done",
+        serde_json::json!({
+            "email": parsed.email,
+            "backupCodeCount": outcome.backup_code_count,
+            "backupDownloaded": outcome.backup_downloaded,
+        }),
+    );
+    Ok(parsed.email)
 }
 
 pub(crate) fn cmd_provide_code(

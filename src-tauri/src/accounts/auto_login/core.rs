@@ -601,6 +601,21 @@ fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     sha1_digest(&outer)
 }
 
+/// 用新的 2FA 密钥重建密钥账号串，保留原有接码网址。
+pub(crate) fn compose_credential(
+    email: &str,
+    password: &str,
+    totp: &str,
+    pickup_url: &str,
+) -> String {
+    let mut text = format!("{email}----{password}----{totp}");
+    if !pickup_url.trim().is_empty() {
+        text.push_str("----");
+        text.push_str(pickup_url.trim());
+    }
+    text
+}
+
 /// 计算 RFC 6238 SHA-1 TOTP 验证码
 pub(crate) fn totp_code(
     secret: &str,

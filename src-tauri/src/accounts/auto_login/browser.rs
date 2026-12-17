@@ -34,7 +34,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
 
-const MACOS_WEBKIT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
+pub(super) const MACOS_WEBKIT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15";
 const STEP_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 const CF_MANUAL_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 const EVAL_TIMEOUT: Duration = Duration::from_secs(6);
@@ -54,7 +54,7 @@ const MAX_MAIL_TRIES: u32 = 3;
 const MAX_CONSENT_TRIES: u32 = 3;
 const ACTION_DEBOUNCE_MS: i64 = 5_000;
 const FILL_TO_CLICK_DELAY: Duration = Duration::from_millis(220);
-const WINDOW_PREFIX: &str = "codex-auto-login-";
+pub(super) const WINDOW_PREFIX: &str = "codex-auto-login-";
 
 /// 浏览器自动登录失败的结构化错误（携带可选错误分类提示、失败现场截图与诊断摘要）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,7 +338,7 @@ pub(crate) struct PageErrorDetection {
     pub(crate) action: PageErrorAction,
 }
 
-const OBSERVE_SCRIPT: &str = r#"(() => {
+pub(super) const OBSERVE_SCRIPT: &str = r#"(() => {
   try {
     const visible = el => {
       if (!el) return false;
@@ -482,7 +482,7 @@ const OBSERVE_SCRIPT: &str = r#"(() => {
   }
 })()"#;
 
-fn fill_script(selectors: &[&str], value: &str) -> String {
+pub(super) fn fill_script(selectors: &[&str], value: &str) -> String {
     let selectors_json = serde_json::to_string(selectors).unwrap_or_else(|_| "[]".to_string());
     let value_json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
     format!(
@@ -526,7 +526,7 @@ fn fill_script(selectors: &[&str], value: &str) -> String {
     )
 }
 
-fn click_script(texts: &[&str], prefer_name: Option<&str>) -> String {
+pub(super) fn click_script(texts: &[&str], prefer_name: Option<&str>) -> String {
     let wanted: Vec<String> = texts.iter().map(|t| t.to_ascii_lowercase()).collect();
     let wanted_json = serde_json::to_string(&wanted).unwrap_or_else(|_| "[]".to_string());
     let prefer_json =
@@ -548,7 +548,7 @@ fn click_script(texts: &[&str], prefer_name: Option<&str>) -> String {
         return false;
       }}
     }};
-    const nodes = [...document.querySelectorAll('button, [role="button"], a, input[type="submit"]')].filter(clickable);
+    const nodes = [...document.querySelectorAll('button, [role="button"], [role="menuitem"], a, input[type="submit"]')].filter(clickable);
     if (preferName) {{
       const named = nodes.find(el => el.getAttribute('name') === preferName);
       if (named) {{ named.click(); return JSON.stringify(preferName); }}
@@ -570,7 +570,7 @@ fn click_script(texts: &[&str], prefer_name: Option<&str>) -> String {
     )
 }
 
-async fn eval_json<T: for<'de> Deserialize<'de>>(window: &WebviewWindow, script: &str) -> Option<T> {
+pub(super) async fn eval_json<T: for<'de> Deserialize<'de>>(window: &WebviewWindow, script: &str) -> Option<T> {
     let (tx, rx) = oneshot::channel::<String>();
     let tx_slot = Arc::new(Mutex::new(Some(tx)));
     let callback_slot = Arc::clone(&tx_slot);
@@ -667,7 +667,7 @@ fn is_blank_url(url: &Url) -> bool {
     url.scheme() == "about"
 }
 
-fn webview_proxy_url(proxy: &ProxySettings, target: &Url) -> Option<Url> {
+pub(super) fn webview_proxy_url(proxy: &ProxySettings, target: &Url) -> Option<Url> {
     if !proxy.enabled || proxy.url.trim().is_empty() {
         return None;
     }
@@ -1074,9 +1074,9 @@ pub(crate) fn page_looks_like_unclassified_error(state: &ObservedPage) -> bool {
         || lower.contains("异常")
 }
 
-struct WindowCleanup {
-    app: AppHandle,
-    label: String,
+pub(super) struct WindowCleanup {
+    pub(super) app: AppHandle,
+    pub(super) label: String,
 }
 
 impl Drop for WindowCleanup {
@@ -1142,6 +1142,17 @@ async fn fail_with_capture(
         .with_hint(error_code_hint)
         .with_screenshot(screenshot_path)
         .with_diagnostic(diagnostic_summary)
+}
+
+/// 临时诊断：登录成功后停留在指定页面，便于确认真实 2FA 入口。
+async fn maybe_hold_for_inspection(window: &WebviewWindow) {
+    let Ok(target) = std::env::var("WISHBOX_TWOFA_INSPECT") else {
+        return;
+    };
+    if let Ok(url) = Url::parse(target.trim()) {
+        let _ = window.navigate(url);
+    }
+    tokio::time::sleep(Duration::from_secs(240)).await;
 }
 
 async fn run_tauri_login_window(
@@ -1317,6 +1328,7 @@ async fn run_tauri_login_window(
                 .await);
             }
             report("authorized", "浏览器授权成功");
+            maybe_hold_for_inspection(&window).await;
             return Ok(url);
         }
 
@@ -1432,6 +1444,7 @@ async fn run_tauri_login_window(
         let text = format!("{} {}", state.title, state.text);
         if re_authorized().is_match(&text) {
             report("authorized", "浏览器授权成功");
+            maybe_hold_for_inspection(&window).await;
             return Ok(state.url);
         }
 
@@ -2187,7 +2200,7 @@ async fn run_tauri_login_window(
     .await)
 }
 
-async fn prompt_email_code(
+pub(super) async fn prompt_email_code(
     email: &str,
     http_client: &reqwest::Client,
     callbacks: &BrowserRunCallbacks,

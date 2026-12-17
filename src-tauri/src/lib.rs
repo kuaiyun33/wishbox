@@ -522,6 +522,7 @@ pub fn run() {
                 accounts::commands::accounts_auto_login_saved_list,
                 accounts::commands::accounts_auto_login_start_saved,
                 accounts::commands::accounts_auto_login_reauth,
+                accounts::commands::accounts_auto_login_change_twofa,
                 accounts::commands::accounts_auto_login_provide_code,
                 accounts::commands::accounts_auto_login_cancel,
                 accounts::commands::accounts_auto_login_remove,

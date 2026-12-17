@@ -26,8 +26,10 @@ import {
   Search,
   Trash2,
 } from "@lucide/vue";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { confirmAction } from "../../components/app-dialog-state";
 import MemberIcon from "../../components/MemberIcon.vue";
 import { useAccountsStore } from "../../stores/accounts";
@@ -58,6 +60,11 @@ const codeDrawerVisible = ref(false);
 const screenshotDrawerVisible = ref(false);
 const activeScreenshot = ref<AutoLoginScreenshotPreview | null>(null);
 const pageError = ref("");
+/** 2FA 更换任务的前端实时日志（不含密码或密钥明文）。 */
+const twofaRunning = ref(false);
+const twofaEmail = ref("");
+const twofaLogs = ref<Array<{ phase: string; message: string; at: number }>>([]);
+let unlistenTwofa: UnlistenFn | null = null;
 
 const state = computed(() => autoLogin.state);
 const saved = computed(() => autoLogin.saved);
@@ -201,6 +208,30 @@ async function handleCancelAll(): Promise<void> {
   }
 }
 
+/** 一键更换 ChatGPT 2FA，并实时展示每个步骤。 */
+async function handleChangeTwofa(row: SavedLoginRow): Promise<void> {
+  const confirmed = await confirmAction({
+    title: "更换 ChatGPT 2FA",
+    content: `将用 ${row.email} 的已存凭据登录 ChatGPT，关闭旧的两步验证、启用新的验证器，并把新密钥加密回存到本机。过程中会打开无痕窗口，请勿关闭；完成后下次登录自动使用新密钥。`,
+    okText: "开始更换",
+  });
+  if (!confirmed) return;
+  pageError.value = "";
+  twofaRunning.value = true;
+  twofaEmail.value = row.email;
+  twofaLogs.value = [{ phase: "prepare", message: "正在启动更换任务", at: Date.now() }];
+  try {
+    const done = await invoke<string>("accounts_auto_login_change_twofa", { email: row.email });
+    Message.success(`${done} 的 ChatGPT 2FA 已更换，新密钥已加密回存`);
+    await autoLogin.reload(true);
+  } catch (cause) {
+    pageError.value = cause instanceof Error ? cause.message : String(cause);
+    Message.error(pageError.value);
+  } finally {
+    twofaRunning.value = false;
+  }
+}
+
 async function handleRunSaved(row: SavedLoginRow): Promise<void> {
   pageError.value = "";
   try {
@@ -279,6 +310,17 @@ function goAccounts(): void {
 }
 
 onMounted(async () => {
+  unlistenTwofa = await listen<{ email: string; phase: string; message: string }>(
+    "twofa://progress",
+    (event) => {
+      if (event.payload.email !== twofaEmail.value) return;
+      twofaLogs.value.push({
+        phase: event.payload.phase,
+        message: event.payload.message,
+        at: Date.now(),
+      });
+    },
+  );
   await autoLogin.ensureListening();
   try {
     await autoLogin.reload();
@@ -292,6 +334,11 @@ onMounted(async () => {
     pageError.value = cause instanceof Error ? cause.message : String(cause);
   }
 });
+onBeforeUnmount(() => {
+  unlistenTwofa?.();
+  unlistenTwofa = null;
+});
+
 </script>
 
 <template>
@@ -556,6 +603,16 @@ onMounted(async () => {
               <Button
                 size="small"
                 variant="soft"
+                tone="brand"
+                data-testid="auto-login-change-2fa-btn"
+                @click="handleChangeTwofa(row)"
+              >
+                <template #icon-before><KeyRound :size="13" /></template>
+                更换 2FA
+              </Button>
+              <Button
+                size="small"
+                variant="soft"
                 tone="neutral"
                 :title="row.enabled ? '停用自动重授权' : '启用自动重授权'"
                 @click="handleToggleSaved(row)"
@@ -665,5 +722,24 @@ onMounted(async () => {
       v-model:visible="screenshotDrawerVisible"
       :payload="activeScreenshot"
     />
+    <div v-if="twofaRunning" class="al-2fa-mask">
+      <section class="al-2fa-panel" aria-live="polite">
+        <header class="al-2fa-panel__head">
+          <LoaderCircle :size="18" class="al-spin" aria-hidden="true" />
+          <strong>正在更换 ChatGPT 2FA</strong>
+          <span>{{ twofaEmail }}</span>
+        </header>
+        <ol class="al-2fa-panel__logs">
+          <li v-for="(log, index) in twofaLogs" :key="`${log.at}-${index}`">
+            <time>{{ formatTime(log.at) }}</time>
+            <b>{{ log.phase }}</b>
+            <span>{{ log.message }}</span>
+          </li>
+        </ol>
+        <p class="al-2fa-panel__hint">
+          请勿关闭自动打开的无痕窗口。完成后新密钥会自动加密回存，下次登录自动使用新密钥。
+        </p>
+      </section>
+    </div>
   </section>
 </template>

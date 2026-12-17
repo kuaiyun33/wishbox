@@ -670,6 +670,14 @@ pub(crate) async fn accounts_auto_login_reauth(
 }
 
 #[tauri::command]
+pub(crate) async fn accounts_auto_login_change_twofa(
+    app: AppHandle,
+    email: String,
+) -> Result<String, String> {
+    super::auto_login::cmd_change_twofa(app, email).await
+}
+
+#[tauri::command]
 pub(crate) async fn accounts_auto_login_provide_code(
     app: AppHandle,
     email: String,
