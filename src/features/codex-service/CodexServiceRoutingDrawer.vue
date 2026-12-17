@@ -22,9 +22,11 @@ const routingDraft = reactive({
   routingStrategy: "auto" as RoutingStrategy,
   sessionAffinity: true,
   sessionAffinityTtlSecs: 3600,
-  maxRetryCredentials: 3,
+  sessionIdentityMapping: true,
+  maxRetryCredentials: 0,
   maxRetryIntervalMs: 500,
   disableCooling: false,
+  transientCooldownSecs: 30,
   restrictFreeAccounts: false,
   immediateSseResponse: false,
   maxConcurrentImageRequests: 1,
@@ -50,9 +52,11 @@ watch(visible, (open) => {
   routingDraft.routingStrategy = next.routingStrategy;
   routingDraft.sessionAffinity = next.sessionAffinity;
   routingDraft.sessionAffinityTtlSecs = Math.round((next.sessionAffinityTtlMs || 3_600_000) / 1000);
+  routingDraft.sessionIdentityMapping = next.sessionIdentityMapping ?? true;
   routingDraft.maxRetryCredentials = next.maxRetryCredentials;
   routingDraft.maxRetryIntervalMs = next.maxRetryIntervalMs;
   routingDraft.disableCooling = next.disableCooling;
+  routingDraft.transientCooldownSecs = Math.round((next.transientCooldownMs ?? 30_000) / 1000);
   routingDraft.restrictFreeAccounts = next.restrictFreeAccounts;
   routingDraft.immediateSseResponse = next.immediateSseResponse;
   routingDraft.maxConcurrentImageRequests = next.maxConcurrentImageRequests;
@@ -70,9 +74,11 @@ async function saveRoutingOptions(): Promise<void> {
       routingStrategy: routingDraft.routingStrategy,
       sessionAffinity: routingDraft.sessionAffinity,
       sessionAffinityTtlMs: Math.max(60, Math.round(routingDraft.sessionAffinityTtlSecs)) * 1000,
+      sessionIdentityMapping: routingDraft.sessionIdentityMapping,
       maxRetryCredentials: Math.max(0, Math.round(routingDraft.maxRetryCredentials)),
       maxRetryIntervalMs: Math.max(0, Math.round(routingDraft.maxRetryIntervalMs)),
       disableCooling: routingDraft.disableCooling,
+      transientCooldownMs: Math.max(0, Math.min(3600, Math.round(routingDraft.transientCooldownSecs))) * 1000,
       restrictFreeAccounts: routingDraft.restrictFreeAccounts,
       immediateSseResponse: routingDraft.immediateSseResponse,
       maxConcurrentImageRequests: Math.max(1, Math.round(routingDraft.maxConcurrentImageRequests)),
@@ -103,15 +109,15 @@ async function saveRoutingOptions(): Promise<void> {
     <Form layout="vertical" :model="routingDraft">
       <FormItem label="核心调度策略">
         <Select v-model:value="routingDraft.routingStrategy" :options="strategyOptions" />
-        <p class="cs-hint" style="margin-top: 6px;">{{ activeStrategyDesc }}</p>
+        <template #extra>{{ activeStrategyDesc }}</template>
       </FormItem>
 
       <div class="cs-form-grid-two">
         <FormItem label="会话亲和过期时间（秒）">
           <InputNumber v-model:value="routingDraft.sessionAffinityTtlSecs" :min="60" :max="86400" />
         </FormItem>
-        <FormItem label="失败切换重试账号数">
-          <InputNumber v-model:value="routingDraft.maxRetryCredentials" :min="0" :max="16" />
+        <FormItem label="失败切换重试账号数（0 为遍历全池）">
+          <InputNumber v-model:value="routingDraft.maxRetryCredentials" :min="0" :max="64" />
         </FormItem>
         <FormItem label="重试等待间隔（ms）">
           <InputNumber v-model:value="routingDraft.maxRetryIntervalMs" :min="0" :max="30000" :step="100" />
@@ -127,6 +133,19 @@ async function saveRoutingOptions(): Promise<void> {
         </FormItem>
       </div>
 
+      <FormItem label="上游过载/瞬时故障冷却上限（秒，0 为不冷却）">
+        <InputNumber
+          v-model:value="routingDraft.transientCooldownSecs"
+          :min="0"
+          :max="3600"
+          :step="5"
+          :disabled="routingDraft.disableCooling"
+        />
+        <template #extra>
+          针对服务端过载（如 overloaded / 5xx / 瞬时限流）等非账号故障的最长冷却时长，默认 30 秒；调低或设为 0 时会立即生效，不影响额度耗尽与 401 鉴权冷却。
+        </template>
+      </FormItem>
+
       <div class="cs-switch-list">
         <label class="cs-switch-row">
           <div>
@@ -134,6 +153,13 @@ async function saveRoutingOptions(): Promise<void> {
             <small>同会话连续请求优先复用同一账号以提升缓存命中率</small>
           </div>
           <Switch v-model:checked="routingDraft.sessionAffinity" />
+        </label>
+        <label class="cs-switch-row">
+          <div>
+            <strong>账号级会话身份隔离</strong>
+            <small>为每个账号独立映射会话、线程、缓存键与安装 ID，避免跨号共享标识触发过载与缓存冲突</small>
+          </div>
+          <Switch v-model:checked="routingDraft.sessionIdentityMapping" />
         </label>
         <label class="cs-switch-row">
           <div>

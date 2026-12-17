@@ -13,12 +13,21 @@ import {
   VuiTooltip as Tooltip,
 } from "vueui";
 import { Drawer, Message } from "../shared/account-controls";
-import { Route, SlidersHorizontal, Users } from "@lucide/vue";
+import { KeyRound, Route, SlidersHorizontal, Users } from "@lucide/vue";
 import { computed, reactive, ref } from "vue";
+import { useRouter } from "vue-router";
 import { useAccountsStore } from "../../stores/accounts";
+import { useAutoLoginStore } from "../../stores/autoLogin";
 import { useCodexServiceStore } from "../../stores/codexService";
 import type { AccountProfileView } from "../../types/accounts";
 import type { AccountHealthState, AccountSpeedTier, AccountUsageStat } from "../../types/codexService";
+import { autoLoginPath } from "../registry";
+import {
+  describeAutoLoginButtonState,
+  findActiveAutoLoginJob,
+  findSavedAutoLogin,
+  type AutoLoginButtonState,
+} from "../accounts/auto-login-match";
 import { planBadgeColor } from "../accounts/profile-format";
 import {
   formatCooldownRemaining,
@@ -36,9 +45,12 @@ import {
   SPEED_TIER_OPTIONS,
 } from "./format";
 
+const router = useRouter();
 const serviceStore = useCodexServiceStore();
 const accountsStore = useAccountsStore();
+const autoLoginStore = useAutoLoginStore();
 const busy = ref(false);
+const reloginAccountId = ref<string | null>(null);
 
 const routingDrawerVisible = ref(false);
 const memberDrawerVisible = ref(false);
@@ -96,6 +108,51 @@ const memberIssues = computed(() => {
 const activeStrategyMeta = computed(() =>
   ROUTING_STRATEGY_OPTIONS.find((item) => item.value === (col.value?.routingStrategy ?? "auto")),
 );
+const transientCooldownLabel = computed(() => {
+  const secs = Math.round((col.value?.transientCooldownMs ?? 30_000) / 1000);
+  return secs <= 0 ? "过载不冷却" : `过载冷却 ≤ ${secs}s`;
+});
+
+function getMemberReloginAction(profile: AccountProfileView): {
+  email: string;
+  state: AutoLoginButtonState;
+} | null {
+  const issue = memberIssues.value.get(profile.id);
+  if (!issue?.needsReauthorize) return null;
+  const saved = findSavedAutoLogin(
+    {
+      accountId: profile.id,
+      email: profile.summary.email,
+      isApiKey: Boolean(profile.apiConfig),
+    },
+    autoLoginStore.saved,
+  );
+  if (!saved) return null;
+  const activeJob = findActiveAutoLoginJob(saved.email, autoLoginStore.state.jobs);
+  return {
+    email: saved.email,
+    state: describeAutoLoginButtonState(activeJob, saved),
+  };
+}
+
+async function handleMemberQuickRelogin(profile: AccountProfileView): Promise<void> {
+  const action = getMemberReloginAction(profile);
+  if (!action) return;
+  if (action.state.mode === "running" || action.state.mode === "pending") {
+    void router.push(autoLoginPath);
+    return;
+  }
+  if (reloginAccountId.value) return;
+  reloginAccountId.value = profile.id;
+  try {
+    await autoLoginStore.reauth(action.email);
+    Message.info(`已发起后台重新登录：${action.email}，完成后将自动恢复账号状态`);
+  } catch (cause) {
+    Message.error(extractErrorMessage(cause));
+  } finally {
+    reloginAccountId.value = null;
+  }
+}
 
 function hasRecoverableCooldown(health: AccountHealthState | undefined): boolean {
   if (!health || health.paused) return false;
@@ -266,7 +323,12 @@ async function saveMemberPolicy(): Promise<void> {
             <Tag size="small" color="blue">{{ activeStrategyMeta?.label || "智能均衡" }}</Tag>
           </Tooltip>
           <Tag size="small">{{ col?.sessionAffinity ? "会话亲和开" : "会话亲和关" }}</Tag>
-          <Tag size="small">重试 {{ col?.maxRetryCredentials ?? 3 }} 次</Tag>
+          <Tag size="small">
+            {{ (col?.maxRetryCredentials ?? 0) === 0 ? "全池故障转移" : `重试 ${col?.maxRetryCredentials} 次` }}
+          </Tag>
+          <Tooltip content="上游过载/5xx 等非账号故障的最长冷却时长（点击右侧调度设置可自定义）">
+            <Tag size="small">{{ transientCooldownLabel }}</Tag>
+          </Tooltip>
           <Tag v-if="col?.restrictFreeAccounts" size="small" color="orange">跳过 Free</Tag>
         </div>
         <div class="cs-panel__actions">
@@ -340,6 +402,24 @@ async function saveMemberPolicy(): Promise<void> {
 
           <div class="cs-member-card__foot">
             <div class="cs-panel__actions">
+              <Tooltip
+                v-if="getMemberReloginAction(profile)"
+                :content="getMemberReloginAction(profile)!.state.tooltip"
+              >
+                <Button
+                  size="small"
+                  :type="getMemberReloginAction(profile)!.state.mode === 'running' ? undefined : 'primary'"
+                  :variant="getMemberReloginAction(profile)!.state.mode === 'running' ? 'soft' : undefined"
+                  :tone="getMemberReloginAction(profile)!.state.mode === 'running' ? 'brand' : undefined"
+                  :loading="reloginAccountId === profile.id || getMemberReloginAction(profile)!.state.mode === 'running'"
+                  @click="handleMemberQuickRelogin(profile)"
+                >
+                  <template v-if="getMemberReloginAction(profile)!.state.mode === 'idle'" #icon-before>
+                    <KeyRound :size="12" />
+                  </template>
+                  {{ getMemberReloginAction(profile)!.state.compactLabel }}
+                </Button>
+              </Tooltip>
               <Button size="small" variant="soft" tone="neutral" @click="openMemberPolicy(profile)">
                 策略设置
               </Button>

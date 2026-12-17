@@ -110,11 +110,15 @@ export interface CodexServiceCollection {
   accountConcurrencyWaitMs: number;
   sessionAffinity: boolean;
   sessionAffinityTtlMs: number;
+  /** 账号级会话/线程/缓存键隔离映射（默认开启，避免跨号共享会话标识）。 */
+  sessionIdentityMapping?: boolean;
   maxRetryCredentials: number;
   maxRetryIntervalMs: number;
   timeouts: ServiceTimeouts;
   activeTimeoutPresetId: string;
   disableCooling: boolean;
+  /** 上游过载 / 5xx / 瞬时限流等非账号故障的最长软冷却时长（毫秒，默认 30000，0 表示不冷却）。 */
+  transientCooldownMs: number;
   restrictFreeAccounts: boolean;
   accountIds: string[];
   pausedAccountIds: string[];

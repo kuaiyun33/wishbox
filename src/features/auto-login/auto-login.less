@@ -461,12 +461,20 @@
 }
 
 .al-row-card__meta {
+  position: relative;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--app-space-3);
-  font-size: var(--app-font-xs);
+  gap: 6px;
+}
+
+.al-row-card__time {
+  position: absolute;
+  right: 0;
   color: var(--app-text-3);
+  font-size: var(--app-font-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .al-row-card__msg {
@@ -501,6 +509,37 @@
   flex-wrap: wrap;
   gap: var(--app-space-1);
   flex: none;
+}
+
+.al-row-card--saved {
+  position: relative;
+
+  .al-row-card__body {
+    gap: var(--app-space-2);
+  }
+
+  .al-row-card__top strong {
+    max-width: calc(100% - 220px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &:has(.al-row-card__actions > :nth-child(4)) .al-row-card__top strong {
+    max-width: calc(100% - 308px);
+  }
+
+  .al-row-card__actions {
+    position: absolute;
+    top: 9px;
+    right: 14px;
+    flex-wrap: nowrap;
+
+    .vui-button {
+      --vui-button-padding-inline: 8px;
+      font-size: var(--app-font-xs);
+    }
+  }
 }
 
 .al-job-status {
@@ -657,9 +696,9 @@
   }
 }
 
-.al-batch-input,
 .al-batch-input.vui-textarea {
-  width: 100%;
+  // VueUI 在可调整大小的文本框上写入固定像素宽度
+  width: 100% !important;
 
   .vui-textarea__field,
   textarea {
@@ -668,6 +707,10 @@
     font-size: 12px;
     line-height: 1.55;
   }
+}
+
+.account-drawer-footer .al-batch-save {
+  margin-inline-start: auto;
 }
 
 .al-toggle-stack {

@@ -9,16 +9,24 @@ import {
   VuiSwitch as Switch,
   VuiTag as Tag,
   VuiTextarea as Textarea,
+  VuiTooltip as Tooltip,
 } from "vueui";
 import { Alert, Drawer, Message, Skeleton, SkeletonLine, Table, TableColumn } from "../shared/account-controls";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { BadgeDollarSign } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { codexServicePath } from "../registry";
+import { autoLoginPath, codexServicePath } from "../registry";
+import { useAutoLoginStore } from "../../stores/autoLogin";
 import { useCodexServiceStore } from "../../stores/codexService";
 import type { AccountProfileView } from "../../types/accounts";
 import type { AccountApiDetail, AccountSpeedTier } from "../../types/codexService";
+import {
+  describeAutoLoginButtonState,
+  findActiveAutoLoginJob,
+  findSavedAutoLogin,
+} from "./auto-login-match";
+import { profileNeedsReauthorization } from "./profile-format";
 import ModelPricingDrawer from "../pricing/ModelPricingDrawer.vue";
 import {
   computeAvgSpeed,
@@ -43,12 +51,57 @@ const emit = defineEmits<{ close: []; changed: [] }>();
 
 const router = useRouter();
 const serviceStore = useCodexServiceStore();
+const autoLoginStore = useAutoLoginStore();
 
 const loading = ref(false);
 const saving = ref(false);
+const reloginBusy = ref(false);
 const error = ref("");
 const detail = ref<AccountApiDetail | null>(null);
 const pricingDrawerVisible = ref(false);
+
+const savedAutoLogin = computed(() =>
+  findSavedAutoLogin(
+    {
+      accountId: props.profile.id,
+      email: props.profile.summary.email,
+      isApiKey: Boolean(props.profile.apiConfig),
+    },
+    autoLoginStore.saved,
+  ),
+);
+const needsReauth = computed(
+  () =>
+    !props.profile.apiConfig &&
+    (profileNeedsReauthorization(props.profile) ||
+      detail.value?.health?.schedulerReason === "unauthorized" ||
+      detail.value?.health?.lastFailureStatus === 401),
+);
+const reloginButtonState = computed(() => {
+  if (!savedAutoLogin.value) return null;
+  const activeJob = findActiveAutoLoginJob(savedAutoLogin.value.email, autoLoginStore.state.jobs);
+  return describeAutoLoginButtonState(activeJob, savedAutoLogin.value);
+});
+
+async function handleQuickRelogin(): Promise<void> {
+  const saved = savedAutoLogin.value;
+  if (!saved || !reloginButtonState.value) return;
+  if (reloginButtonState.value.mode === "running" || reloginButtonState.value.mode === "pending") {
+    emit("close");
+    void router.push(autoLoginPath);
+    return;
+  }
+  if (reloginBusy.value) return;
+  reloginBusy.value = true;
+  try {
+    await autoLoginStore.reauth(saved.email);
+    Message.info(`已发起后台重新登录：${saved.email}，完成后将自动恢复账号状态`);
+  } catch (cause) {
+    Message.error(extractErrorMessage(cause));
+  } finally {
+    reloginBusy.value = false;
+  }
+}
 
 let unlistenPricing: UnlistenFn | null = null;
 let disposed = false;
@@ -360,7 +413,17 @@ function goToCodexService(): void {
     </div>
 
     <template #footer>
-      <Button type="primary" @click="goToCodexService">前往 Codex 服务页</Button>
+      <Tooltip v-if="needsReauth && reloginButtonState" :content="reloginButtonState.tooltip">
+        <Button
+          type="primary"
+          :icon-before="reloginButtonState.mode === 'idle' ? 'v-key-round' : undefined"
+          :loading="reloginBusy || reloginButtonState.mode === 'running'"
+          @click="handleQuickRelogin"
+        >
+          {{ reloginButtonState.label }}
+        </Button>
+      </Tooltip>
+      <Button :type="needsReauth && reloginButtonState ? undefined : 'primary'" @click="goToCodexService">前往 Codex 服务页</Button>
       <Button v-if="detail?.inPool" :loading="saving" @click="togglePaused">
         {{ detail.paused ? "恢复 API 调度" : "暂停 API 调度" }}
       </Button>

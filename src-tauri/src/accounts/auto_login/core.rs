@@ -31,12 +31,11 @@ pub(crate) struct BatchItem {
     pub(crate) parsed: ParsedCredential,
 }
 
-/// 批量解析中无法识别的行
+/// 批量解析错误只返回原始行号和原因，避免回传凭据明文
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BatchParseError {
     pub(crate) index: usize,
-    pub(crate) line: String,
     pub(crate) error: String,
 }
 
@@ -214,18 +213,17 @@ pub(crate) fn parse_batch(value: &str) -> Result<ParsedBatch, String> {
         return Err("批量文本过长，请分批提交".to_string());
     }
     let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized
-        .split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let total = lines.len();
+    let mut total = 0;
     let mut items = Vec::new();
     let mut errors = Vec::new();
     let mut duplicates = Vec::new();
     let mut seen = HashSet::new();
 
-    for (index, line) in lines.into_iter().enumerate() {
+    for (index, line) in normalized.split('\n').map(str::trim).enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        total += 1;
         if line.starts_with('#') {
             continue;
         }
@@ -245,19 +243,16 @@ pub(crate) fn parse_batch(value: &str) -> Result<ParsedBatch, String> {
                     parsed,
                 });
             }
-            Err(error) => {
-                let preview = if line.chars().count() > 120 {
-                    format!("{}…", line.chars().take(120).collect::<String>())
-                } else {
-                    line.to_string()
-                };
-                errors.push(BatchParseError {
-                    index,
-                    line: preview,
-                    error,
-                });
-            }
+            Err(error) => errors.push(BatchParseError { index, error }),
         }
+    }
+
+    if items.is_empty() {
+        let detail = errors
+            .first()
+            .map(|err| format!("，第 {} 行：{}", err.index + 1, err.error))
+            .unwrap_or_default();
+        return Err(format!("没有可用的密钥账号串{detail}"));
     }
 
     Ok(ParsedBatch {

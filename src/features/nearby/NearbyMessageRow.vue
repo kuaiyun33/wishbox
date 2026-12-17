@@ -24,8 +24,30 @@
       </button>
 
       <template v-if="message.kind === 'text'">
-        <a v-if="url" :href="url" @click.prevent="$emit('link', url)">{{ message.text }}</a>
-        <template v-else>{{ message.text }}</template>
+        <span v-if="!links.standalone" class="nearby-message-text">
+          <template v-for="(part, index) in links.parts" :key="index">
+            <a v-if="part.url" :href="part.url.href" :title="part.url.href" @click.prevent="$emit('link', part.url.href)">{{ part.text }}</a>
+            <template v-else>{{ part.text }}</template>
+          </template>
+        </span>
+        <a
+          v-if="card"
+          class="nearby-link-card"
+          :href="card.href"
+          :title="card.href"
+          @click.prevent="$emit('link', card.href)"
+        >
+          <span class="nearby-link-copy">
+            <strong>{{ card.title }}</strong>
+            <span v-if="card.description" class="nearby-link-description">{{ card.description }}</span>
+            <span class="nearby-link-source">
+              <Link2 :size="13" aria-hidden="true" />
+              <span>{{ card.source }}</span>
+              <ArrowUpRight :size="12" aria-hidden="true" />
+            </span>
+          </span>
+          <img v-if="card.image" :key="card.href" :src="card.image" alt="" decoding="async" draggable="false" @error="hideCover" />
+        </a>
       </template>
 
       <template v-else>

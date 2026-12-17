@@ -142,7 +142,19 @@
 .accounts-empty { padding: 64px var(--app-space-6); background: var(--app-surface); border-radius: var(--app-radius-lg); }
 .accounts-export-list { display: flex; flex-direction: column; gap: var(--app-space-2); max-height: 260px; overflow: auto; margin-bottom: var(--app-space-3); }
 .accounts-file-input { display: none; }
-.accounts-import-file { display: flex; align-items: center; flex-wrap: wrap; gap: var(--app-space-2); margin-bottom: var(--app-space-3); min-width: 0; > .accounts-muted { min-width: 0; overflow-wrap: anywhere; } }
+.accounts-import-file {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+  margin-bottom: var(--app-space-3);
+  min-width: 0;
+  > .accounts-muted { min-width: 0; overflow-wrap: anywhere; }
+  > .vui-select { flex: 1 1 160px; min-width: 0; }
+}
+.code-editor.accounts-import-editor .cm-editor {
+  height: clamp(120px, calc(100vh - 440px), 400px);
+}
 
 .account-detail-stack { display: flex; flex-direction: column; gap: var(--app-space-3); }
 .account-detail-section { display: flex; flex-direction: column; gap: var(--app-space-2); padding: var(--app-space-3); border-radius: var(--app-radius-md); background: var(--app-fill); }
@@ -186,6 +198,37 @@
     margin-top: 2px;
     font-size: 11px;
     color: var(--app-text-3);
+  }
+}
+
+.accounts-quick-relogin-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--app-space-3);
+  margin-bottom: var(--app-space-3);
+  padding: 10px 12px;
+  border-radius: var(--app-radius-md);
+  background: color-mix(in srgb, var(--app-accent) 8%, var(--app-fill));
+  border: 1px solid color-mix(in srgb, var(--app-accent) 26%, transparent);
+
+  &__copy {
+    min-width: 0;
+    flex: 1;
+
+    strong {
+      display: block;
+      font-size: var(--app-font-sm);
+      font-weight: 600;
+      color: var(--app-text);
+    }
+
+    small {
+      display: block;
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--app-text-2);
+    }
   }
 }
 
@@ -853,6 +896,65 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(80px, 1fr));
   gap: 8px;
+}
+
+.api-health-cooldown-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid var(--app-divider);
+  background: var(--app-fill);
+}
+
+.api-health-cooldown-bar__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+
+  small {
+    font-size: 11px;
+    color: var(--app-text-3);
+    line-height: 1.4;
+  }
+}
+
+.api-health-cooldown-bar__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--app-font-xs);
+  color: var(--app-text);
+
+  svg {
+    flex: none;
+    color: var(--app-text-3);
+  }
+
+  strong {
+    font-weight: 600;
+  }
+}
+
+.api-health-cooldown-bar__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+
+  .vui-input-number {
+    width: 84px;
+  }
+}
+
+.api-health-cooldown-bar__unit {
+  font-size: var(--app-font-xs);
+  color: var(--app-text-3);
 }
 
 .api-health-stat {

@@ -367,7 +367,9 @@ const mock = () => {
       createdAt: Date.now() - 86400000,
       updatedAt: Date.now() - 1800000,
       lastLoginAt: null,
-      lastError: "账号已被删除、封禁或停用：身份验证错误 你没有账户，因为该账户已被删除或停用。如果你认为这是错误，请通过我们的帮助中心 help.openai.com 联系我们。",
+      lastError: "账号已被删除、封禁或停用。该账号当前无法使用，请查看此前收到的通知，了解账号状态变更的时间和原因。" +
+        "如果没有收到通知，请检查邮件是否被归类到其他文件夹。联系支持团队时，请提供遇到问题的时间、页面提示和相关的请求编号。" +
+        "如果你认为这是错误，请通过我们的帮助中心 help.openai.com 联系我们。",
       errorCode: "banned",
       lastScreenshotPath: "/tmp/fixture-auto-login-banned.png",
       failCount: 3,
@@ -690,6 +692,13 @@ const mock = () => {
         }
         case "settings_load":
           return settings;
+        case "nearby_settings":
+          return { profile: null, receiveFolder: "" };
+        case "doubao_media_get_alert":
+          return {
+            active: null, soundEnabled: false, totalAnomalyCount: 0,
+            highestSeverity: null, summaryText: "", lastDismissReason: null, updatedAt: day,
+          };
         case "settings_take_snaptrans_notices":
           return pendingNotices.splice(0);
         case "snaptrans_permission":
@@ -746,6 +755,17 @@ const mock = () => {
           }
           target.usage.availableResetCount = 0;
           return { outcome: "reset" };
+        }
+        case "accounts_add_auth_json_profile": {
+          for (const [index, text] of args.documents.entries()) {
+            accountStore.profiles.push({
+              ...profile,
+              id: `fixture-json-${index}`,
+              alias: JSON.parse(text).name,
+              apiConfig: null,
+            });
+          }
+          return { added: args.documents.length, updated: 0 };
         }
         case "accounts_add_api_profile": {
           accountStore.profiles.push({
@@ -1039,18 +1059,20 @@ const mock = () => {
           return structuredClone(autoLoginState);
         case "accounts_auto_login_saved_list":
           return structuredClone(autoLoginSaved);
+        case "accounts_auto_login_save_batch":
         case "accounts_auto_login_batch": {
+          const saveOnly = cmd === "accounts_auto_login_save_batch";
           const lines = String(args.text || "")
             .split(/\r?\n/)
             .map((l) => l.trim())
             .filter((l) => l && !l.startsWith("#"));
-          const queuedEmails = lines.map((line, i) => line.split("----")[0] || `auto${i}@example.invalid`);
-          for (const email of queuedEmails) {
-            if (args.save !== false && !autoLoginSaved.some((r) => r.email === email)) {
+          const emails = lines.map((line, i) => line.split("----")[0] || `auto${i}@example.invalid`);
+          for (const email of emails) {
+            if ((saveOnly || args.save !== false) && !autoLoginSaved.some((r) => r.email === email)) {
               autoLoginSaved.unshift({
                 email,
                 profileId: null,
-                enabled: true,
+                enabled: !saveOnly,
                 hasPickupUrl: false,
                 createdAt: Date.now(),
                 updatedAt: Date.now(),
@@ -1061,6 +1083,7 @@ const mock = () => {
                 nextAttemptAt: null,
               });
             }
+            if (saveOnly) continue;
             autoLoginState.jobs.push({
               id: `job-${Date.now()}-${email}`,
               email,
@@ -1082,8 +1105,13 @@ const mock = () => {
               finishedAt: Date.now(),
             });
           }
-          window.__fixture.fire("codex-auto-login://state", structuredClone(autoLoginState));
-          return { queued: queuedEmails.length, errors: [], duplicates: [] };
+          if (!saveOnly) window.__fixture.fire("codex-auto-login://state", structuredClone(autoLoginState));
+          return {
+            saved: saveOnly || args.save !== false ? emails.length : 0,
+            queued: saveOnly ? 0 : emails.length,
+            errors: [],
+            duplicates: [],
+          };
         }
         case "accounts_auto_login_start_saved":
         case "accounts_auto_login_reauth": {
@@ -2111,12 +2139,14 @@ try {
       "span",
       ".vui-pagination__navigation,.vui-pagination__input-navigation",
     );
+    assert.equal(await ev('document.querySelector(".accounts-grid").childElementCount'), 10);
     await ev(
       `document.querySelector('.accounts-footer button[aria-label="下一页"]').click()`,
     );
     await waitFor(
       'document.querySelector(".accounts-grid")?.innerText.includes("分页测试账号 13")',
     );
+    assert.equal(await ev('document.querySelector(".accounts-grid").childElementCount'), 5);
     console.log("Codex count and functional pagination share one row PASS");
     // 校验左侧菜单顺序：Codex 账号 -> Codex 服务 -> Codex 登录 -> Antigravity
     const navOrder = await ev(
@@ -2326,6 +2356,48 @@ try {
     console.log("Codex Service page tabs, modals/drawers, start/stop and capsule toggle PASS");
   } catch (e) {
     failures.push("Codex: " + e.message);
+  }
+  try {
+    await ev('__fixture.setCodexCount(1)');
+    await resize(840, 560);
+    await cmd("Page.navigate", { url: origin + "/#/accounts" });
+    await waitFor('!!document.querySelector(".accounts-grid")');
+    await clickText("main button", "添加账号");
+    await waitFor(`!!document.querySelector('[role="dialog"] .vui-tabs__item')`);
+    await clickText(drawer + " .vui-tabs__item", "Token / JSON");
+    await waitFor(`!!document.querySelector('.accounts-file-input[multiple]')`);
+    await ev(`(() => {
+      const input = document.querySelector(".accounts-file-input");
+      const files = new DataTransfer();
+      for (const name of ["Alpha", "Beta", "Gamma"]) {
+        files.items.add(new File([JSON.stringify({ name })], name + ".json", { type: "application/json" }));
+      }
+      input.files = files.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await waitFor(`document.querySelector(".cm-content")?.innerText.includes("Alpha") &&
+      document.querySelector(".accounts-import-file")?.innerText.includes("已选 3 个文件")`);
+    await wait(350);
+    await captureTheme("codex-import-files");
+    await ev('document.querySelector(".accounts-import-file .vui-select").click()');
+    await waitFor('document.querySelectorAll(".vui-select__option").length === 3');
+    await clickText(".vui-select__option", "2. Beta.json");
+    await waitFor('document.querySelector(".cm-content")?.innerText.includes("Beta")');
+    await clickText(".accounts-import-file button", "移除当前文件");
+    await waitFor('document.querySelector(".cm-content")?.innerText.includes("Gamma")');
+    await clickText(drawerBody + " button", "导入全部 2 个文件");
+    await waitFor('!document.querySelector("[role=dialog]") && document.querySelector(".accounts-grid")?.innerText.includes("Gamma")');
+    assert.deepEqual(await ev(`__fixture.calls
+      .filter(([cmd]) => cmd === "accounts_add_auth_json_profile")
+      .map(([, args]) => [args.alias, args.documents.map(text => JSON.parse(text).name)])`),
+      [[null, ["Alpha", "Gamma"]]]);
+    assert.deepEqual(await ev(`__fixture.calls.filter(([cmd]) => cmd === "codex_service_append_members").at(-1)[1].accountIds`),
+      ["fixture-json-0", "fixture-json-1"]);
+    console.log("Codex multi-file selection, preview, removal and single batch import PASS");
+  } catch (e) {
+    failures.push("Codex JSON import: " + e.message);
+  } finally {
+    await resize(1040, 720);
   }
   try {
     await cmd("Page.navigate", { url: origin + "/#/doubao-media" });
@@ -2967,10 +3039,10 @@ try {
     assert.deepEqual(
       await ev(`[...document.querySelectorAll(${JSON.stringify(captureActions)})]
       .map(button => button.textContent.trim())`),
-      ["刷新"],
+      ["开始截图", "刷新"],
     );
     await waitFor(`(() => {
-      const button = document.querySelector(${JSON.stringify(captureActions)});
+      const button = document.querySelectorAll(${JSON.stringify(captureActions)})[1];
       return button.querySelector(".vui-icon--v-refresh-cw") &&
         button.offsetWidth > button.offsetHeight && parseFloat(getComputedStyle(button).borderTopWidth) > 0;
     })()`);
@@ -2987,7 +3059,7 @@ try {
     await waitFor(`${refreshCalls("snaptrans_permission")} > ${permissionReads} &&
       ${refreshCalls("settings_load")} > ${settingsReads}`);
     console.log(
-      "Capture toolbar keeps only a labeled refresh button and re-reads settings and permission PASS",
+      "Capture toolbar offers capture and refresh, re-reads settings and permission PASS",
     );
     await ev(
       'document.querySelector(".snaptrans-hotkey .wishbox-hotkey-menu-icon").click()',
@@ -3083,6 +3155,12 @@ try {
     await ev(`document.querySelector('.wishbox-nav .wishbox-nav__item[aria-label="Codex 登录"]').click()`);
     await waitFor('document.querySelector(".al-hero h1")?.textContent.trim() === "Codex 登录"');
     await waitFor('document.querySelector(\'[data-testid="auto-login-saved-list"]\')?.innerText.includes("saved-demo@example.invalid")');
+    const savedRow = 'document.querySelector(\'[data-testid="auto-login-saved-list"] li\')';
+    await waitFor(`${savedRow}.querySelectorAll(".al-row-card__meta .vui-tag__icon svg use").length === 2`);
+    const tagColors = await ev(`[...${savedRow}.querySelectorAll(".al-row-card__meta .vui-tag")].map(tag => getComputedStyle(tag).color)`);
+    assert.equal(new Set(tagColors).size, 2);
+    assert.match(await ev(`${savedRow}.querySelector("time.al-row-card__time").innerText`), /^\d{2}\/\d{2}\s+\d{2}:\d{2}$/);
+    assert.equal(await ev(`${savedRow}.nextElementSibling.querySelector(".al-row-card__time").innerText`), "尚未完成首次登录");
     // 长错误提示使用 VueUI Typography 默认折叠 2 行并支持展开/收起
     await waitFor(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error.vui-typography .vui-typography__expand')?.textContent?.trim() === '展开'`);
     const collapsedErrHeight = await ev(`document.querySelector('[data-testid="auto-login-saved-list"] .al-row-card__error').getBoundingClientRect().height`);
@@ -3102,6 +3180,18 @@ try {
     for (const width of [1040, 840]) {
       await resize(width, 720);
       await wait(40);
+      assert.ok(await ev(`[...document.querySelectorAll('[data-testid="auto-login-saved-list"] li')].every(row => {
+        const actions = row.querySelector(".al-row-card__actions");
+        const time = row.querySelector(".al-row-card__time");
+        const buttons = actions.getBoundingClientRect();
+        const stamp = time.getBoundingClientRect();
+        const style = getComputedStyle(actions);
+        return style.position === "absolute" && style.opacity === "1" && style.pointerEvents === "auto"
+          && getComputedStyle(time).position === "absolute" && !time.closest(".vui-tag")
+          && Math.abs(buttons.right - stamp.right) < 1 && buttons.bottom <= stamp.top
+          && row.querySelector("strong").getBoundingClientRect().right < buttons.left
+          && [...row.querySelectorAll(".al-row-card__meta .vui-tag")].every(tag => tag.getBoundingClientRect().right < stamp.left);
+      })`), `已存密钥串的常显操作与时间应靠右对齐且不遮挡正文（${width}px）`);
       assert.equal(
         await ev('document.querySelector(".wishbox-content").scrollWidth - document.querySelector(".wishbox-content").clientWidth'),
         0,
@@ -3114,6 +3204,13 @@ try {
     await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '批量自动登录'`);
     await wait(350);
     await captureTheme("auto-login-batch-drawer");
+    await assertDrawerFooter(["开始批量登录", "清空", "取消", "只保存信息"]);
+    assert.ok(await ev(`(() => {
+      const button = document.querySelector('[data-testid="auto-login-save-only-btn"]');
+      const footer = button.closest(".vui-drawer-footer");
+      const right = footer.getBoundingClientRect().right - parseFloat(getComputedStyle(footer).paddingRight);
+      return button.disabled && Math.abs(button.getBoundingClientRect().right - right) < 1;
+    })()`), "无输入时只保存信息按钮应禁用并靠右对齐");
     await input('[aria-label="批量密钥账号串输入框"]', 'batch-one@example.invalid----Pass#1----JBSWY3DPEHPK3PXP\nbatch-two@example.invalid----Pass#2----KRSXG5CTMVRXEZLU');
     await ev(`document.querySelector('[data-testid="auto-login-start-btn"]').click()`);
     await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_batch")');
@@ -3122,6 +3219,23 @@ try {
     await assertMemberBadgeIcon('[data-testid="auto-login-job-list"] [data-testid="al-job-plan-badge"]');
     await wait(200);
     await captureTheme("auto-login-queue-tab");
+    // 从登录队列打开抽屉，关闭随登录保存的选项后仍可单独保存
+    await ev(`document.querySelector('[data-testid="auto-login-open-batch-btn"]').click()`);
+    await waitFor(`!!document.querySelector('[data-testid="auto-login-save-only-btn"]')`);
+    await ev(`document.querySelector('[aria-label="批量登录时加密保存到本机"]').click()`);
+    await input('[aria-label="批量密钥账号串输入框"]', "save-only@example.invalid----fixture----JBSWY3DPEHPK3PXP");
+    await ev(`document.querySelector('[data-testid="auto-login-save-only-btn"]').click()`);
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await waitFor(`document.querySelector('[data-testid="auto-login-saved-list"]')?.innerText.includes("save-only@example.invalid")`);
+    assert.deepEqual(await ev(`__fixture.calls
+      .filter(([cmd]) => ["accounts_auto_login_batch", "accounts_auto_login_save_batch"].includes(cmd))
+      .map(([cmd, args]) => [cmd, Object.keys(args).sort()])`), [
+      ["accounts_auto_login_batch", ["joinApiPool", "save", "text"]],
+      ["accounts_auto_login_save_batch", ["text"]],
+    ]);
+    assert.ok(await ev(`[...document.querySelectorAll('.al-row-card')].some(row =>
+      row.innerText.includes('save-only@example.invalid') && row.innerText.includes('仅手动登录') &&
+      row.innerText.includes('立即登录'))`));
     // 邮箱验证码补录抽屉
     await ev('__fixture.triggerAutoLoginPending("batch-need@example.invalid")');
     await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '补录邮箱验证码'`);

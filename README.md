@@ -40,4 +40,4 @@ npm run tauri -- build --bundles app
 
 ## UI 组件来源
 
-`vendor/sukeyun-vueui-0.1.0-9dcec25a.tgz` 是团队 `cloud-en/vueui` 的本地构建快照（包含组件、样式、图标和许可证）。应用通过本地 `vueui` 别名引用整个包，安装时不需要访问私有 npm 源。构建与恢复方法见 [VueUI 更新记录](docs/vueui-update.md)。
+`vendor/sukeyun-vueui-0.1.0-f223fac9.tgz` 是团队 `verlan/vueui` 的本地构建快照（包含组件、样式、图标和许可证）。应用通过本地 `vueui` 别名引用整个包，安装时不需要访问私有 npm 源。构建与恢复方法见 [VueUI 更新记录](docs/vueui-update.md)。

@@ -627,11 +627,12 @@
 }
 
 .mm-list-scroll {
+  --mm-card-gap: 6px;
   display: flex;
   flex-direction: column;
   flex: 1 1 0%;
   min-height: 0;
-  gap: 6px;
+  gap: var(--mm-card-gap);
   overflow-y: auto;
   overflow-x: hidden;
   padding: 10px 8px;
@@ -639,10 +640,6 @@
 
 .mm-list-empty {
   padding: 40px 12px;
-}
-
-.mm-card.is-menu-open {
-  border-color: color-mix(in srgb, var(--app-accent) 46%, transparent);
 }
 
 .mm-ctx-item {
@@ -670,16 +667,28 @@
 }
 
 .mm-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 10px 11px;
-  border: 1px solid transparent;
+  padding: 11px 12px;
   border-radius: 8px;
   background: transparent;
   cursor: pointer;
   outline: none;
-  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  transition: background-color 120ms ease;
+}
+
+/* 仅在两条普通备忘之间画短线，选中项上下保留完整留白 */
+.mm-card:not(.is-active, .is-checked, .is-menu-open) + .mm-card:not(.is-active, .is-checked, .is-menu-open)::before {
+  content: "";
+  position: absolute;
+  top: calc(var(--mm-card-gap) / -2);
+  inset-inline: var(--app-space-3);
+  height: 1px;
+  background: linear-gradient(to right, transparent, var(--app-text) 10% 90%, transparent);
+  opacity: 0.18;
+  pointer-events: none;
 }
 
 .mm-card:hover {
@@ -688,12 +697,16 @@
 
 .mm-card.is-active {
   background: var(--app-surface);
-  border-color: var(--app-border);
-  box-shadow: var(--app-shadow-card);
 }
 
+.mm-card.is-menu-open,
 .mm-card.is-checked {
   background: var(--app-nav-active-bg);
+}
+
+.mm-card:focus-visible .mm-card__title {
+  text-decoration: underline var(--app-accent-text) 2px;
+  text-underline-offset: 2px;
 }
 
 .mm-card__head {

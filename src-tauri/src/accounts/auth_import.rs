@@ -9,14 +9,46 @@ pub(crate) struct AuthImportEntry {
     pub(crate) alias: Option<String>,
 }
 
-/// 支持原生 auth.json、扁平凭据、账号数组及 sub2api v1，整批校验并按身份去重。
+/// 先校验所有文档，再按账号身份去重，同一身份保留最后一份凭据
 pub(crate) fn parse_auth_import(
-    text: &str,
+    documents: &[String],
     alias: Option<String>,
 ) -> Result<Vec<AuthImportEntry>, String> {
-    if text.len() > MAX_IMPORT_BYTES {
-        return Err("账号 JSON 不能超过 10 MB".into());
+    if documents.is_empty() {
+        return Err("请提供账号 JSON".into());
     }
+    if documents.iter().map(String::len).sum::<usize>() > MAX_IMPORT_BYTES {
+        return Err("账号 JSON 合计不能超过 10 MB".into());
+    }
+    let mut normalized = Vec::new();
+    let mut positions = std::collections::HashMap::new();
+    for (file_index, text) in documents.iter().enumerate() {
+        let source = if documents.len() > 1 {
+            format!("第 {} 个文件，", file_index + 1)
+        } else {
+            String::new()
+        };
+        let entries = parse_document(text).map_err(|error| format!("{source}{error}"))?;
+        let single = documents.len() == 1 && entries.len() == 1;
+        for (index, entry) in entries.into_iter().enumerate() {
+            let (identity, mut entry) = normalize_entry(entry)
+                .map_err(|error| format!("{source}第 {} 个账号：{error}", index + 1))?;
+            if single && alias.as_ref().is_some_and(|value| !value.trim().is_empty()) {
+                entry.alias = alias.clone();
+            }
+            if let Some(&position) = positions.get(&identity) {
+                normalized[position] = entry;
+            } else {
+                positions.insert(identity, normalized.len());
+                normalized.push(entry);
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// 拆分单份 auth.json、扁平凭据、账号数组或 sub2api v1 导出
+fn parse_document(text: &str) -> Result<Vec<Value>, String> {
     let root: Value =
         serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|error| {
             // serde 的原始错误可能包含输入片段；只返回位置，避免凭据进入错误提示和日志。
@@ -26,45 +58,26 @@ pub(crate) fn parse_auth_import(
                 error.column()
             )
         })?;
-    let entries = if let Some(entries) = root.as_array() {
-        entries.clone()
-    } else if root.get("type").and_then(Value::as_str) == Some("sub2api-data") {
-        if root.get("version").and_then(Value::as_u64) != Some(1) {
-            return Err("仅支持 sub2api-data version 1".into());
+    let entries = match root {
+        Value::Array(entries) => entries,
+        Value::Object(mut object)
+            if object.get("type").and_then(Value::as_str) == Some("sub2api-data") =>
+        {
+            if object.get("version").and_then(Value::as_u64) != Some(1) {
+                return Err("仅支持 sub2api-data version 1".into());
+            }
+            let Some(Value::Array(accounts)) = object.remove("accounts") else {
+                return Err("sub2api 导出缺少 accounts 数组".into());
+            };
+            accounts
         }
-        root.get("accounts")
-            .and_then(Value::as_array)
-            .ok_or("sub2api 导出缺少 accounts 数组")?
-            .clone()
-    } else if root.is_object() {
-        vec![root]
-    } else {
-        return Err("请提供账号对象、账号数组或 sub2api 导出 JSON".into());
+        Value::Object(_) => vec![root],
+        _ => return Err("请提供账号对象、账号数组或 sub2api 导出 JSON".into()),
     };
     if entries.is_empty() {
         return Err("JSON 中没有可导入的账号".into());
     }
-    let single_alias = (entries.len() == 1).then_some(alias).flatten();
-    let mut normalized: Vec<(String, AuthImportEntry)> = Vec::new();
-    let mut positions = std::collections::HashMap::new();
-    for (index, entry) in entries.into_iter().enumerate() {
-        let (identity, mut entry) =
-            normalize_entry(entry).map_err(|error| format!("第 {} 个账号：{error}", index + 1))?;
-        if single_alias
-            .as_ref()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            entry.alias = single_alias.clone();
-        }
-        // 同批重复身份以最后一份凭据为准，统计只计算唯一账号。
-        if let Some(&position) = positions.get(&identity) {
-            normalized[position] = (identity, entry);
-        } else {
-            positions.insert(identity.clone(), normalized.len());
-            normalized.push((identity, entry));
-        }
-    }
-    Ok(normalized.into_iter().map(|(_, entry)| entry).collect())
+    Ok(entries)
 }
 
 fn normalize_entry(entry: Value) -> Result<(String, AuthImportEntry), String> {

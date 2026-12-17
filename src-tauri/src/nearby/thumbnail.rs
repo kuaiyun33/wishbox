@@ -34,19 +34,9 @@ pub async fn generate(path: &Path, name: &str) -> Option<Thumbnail> {
     static GENERATORS: Semaphore = Semaphore::const_new(2);
     const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
 
-    let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
-    let kind = match extension.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tif" | "tiff" => {
-            "image"
-        }
-        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" => "video",
-        "pdf" => "pdf",
-        "mp3" | "wav" | "aac" | "m4a" | "flac" | "aiff" => "audio",
-        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "txt" | "md"
-        | "csv" | "rtf" | "pages" | "numbers" | "key" => "document",
-        _ => return None,
-    };
     let permit = GENERATORS.acquire().await.ok()?;
+    let format = super::files::PreviewFormat::detect(path, name).await?;
+    let kind = format.kind;
     let (send, receive) = oneshot::channel();
     autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
@@ -82,7 +72,6 @@ pub async fn generate(path: &Path, name: &str) -> Option<Thumbnail> {
             },
         );
         // SAFETY: The request owns its URL and Quick Look copies the completion block.
-        // Use the shared file's original extension when the locally saved name was truncated.
         unsafe {
             let request =
                 QLThumbnailGenerationRequest::initWithFileAtURL_size_scale_representationTypes(
@@ -93,7 +82,7 @@ pub async fn generate(path: &Path, name: &str) -> Option<Thumbnail> {
                     QLThumbnailGenerationRequestRepresentationTypes::Thumbnail,
                 );
             if let Some(content_type) =
-                UTType::typeWithFilenameExtension(&NSString::from_str(&extension))
+                UTType::typeWithFilenameExtension(&NSString::from_str(&format.extension))
             {
                 request.setContentType(Some(&content_type));
             }
@@ -133,5 +122,16 @@ mod tests {
                 .unwrap()
                 .starts_with(b"\x89PNG\r\n\x1a\n")
         );
+    }
+
+    #[tokio::test]
+    async fn thumbnail_detects_truncated_extension() {
+        let directory = tempfile::tempdir().unwrap();
+        let name = format!("{}.", "x".repeat(79));
+        let path = directory.path().join(&name);
+        std::fs::write(&path, include_bytes!("../../icons/128x128.png")).unwrap();
+        let image = generate(&path, &name).await.unwrap();
+        assert_eq!(image.kind, "image");
+        assert!(image.width >= 128 && image.height >= 128);
     }
 }

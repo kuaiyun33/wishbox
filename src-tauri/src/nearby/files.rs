@@ -40,6 +40,7 @@ async fn checksum(path: &Path) -> Result<String, String> {
     .map_err(display)?
 }
 
+/// 清理文件名并限制长度，截短长文件名时保留完整后缀。
 fn safe_name(name: &str) -> String {
     let name: String = name
         .chars()
@@ -53,10 +54,15 @@ fn safe_name(name: &str) -> String {
         .collect();
     let name = name.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if name.is_empty() {
-        "附件".into()
-    } else {
-        name.chars().take(80).collect()
+        return "附件".into();
     }
+    let (stem, suffix) = name
+        .rfind('.')
+        .filter(|&at| name.len() - at <= 17)
+        .map_or((name, ""), |at| name.split_at(at));
+    let mut short: String = stem.chars().take(80 - suffix.chars().count()).collect();
+    short.truncate(short.floor_char_boundary(255 - suffix.len()));
+    format!("{}{suffix}", short.trim_end_matches(['.', ' ']))
 }
 
 async fn send_files(
@@ -526,27 +532,70 @@ pub struct Preview {
     pub data: String,
 }
 
+/// 系统缩略图和聊天原图共用的附件格式。
+pub(super) struct PreviewFormat {
+    pub extension: String,
+    pub kind: &'static str,
+    mime: Option<&'static str>,
+}
+
+impl PreviewFormat {
+    /// 只允许预览已支持的文件类型，内嵌显示另受 WebView 解码能力限制。
+    fn from_extension(extension: &str) -> Option<Self> {
+        let extension = extension.to_ascii_lowercase();
+        let (kind, mime) = match extension.as_str() {
+            "jpg" | "jpeg" | "jpe" | "jfif" => ("image", Some("image/jpeg")),
+            "png" => ("image", Some("image/png")),
+            "gif" => ("image", Some("image/gif")),
+            "webp" => ("image", Some("image/webp")),
+            "bmp" => ("image", Some("image/bmp")),
+            "avif" => ("image", Some("image/avif")),
+            "heic" | "heif" | "tif" | "tiff" | "jp2" | "jxl" => ("image", None),
+            "mp4" | "m4v" => ("video", Some("video/mp4")),
+            "mov" => ("video", Some("video/quicktime")),
+            "webm" => ("video", Some("video/webm")),
+            "mkv" | "avi" => ("video", None),
+            "pdf" => ("pdf", None),
+            "mp3" | "wav" | "aac" | "m4a" | "flac" | "aiff" | "ogg" => ("audio", None),
+            "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "txt"
+            | "md" | "csv" | "rtf" | "pages" | "numbers" | "key" => ("document", None),
+            _ => return None,
+        };
+        Some(Self {
+            extension,
+            kind,
+            mime,
+        })
+    }
+
+    /// 优先使用原始后缀，后缀缺失或不认识时只读取文件头，不改动本机副本。
+    pub async fn detect(path: &Path, name: &str) -> Option<Self> {
+        if let Some(format) = Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(Self::from_extension)
+        {
+            return Some(format);
+        }
+        let path = path.to_owned();
+        let detected = tokio::task::spawn_blocking(move || infer::get_from_path(path))
+            .await
+            .ok()?
+            .ok()??;
+        Self::from_extension(detected.extension())
+    }
+}
+
 /// 限制内嵌预览数据量，大文件由系统应用打开。
 pub async fn preview(app: &AppHandle, id: Uuid) -> Result<Option<Preview>, String> {
     let Ok(item) = local_copy(app, id) else {
         return Ok(None);
     };
-    let ext = item
-        .path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
-        "webm" => "video/webm",
-        _ => return Ok(None),
+    let Some(mime) = PreviewFormat::detect(&item.path, &item.name)
+        .await
+        .and_then(|format| format.mime)
+    else {
+        return Ok(None);
     };
     let file = tokio::fs::File::open(&item.path).await.map_err(display)?;
     let max_bytes = 12 * 1024 * 1024;
@@ -565,4 +614,33 @@ pub async fn preview(app: &AppHandle, id: Uuid) -> Result<Option<Preview>, Strin
         mime: mime.into(),
         data: STANDARD.encode(data),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_names_keep_extensions_within_limits() {
+        for stem in ["x".repeat(79), "🌄".repeat(100)] {
+            let name = safe_name(&format!("{stem}.JPG"));
+            assert!(name.ends_with(".JPG"));
+            assert!(name.chars().count() <= 80 && name.len() <= 255);
+        }
+        assert_eq!(safe_name("旅行 照片.jpg"), "旅行 照片.jpg");
+        assert_eq!(safe_name("..."), "附件");
+        assert_eq!(safe_name("../ab:c.png"), "_ab_c.png");
+    }
+
+    #[tokio::test]
+    async fn missing_extension_uses_media_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.");
+        std::fs::write(&path, [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).unwrap();
+        let format = PreviewFormat::detect(&path, "photo.").await.unwrap();
+        assert_eq!(format.extension, "jpg");
+        assert_eq!(format.mime, Some("image/jpeg"));
+        std::fs::write(&path, b"not an image").unwrap();
+        assert!(PreviewFormat::detect(&path, "photo.").await.is_none());
+    }
 }

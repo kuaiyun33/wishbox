@@ -73,10 +73,15 @@ export function messageSnippet(message: NearbyMessage): string {
   return message.kind === "file" ? `[文件] ${message.name ?? "附件"}` : message.text ?? "";
 }
 
+/** 图片在本机缩略图就绪之前共用的图标和颜色匹配范围 */
+const imageExtensions = new Set([
+  "png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "svg", "heic", "heif", "avif", "tif", "tiff", "jp2", "jxl",
+]);
+
 /** 按文件名扩展名返回语义图标（纯线条渲染，不加背景块）。 */
 export function fileTypeIcon(name?: string | null): Component {
   const ext = (name ?? "").split(".").pop()?.toLowerCase() ?? "";
-  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic", "heif", "avif"].includes(ext)) return Image;
+  if (imageExtensions.has(ext)) return Image;
   if (["mp4", "mov", "mkv", "webm", "avi", "m4v"].includes(ext)) return Film;
   if (["mp3", "wav", "flac", "aac", "m4a", "ogg", "aiff"].includes(ext)) return FileAudio;
   if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "dmg", "pkg"].includes(ext)) return FileArchive;
@@ -94,7 +99,7 @@ export function fileToneClass(name?: string | null): string {
   if (ext === "pdf") return "is-danger";
   if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "dmg", "pkg"].includes(ext)) return "is-warning";
   if (["xls", "xlsx", "csv", "ods", "numbers", "mp3", "wav", "flac", "aac", "m4a", "apk"].includes(ext)) return "is-success";
-  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "heic", "avif", "doc", "docx", "md"].includes(ext)) return "is-accent";
+  if (imageExtensions.has(ext) || ["doc", "docx", "md"].includes(ext)) return "is-accent";
   return "is-muted";
 }
 

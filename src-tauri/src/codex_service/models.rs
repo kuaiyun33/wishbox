@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 /// 默认本地服务端口（避开旧协议转换服务默认端口 15722，与 cockpit-tools 风格一致）。
 pub(crate) const DEFAULT_SERVICE_PORT: u16 = 1455;
+pub(crate) const DEFAULT_TRANSIENT_COOLDOWN_MS: u64 = 30_000;
+pub(crate) const MAX_TRANSIENT_COOLDOWN_MS: u64 = 3_600_000;
 pub(crate) const SERVICE_PROVIDER_ID: &str = "wishbox-codex-service";
 pub(crate) const SERVICE_PROVIDER_MARKER: &str = "wishbox_codex_service";
 pub(crate) const MODEL_PRICING_VERSION: u32 = 1;
@@ -282,7 +284,7 @@ fn default_session_affinity_ttl_ms() -> u64 {
     3_600_000
 }
 fn default_max_retry_credentials() -> u32 {
-    3
+    0
 }
 fn default_max_retry_interval_ms() -> u64 {
     500
@@ -295,6 +297,9 @@ fn default_log_retention_days() -> u32 {
 }
 fn default_timeout_preset_id() -> String {
     "long_wait".to_string()
+}
+pub(crate) fn default_transient_cooldown_ms() -> u64 {
+    DEFAULT_TRANSIENT_COOLDOWN_MS
 }
 
 /// 持久化核心配置集合。
@@ -356,6 +361,9 @@ pub(crate) struct CodexServiceCollection {
     pub(crate) session_affinity: bool,
     #[serde(default = "default_session_affinity_ttl_ms")]
     pub(crate) session_affinity_ttl_ms: u64,
+    /// 账号级会话/线程/缓存键隔离映射（默认开启，对齐 cockpit-tools `session_identity_mapping_enabled`）。
+    #[serde(default = "default_true")]
+    pub(crate) session_identity_mapping: bool,
     #[serde(default = "default_max_retry_credentials")]
     pub(crate) max_retry_credentials: u32,
     #[serde(default = "default_max_retry_interval_ms")]
@@ -366,6 +374,9 @@ pub(crate) struct CodexServiceCollection {
     pub(crate) active_timeout_preset_id: String,
     #[serde(default)]
     pub(crate) disable_cooling: bool,
+    /// 上游过载 / 5xx / 瞬时限流等非账号故障的最长软冷却时长（毫秒，默认 30 秒，0 表示不冷却）。
+    #[serde(default = "default_transient_cooldown_ms")]
+    pub(crate) transient_cooldown_ms: u64,
     #[serde(default)]
     pub(crate) restrict_free_accounts: bool,
     #[serde(default)]

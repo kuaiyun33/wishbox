@@ -1,6 +1,7 @@
 //! Codex 服务配置 JSON 持久化与 SQLite 请求日志/统计引擎。
 
 use super::models::*;
+use super::routing::RecentHealthEvent;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Datelike, Local, TimeZone, Utc};
@@ -99,11 +100,13 @@ fn default_collection() -> CodexServiceCollection {
         account_concurrency_wait_ms: 0,
         session_affinity: true,
         session_affinity_ttl_ms: 3_600_000,
-        max_retry_credentials: 3,
+        session_identity_mapping: true,
+        max_retry_credentials: 0,
         max_retry_interval_ms: 500,
         timeouts: ServiceTimeouts::default(),
         active_timeout_preset_id: "long_wait".to_string(),
         disable_cooling: false,
+        transient_cooldown_ms: DEFAULT_TRANSIENT_COOLDOWN_MS,
         restrict_free_accounts: false,
         account_ids: Vec::new(),
         paused_account_ids: Vec::new(),
@@ -127,12 +130,13 @@ pub(crate) fn normalize_collection(collection: &mut CodexServiceCollection) {
     if collection.port == 0 {
         collection.port = DEFAULT_SERVICE_PORT;
     }
-    collection.max_retry_credentials = collection.max_retry_credentials.min(16);
+    collection.max_retry_credentials = collection.max_retry_credentials.min(64);
     collection.max_retry_interval_ms = collection.max_retry_interval_ms.min(30_000);
     collection.max_concurrent_image_requests = collection.max_concurrent_image_requests.clamp(1, 16);
     collection.max_account_concurrency = collection.max_account_concurrency.min(64);
     collection.account_concurrency_wait_ms = collection.account_concurrency_wait_ms.min(1_800_000);
     collection.session_affinity_ttl_ms = collection.session_affinity_ttl_ms.clamp(60_000, 86_400_000);
+    collection.transient_cooldown_ms = collection.transient_cooldown_ms.min(MAX_TRANSIENT_COOLDOWN_MS);
     collection.log_retention_days = collection.log_retention_days.clamp(1, 365);
 
     if collection.api_keys.is_empty() {
@@ -483,6 +487,136 @@ pub(crate) fn delete_session_affinity_if_owner_in_dir(
         "DELETE FROM session_affinity WHERE session_key = ?1 AND account_id = ?2",
         params![key, expected_account_id],
     );
+}
+
+fn text_indicates_overload(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("overloaded")
+        || lower.contains("at capacity")
+        || lower.contains("capacity_exceeded")
+        || lower.contains("high demand")
+        || lower.contains("service_unavailable")
+}
+
+/// 从近期请求日志中按时间顺序提取账号成功与过载事件，供网关启动时预热内存过载降权梯队。
+pub(crate) fn load_recent_health_events(
+    app: &AppHandle,
+    window_ms: i64,
+) -> Vec<(String, RecentHealthEvent)> {
+    let Ok(dir) = service_data_dir(app) else {
+        return Vec::new();
+    };
+    load_recent_health_events_in_dir(&dir, window_ms, now_ms())
+}
+
+pub(crate) fn load_recent_health_events_in_dir(
+    dir: &Path,
+    window_ms: i64,
+    now: i64,
+) -> Vec<(String, RecentHealthEvent)> {
+    let cutoff = now.saturating_sub(window_ms.max(60_000));
+    let Ok(_guard) = db_lock().lock() else {
+        return Vec::new();
+    };
+    let Ok(conn) = open_logs_db(dir) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT timestamp, success, error_category, error_message, account_id, attempts_json
+         FROM (
+             SELECT id, timestamp, success, error_category, error_message, account_id, attempts_json
+             FROM request_logs
+             WHERE timestamp >= ?1
+             ORDER BY id DESC
+             LIMIT 600
+         )
+         ORDER BY id ASC",
+    ) else {
+        return Vec::new();
+    };
+    let rows = match stmt.query_map(params![cutoff], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)? != 0,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+        ))
+    }) {
+        Ok(iter) => iter.filter_map(Result::ok).collect::<Vec<_>>(),
+        Err(_) => return Vec::new(),
+    };
+
+    let mut events = Vec::new();
+    for (ts, row_success, row_cat, row_err, row_account_id, attempts_json) in rows {
+        let row_is_overload = row_cat == "upstream_overloaded" || text_indicates_overload(&row_err);
+        let parsed_attempts = attempts_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
+            .filter(|list| !list.is_empty());
+
+        if let Some(attempts) = parsed_attempts {
+            let last_idx = attempts.len().saturating_sub(1);
+            for (idx, attempt) in attempts.iter().enumerate() {
+                let Some(acc_id) = attempt
+                    .get("accountId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let att_err = attempt
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let att_status = attempt.get("status").and_then(serde_json::Value::as_u64);
+                let att_success = attempt
+                    .get("success")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let is_last_passthrough_overload = idx == last_idx
+                    && !row_success
+                    && row_is_overload
+                    && attempt
+                        .get("peek")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|p| p.starts_with("passthrough") || p.starts_with("skip:"));
+                if text_indicates_overload(att_err)
+                    || matches!(att_status, Some(503 | 529))
+                    || is_last_passthrough_overload
+                {
+                    let retry_after_ms = attempt
+                        .get("cooldownMs")
+                        .and_then(serde_json::Value::as_i64)
+                        .filter(|v| *v > 0);
+                    events.push((
+                        acc_id.to_string(),
+                        RecentHealthEvent::Overload {
+                            timestamp: ts,
+                            retry_after_ms,
+                        },
+                    ));
+                } else if att_success && (idx < last_idx || row_success) {
+                    events.push((acc_id.to_string(), RecentHealthEvent::Success(ts)));
+                }
+            }
+        } else if !row_account_id.trim().is_empty() {
+            if row_success {
+                events.push((row_account_id, RecentHealthEvent::Success(ts)));
+            } else if row_is_overload {
+                events.push((
+                    row_account_id,
+                    RecentHealthEvent::Overload {
+                        timestamp: ts,
+                        retry_after_ms: None,
+                    },
+                ));
+            }
+        }
+    }
+    events
 }
 
 #[derive(Debug, Clone)]

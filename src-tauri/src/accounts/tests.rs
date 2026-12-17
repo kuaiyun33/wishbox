@@ -500,7 +500,7 @@ mod upstream {
             exported.clone(),
             serde_json::json!({"type":"sub2api-data", "version":1, "proxies":[], "accounts":[exported]}),
         ] {
-            let parsed = auth_import::parse_auth_import(&input.to_string(), None).unwrap();
+            let parsed = auth_import::parse_auth_import(&[input.to_string()], None).unwrap();
             assert_eq!(parsed.len(), 1);
             let normalized: Value = serde_json::from_str(&parsed[0].auth_json).unwrap();
             assert_eq!(normalized["tokens"], auth["tokens"]);
@@ -516,11 +516,51 @@ mod upstream {
         let mut second = first.clone();
         second["tokens"]["refresh_token"] = serde_json::json!("rt_replaced");
         let parsed =
-            auth_import::parse_auth_import(&serde_json::json!([first, second]).to_string(), None)
+            auth_import::parse_auth_import(&[serde_json::json!([first, second]).to_string()], None)
                 .unwrap();
         assert_eq!(parsed.len(), 1);
         let normalized: Value = serde_json::from_str(&parsed[0].auth_json).unwrap();
         assert_eq!(normalized["tokens"]["refresh_token"], "rt_replaced");
+    }
+
+    #[test]
+    fn json_import_merges_files_before_deduplication_and_preserves_export_names() {
+        let first = fake_auth("first", "first@example.test");
+        let second: Value = serde_json::from_str(&fake_auth("second", "second@example.test")).unwrap();
+        let mut replacement: Value = serde_json::from_str(&first).unwrap();
+        replacement["tokens"]["refresh_token"] = serde_json::json!("updated");
+        let documents = [
+            first,
+            serde_json::json!([second]).to_string(),
+            serde_json::json!({
+                "type": "sub2api-data", "version": 1,
+                "accounts": [{"name": "Updated", "credentials": replacement["tokens"]}]
+            }).to_string(),
+        ];
+        let entries = auth_import::parse_auth_import(&documents, Some("Single only".into())).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].alias.as_deref(), Some("Updated"));
+        assert!(entries[1].alias.is_none());
+        let updated: Value = serde_json::from_str(&entries[0].auth_json).unwrap();
+        assert_eq!(updated["tokens"]["refresh_token"], "updated");
+        let other: Value = serde_json::from_str(&entries[1].auth_json).unwrap();
+        assert_eq!(other["tokens"]["account_id"], "second");
+    }
+
+    #[test]
+    fn json_import_rejects_invalid_files_as_a_batch_without_echoing_contents() {
+        assert!(auth_import::parse_auth_import(&[], None).is_err());
+        let first = fake_auth("first", "first@example.test");
+        for invalid in ["{private-value", "[]", r#"{"access_token":"private-value"}"#] {
+            let error = auth_import::parse_auth_import(&[first.clone(), invalid.into()], None)
+                .err()
+                .unwrap();
+            assert!(error.starts_with("第 2 个文件"));
+            assert!(!error.contains("private-value"));
+        }
+        let oversized = [first, " ".repeat(10 * 1024 * 1024)];
+        let error = auth_import::parse_auth_import(&oversized, None).err().unwrap();
+        assert!(error.contains("10 MB"));
     }
 
     #[test]
@@ -529,14 +569,14 @@ mod upstream {
             serde_json::from_str(&fake_auth("acc-import", "import@example.test")).unwrap();
         let exported = serde_json::json!({"platform":"openai", "type":"oauth", "name":"From export", "credentials":auth["tokens"]});
         let single =
-            auth_import::parse_auth_import(&exported.to_string(), Some("Custom alias".into()))
+            auth_import::parse_auth_import(&[exported.to_string()], Some("Custom alias".into()))
                 .unwrap();
         assert_eq!(single[0].alias.as_deref(), Some("Custom alias"));
         let mut other = exported.clone();
         other["credentials"]["account_id"] = serde_json::json!("acc-other");
         other["name"] = serde_json::json!("Other export");
         let batch = auth_import::parse_auth_import(
-            &serde_json::json!([exported, other]).to_string(),
+            &[serde_json::json!([exported, other]).to_string()],
             Some("Do not reuse".into()),
         )
         .unwrap();
@@ -550,7 +590,7 @@ mod upstream {
             serde_json::from_str(&fake_auth("acc-import", "import@example.test")).unwrap();
         let invalid = serde_json::json!({"platform":"anthropic", "type":"oauth", "credentials":auth["tokens"]});
         let result =
-            auth_import::parse_auth_import(&serde_json::json!([auth, invalid]).to_string(), None);
+            auth_import::parse_auth_import(&[serde_json::json!([auth, invalid]).to_string()], None);
         assert_eq!(
             result.err().as_deref(),
             Some("第 2 个账号：仅支持 OpenAI OAuth 账号")
@@ -585,7 +625,7 @@ mod upstream {
             conflicting_id,
             bad_refresh,
         ] {
-            assert!(auth_import::parse_auth_import(&input.to_string(), None).is_err());
+            assert!(auth_import::parse_auth_import(&[input.to_string()], None).is_err());
         }
     }
 
@@ -594,7 +634,7 @@ mod upstream {
         let mut auth: Value =
             serde_json::from_str(&fake_auth("acc-import", "import@example.test")).unwrap();
         auth["custom_metadata"] = serde_json::json!({"organization":"keep"});
-        let parsed = auth_import::parse_auth_import(&format!("\u{feff}{}", auth), None).unwrap();
+        let parsed = auth_import::parse_auth_import(&[format!("\u{feff}{}", auth)], None).unwrap();
         let normalized: Value = serde_json::from_str(&parsed[0].auth_json).unwrap();
         assert_eq!(normalized["custom_metadata"], auth["custom_metadata"]);
     }
@@ -602,7 +642,7 @@ mod upstream {
     #[test]
     fn json_import_errors_never_echo_credential_content() {
         let error = auth_import::parse_auth_import(
-            "{\"access_token\": extremely-sensitive-unquoted-token}",
+            &["{\"access_token\": extremely-sensitive-unquoted-token}".into()],
             None,
         )
         .err()
@@ -610,7 +650,7 @@ mod upstream {
         assert!(error.starts_with("JSON 格式错误"));
         assert!(!error.contains("sensitive"));
         let oversized = " ".repeat(10 * 1024 * 1024 + 1);
-        assert!(auth_import::parse_auth_import(&oversized, None).is_err());
+        assert!(auth_import::parse_auth_import(&[oversized], None).is_err());
     }
 
     #[test]
@@ -619,7 +659,7 @@ mod upstream {
             serde_json::json!({"exp":4102441200_i64,"https://api.openai.com/auth":{"chatgpt_account_id":"acc-access", "chatgpt_plan_type":"plus"}, "https://api.openai.com/profile":{"email":"access@example.test"}}),
         );
         let entries = auth_import::parse_auth_import(
-            &serde_json::json!({"access_token":access}).to_string(),
+            &[serde_json::json!({"access_token":access}).to_string()],
             None,
         )
         .unwrap();

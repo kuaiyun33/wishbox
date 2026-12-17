@@ -1,5 +1,6 @@
 //! Codex 服务高并发本地多协议 HTTP API 网关。
 
+use super::identity;
 use super::models::*;
 use super::protocol::*;
 use super::routing::*;
@@ -10,6 +11,9 @@ use crate::accounts::{
     refresh_auth_json_with_client, routing_anthropic, routing_protocol, should_refresh_access_token,
     summarize_auth,
 };
+use base64::Engine as _;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -55,6 +59,7 @@ struct GatewayServerHandle {
 static SERVER_HANDLE: OnceLock<Mutex<Option<GatewayServerHandle>>> = OnceLock::new();
 static LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static ACTIVE_CONNECTIONS: AtomicU32 = AtomicU32::new(0);
+static RECENT_HEALTH_HYDRATED: AtomicBool = AtomicBool::new(false);
 
 fn server_slot() -> &'static Mutex<Option<GatewayServerHandle>> {
     SERVER_HANDLE.get_or_init(|| Mutex::new(None))
@@ -138,6 +143,13 @@ fn stop_handle(slot: &mut Option<GatewayServerHandle>) {
 }
 
 pub(crate) fn start_gateway(app: &AppHandle, collection: &CodexServiceCollection) -> Result<(), String> {
+    if RECENT_HEALTH_HYDRATED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        let events = load_recent_health_events(app, OVERLOAD_HYDRATE_WINDOW_MS);
+        let _ = hydrate_recent_health_events_at(&events, now_ms());
+    }
     let bind_host = collection.access_scope.bind_host().to_string();
     let port = collection.port;
     let mut guard = server_slot().lock().map_err(display_err)?;
@@ -1089,39 +1101,49 @@ pub(crate) fn extract_request_identities(
     }
 }
 
-/// 跨账号故障转移或切换账号时，剥离旧账号签发的 `x-codex-turn-state`（Header、`client_metadata` 及嵌套 `x-codex-turn-metadata` JSON）。
+/// 跨账号故障转移或切换账号时，剥离旧账号签发的 `x-codex-turn-state` 及跨号状态锚点
+/// （`previous_response_id`、`parent_response_id`、`conversation`、`conversation_id`）。
 pub(crate) fn strip_turn_state_from_headers_and_body(
     headers: &mut Vec<(String, String)>,
     body: &mut Value,
 ) {
-    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(TURN_STATE_HEADER));
-    for (k, v) in headers.iter_mut() {
-        if k.eq_ignore_ascii_case(TURN_METADATA_HEADER)
-            && let Ok(mut parsed) = serde_json::from_str::<Value>(v)
-            && let Some(obj) = parsed.as_object_mut()
-            && obj.remove(TURN_STATE_HEADER).is_some()
-            && let Ok(serialized) = serde_json::to_string(&parsed)
-        {
-            *v = serialized;
-        }
+    identity::strip_cross_account_state_anchors(headers, body);
+}
+
+const GPT_SIGNATURE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const GPT_RAW_B64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true),
+);
+const GPT_PADDED_B64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
+/// 校验 OpenAI Responses `reasoning.encrypted_content` 是否符合 Fernet 密文传输格式（对齐 cockpit-tools `codex_cpa_wire.rs`）。
+pub(crate) fn is_valid_gpt_encrypted_reasoning(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.len() > GPT_SIGNATURE_MAX_BYTES
+        || !raw.starts_with("gAAAA")
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
+    {
+        return false;
     }
-    if let Some(meta) = body.get_mut("client_metadata").and_then(Value::as_object_mut) {
-        meta.remove(TURN_STATE_HEADER);
-        if let Some(raw) = meta.get(TURN_METADATA_HEADER).and_then(Value::as_str)
-            && let Ok(mut parsed) = serde_json::from_str::<Value>(raw)
-            && let Some(obj) = parsed.as_object_mut()
-            && obj.remove(TURN_STATE_HEADER).is_some()
-            && let Ok(serialized) = serde_json::to_string(&parsed)
-        {
-            meta.insert(TURN_METADATA_HEADER.to_string(), Value::String(serialized));
-        }
-    }
+    let Ok(decoded) = GPT_RAW_B64.decode(raw).or_else(|_| GPT_PADDED_B64.decode(raw)) else {
+        return false;
+    };
+    decoded.len() >= 73 && decoded[0] == 0x80 && (decoded.len() - 57) % 16 == 0
 }
 
 /// 官方 ChatGPT Codex OAuth `reasoning` 历史项清洗（对齐 cockpit-tools `codex_cpa_wire.rs`）：
-/// 保留缺失、`null` 或空数组 `[]` 的 `content` 原样不变，避免将 `[]` 错改为 `null` 破坏官方请求保真度；
-/// 仅当 `content` 为非空数组且 `summary` 为空时迁移其中的 `reasoning_text` 到 `summary` 后置为 `[]`。
+/// 1. 保留缺失、`null` 或空数组 `[]` 的 `content` 原样不变；非空 `content` 迁移 `reasoning_text` 到 `summary` 后置为 `[]`；
+/// 2. 校验 `encrypted_content` 的 Fernet 格式，非法时剔除并在 `store=false` 时移除孤儿 `id`。
 pub(crate) fn sanitize_codex_oauth_reasoning(body: &mut Value) {
+    let strip_orphan_ids = body.get("store").and_then(Value::as_bool) != Some(true);
     let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return;
     };
@@ -1129,39 +1151,488 @@ pub(crate) fn sanitize_codex_oauth_reasoning(body: &mut Value) {
         if item.get("type").and_then(Value::as_str).map(str::trim) != Some("reasoning") {
             continue;
         }
-        let Some(parts) = item
+        if let Some(parts) = item
             .get("content")
             .and_then(Value::as_array)
             .filter(|parts| !parts.is_empty())
+        {
+            let needs_summary = item.get("summary").is_none_or(|summary| {
+                summary.is_null() || summary.as_array().is_some_and(Vec::is_empty)
+            });
+            let migrated_summary = if needs_summary {
+                parts
+                    .iter()
+                    .filter(|part| {
+                        part.get("type").and_then(Value::as_str).map(str::trim)
+                            == Some("reasoning_text")
+                    })
+                    .filter_map(|part| {
+                        let text = match part.get("text") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Null) | None => String::new(),
+                            Some(other) => other.to_string(),
+                        };
+                        (!text.is_empty()).then(|| json!({ "type": "summary_text", "text": text }))
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            if let Some(obj) = item.as_object_mut() {
+                if !migrated_summary.is_empty() {
+                    obj.insert("summary".to_string(), Value::Array(migrated_summary));
+                }
+                obj.insert("content".to_string(), json!([]));
+            }
+        }
+        if let Some(cipher_val) = item.get("encrypted_content") {
+            let valid = cipher_val
+                .as_str()
+                .is_some_and(|raw| raw == raw.trim() && is_valid_gpt_encrypted_reasoning(raw));
+            if !valid
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.remove("encrypted_content");
+                if strip_orphan_ids {
+                    obj.remove("id");
+                }
+            }
+        }
+    }
+}
+
+/// 规范化发往 ChatGPT Codex 后端的 `input` 超长 `id` 与 `call_id`（<= 64 字符，对齐 cockpit-tools `codex_cpa_wire_ids.rs`）。
+fn sanitize_codex_input_ids(body: &mut Value) {
+    const LIMIT: usize = 64;
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut used_ids: HashSet<String> = input
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect();
+    let mut short_ids: HashMap<String, String> = HashMap::new();
+    input.retain_mut(|item| {
+        if item.get("type").and_then(Value::as_str) == Some("reasoning")
+            && item
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.chars().count() > LIMIT)
+            && item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| !c.is_empty())
+        {
+            return false;
+        }
+        if let Some(orig) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| id.chars().count() > LIMIT)
+            .map(ToString::to_string)
+        {
+            let replacement = short_ids
+                .entry(orig.clone())
+                .or_insert_with(|| {
+                    let mut attempt = 0usize;
+                    loop {
+                        let seed = if attempt == 0 {
+                            orig.clone()
+                        } else {
+                            format!("{orig}\0{attempt}")
+                        };
+                        let digest = Sha256::digest(seed.as_bytes());
+                        let suffix: String = digest[..8]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        let prefix: String = orig
+                            .chars()
+                            .take(LIMIT - 17)
+                            .map(|ch| {
+                                if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+                                    ch
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let candidate = format!("{prefix}_{suffix}");
+                        if used_ids.insert(candidate.clone()) {
+                            break candidate;
+                        }
+                        attempt += 1;
+                    }
+                })
+                .clone();
+            item["id"] = Value::String(replacement);
+        }
+        true
+    });
+
+    let mut used_calls: HashSet<String> = input
+        .iter()
+        .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+        .map(ToString::to_string)
+        .collect();
+    let mut call_map: HashMap<String, String> = HashMap::new();
+    for item in input.iter() {
+        if !matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("function_call" | "custom_tool_call")
+        ) {
+            continue;
+        }
+        let Some(orig) = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .filter(|id| id.len() > LIMIT)
         else {
             continue;
         };
-        let needs_summary = item.get("summary").is_none_or(|summary| {
-            summary.is_null() || summary.as_array().is_some_and(Vec::is_empty)
-        });
-        let migrated_summary = if needs_summary {
-            parts
-                .iter()
-                .filter(|part| {
-                    part.get("type").and_then(Value::as_str).map(str::trim) == Some("reasoning_text")
-                })
-                .filter_map(|part| {
-                    let text = match part.get("text") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Null) | None => String::new(),
-                        Some(other) => other.to_string(),
-                    };
-                    (!text.is_empty()).then(|| json!({ "type": "summary_text", "text": text }))
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        if let Some(obj) = item.as_object_mut() {
-            if !migrated_summary.is_empty() {
-                obj.insert("summary".to_string(), Value::Array(migrated_summary));
+        if call_map.contains_key(orig) {
+            continue;
+        }
+        let mut attempt = 0usize;
+        loop {
+            let seed = if attempt == 0 {
+                orig.to_string()
+            } else {
+                format!("{orig}_{attempt}")
+            };
+            let digest = Sha256::digest(seed.as_bytes());
+            let suffix: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            let mut end = 47.min(orig.len());
+            while !orig.is_char_boundary(end) {
+                end -= 1;
             }
-            obj.insert("content".to_string(), json!([]));
+            let candidate = format!("{}_{suffix}", &orig[..end]);
+            if used_calls.insert(candidate.clone()) {
+                call_map.insert(orig.to_string(), candidate);
+                break;
+            }
+            attempt += 1;
+        }
+    }
+    if !call_map.is_empty() {
+        for item in input.iter_mut() {
+            if matches!(
+                item.get("type").and_then(Value::as_str),
+                Some(
+                    "function_call"
+                        | "custom_tool_call"
+                        | "function_call_output"
+                        | "custom_tool_call_output"
+                )
+            ) && let Some(short) = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .and_then(|id| call_map.get(id))
+            {
+                item["call_id"] = Value::String(short.clone());
+            }
+        }
+    }
+}
+
+/// 检测请求体 `client_metadata` 是否开启 Responses-Lite 协议（对齐 cockpit-tools `codex_protocol::responses_lite_metadata_enabled`）。
+fn responses_lite_metadata_enabled(body: &Value) -> bool {
+    body.pointer("/client_metadata/ws_request_header_x_openai_internal_codex_responses_lite")
+        .is_some_and(|value| {
+            value == &Value::Bool(true)
+                || value
+                    .as_str()
+                    .is_some_and(|text| text.trim().eq_ignore_ascii_case("true"))
+        })
+}
+
+fn responses_lite_tool_supported(tool: &Value) -> bool {
+    match tool["type"].as_str().unwrap_or("").trim() {
+        "function" | "custom" | "namespace" => true,
+        "tool_search" => tool["execution"]
+            .as_str()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("client")),
+        _ => false,
+    }
+}
+
+fn filter_responses_lite_tool_array(object: &mut Value, key: &str) {
+    let should_remove = if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
+        items.retain(responses_lite_tool_supported);
+        items.is_empty()
+    } else {
+        false
+    };
+    if should_remove && let Some(map) = object.as_object_mut() {
+        map.remove(key);
+    }
+}
+
+fn filter_responses_lite_tool_choice(choice: &mut Value) -> bool {
+    if let Some(choice_name) = choice.as_str() {
+        return matches!(
+            choice_name.trim().to_ascii_lowercase().as_str(),
+            "auto" | "none" | "required"
+        );
+    }
+    if !choice.is_object() {
+        return false;
+    }
+    match choice["type"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "function" | "custom" | "namespace" => true,
+        "tool_search" => responses_lite_tool_supported(choice),
+        "allowed_tools" => {
+            filter_responses_lite_tool_array(choice, "tools");
+            filter_responses_lite_tool_array(choice, "allowed_tools");
+            if let Some(nested) = choice
+                .get_mut("allowed_tools")
+                .filter(|value| value.is_object())
+            {
+                filter_responses_lite_tool_array(nested, "tools");
+            }
+            choice
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+                || choice
+                    .get("allowed_tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty())
+                || choice
+                    .pointer("/allowed_tools/tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn responses_lite_is_additional_tools(item: &Value) -> bool {
+    item["type"]
+        .as_str()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("additional_tools"))
+}
+
+/// 过滤 Responses-Lite 路由不支持的托管工具与 `tool_choice`（对齐 cockpit-tools `codex_wire_lite::filter`）。
+fn filter_responses_lite_tools(object: &mut Value) {
+    if let Some(input) = object.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input
+            .iter_mut()
+            .filter(|item| responses_lite_is_additional_tools(item))
+        {
+            filter_responses_lite_tools(item);
+        }
+        input.retain(|item| {
+            !responses_lite_is_additional_tools(item)
+                || item
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty())
+        });
+    }
+    if let Some(response) = object.get_mut("response").filter(|value| value.is_object()) {
+        filter_responses_lite_tools(response);
+    }
+    filter_responses_lite_tool_array(object, "tools");
+    let remove_choice = object
+        .get_mut("tool_choice")
+        .is_some_and(|choice| !filter_responses_lite_tool_choice(choice));
+    if remove_choice && let Some(map) = object.as_object_mut() {
+        map.remove("tool_choice");
+    }
+}
+
+fn responses_lite_is_image_tool(tool: &Value) -> bool {
+    let eq = |value: &Value, expected: &str| {
+        value
+            .as_str()
+            .is_some_and(|text| text.trim().eq_ignore_ascii_case(expected))
+    };
+    if eq(tool, "image_generation")
+        || eq(tool, "image_gen.imagegen")
+        || eq(&tool["type"], "image_generation")
+        || (eq(&tool["type"], "tool") && eq(&tool["name"], "image_generation"))
+        || eq(&tool["name"], "image_gen.imagegen")
+        || tool
+            .pointer("/function/name")
+            .is_some_and(|name| eq(name, "image_gen.imagegen"))
+    {
+        return true;
+    }
+    (eq(&tool["name"], "image_gen") || eq(&tool["namespace"], "image_gen"))
+        && tool["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|entry| {
+                eq(&entry["name"], "imagegen")
+                    || entry
+                        .pointer("/function/name")
+                        .is_some_and(|name| eq(name, "imagegen"))
+            })
+        })
+}
+
+fn responses_lite_uses_image(object: &Value) -> bool {
+    object["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(responses_lite_is_image_tool))
+        || object
+            .get("tool_choice")
+            .is_some_and(responses_lite_is_image_tool)
+        || object["input"].as_array().is_some_and(|input| {
+            input
+                .iter()
+                .filter(|item| responses_lite_is_additional_tools(item))
+                .any(responses_lite_uses_image)
+        })
+        || object
+            .get("response")
+            .filter(|value| value.is_object())
+            .is_some_and(responses_lite_uses_image)
+}
+
+/// 规范化 ChatGPT Codex 后端请求体字段与 Responses-Lite 协议约束（完整对齐 cockpit-tools `codex_wire.rs` + `codex_wire_lite.rs`）。
+fn normalize_codex_oauth_wire_body(
+    body: &mut Value,
+    outbound_headers: &mut Vec<(String, String)>,
+    is_compact: bool,
+) {
+    let streaming = body.get("stream").and_then(Value::as_bool) == Some(true);
+    if !body.is_object() {
+        return;
+    }
+
+    if is_compact {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("stream");
+        }
+    } else if let Some(obj) = body.as_object_mut() {
+        // 1. 强制规范化 include，保留官方允许的附加字段
+        let mut include = vec!["reasoning.encrypted_content"];
+        if let Some(requested) = obj.get("include").and_then(Value::as_array) {
+            for allowed in [
+                "web_search_call.action.sources",
+                "web_search_call.results",
+                "output.encrypted_content",
+            ] {
+                if requested.iter().any(|item| item.as_str() == Some(allowed)) {
+                    include.push(allowed);
+                }
+            }
+        }
+        obj.insert("include".to_string(), json!(include));
+
+        // 2. 剔除 ChatGPT Codex 后端不接受的公开 API 字段
+        for field in [
+            "max_completion_tokens",
+            "temperature",
+            "top_p",
+            "truncation",
+            "prompt_cache_options",
+            "prompt_cache_retention",
+            "context_management",
+            "user",
+            "safety_identifier",
+            "generate",
+        ] {
+            obj.remove(field);
+        }
+
+        // 3. 过滤 stream_options，仅保留 reasoning_summary_delivery
+        let delivery = streaming
+            .then(|| {
+                obj.get("stream_options")?
+                    .get("reasoning_summary_delivery")
+                    .cloned()
+            })
+            .flatten();
+        obj.remove("stream_options");
+        if let Some(delivery) = delivery {
+            obj.insert(
+                "stream_options".to_string(),
+                json!({ "reasoning_summary_delivery": delivery }),
+            );
+        }
+
+        // 4. 规范化 input 内的 system -> developer 与 prompt_cache_breakpoint
+        if let Some(items) = obj.get_mut("input").and_then(Value::as_array_mut) {
+            for item in items {
+                if item.get("role").and_then(Value::as_str) == Some("system") {
+                    item["role"] = json!("developer");
+                }
+                if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+                    for part in parts {
+                        if let Some(part_obj) = part.as_object_mut() {
+                            part_obj.remove("prompt_cache_breakpoint");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. 规范化内置搜索工具名称（web_search_preview* -> web_search）
+        let normalize_tool = |tool: &mut Value| {
+            if matches!(
+                tool.get("type").and_then(Value::as_str),
+                Some("web_search_preview" | "web_search_preview_2025_03_11")
+            ) {
+                tool["type"] = json!("web_search");
+            }
+        };
+        if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
+            for entry in tools {
+                normalize_tool(entry);
+            }
+        }
+        if let Some(choice) = obj.get_mut("tool_choice") {
+            normalize_tool(choice);
+            if let Some(tools) = choice.get_mut("tools").and_then(Value::as_array_mut) {
+                for entry in tools {
+                    normalize_tool(entry);
+                }
+            }
+        }
+
+        // 6. 非 compact 预置 parallel_tool_calls 默认值（后续由 Responses-Lite 规则覆写或按 tools 裁剪）
+        if obj.get("parallel_tool_calls") != Some(&Value::Bool(false)) {
+            obj.insert("parallel_tool_calls".to_string(), Value::Bool(true));
+        }
+    }
+
+    // 7. Responses-Lite 协议对齐：携带 X-OpenAI-Internal-Codex-Responses-Lite 头或对应 client_metadata 时
+    // 强制设置 parallel_tool_calls = false（即使无 tools 也绝不能删除），并过滤 Lite 不支持的托管工具。
+    let metadata_lite = responses_lite_metadata_enabled(body);
+    let header_lite = outbound_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(LITE_HEADER));
+    let explicit_lite = outbound_headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(LITE_HEADER) && v.trim().eq_ignore_ascii_case("true"))
+        || metadata_lite;
+
+    if explicit_lite {
+        body["parallel_tool_calls"] = Value::Bool(false);
+    } else if !body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.remove("parallel_tool_calls");
+    }
+
+    if !is_compact && (header_lite || metadata_lite) {
+        body["parallel_tool_calls"] = Value::Bool(false);
+        if !responses_lite_uses_image(body) {
+            filter_responses_lite_tools(body);
+        }
+        if metadata_lite && !header_lite {
+            outbound_headers.push((LITE_HEADER.to_string(), "true".to_string()));
         }
     }
 }
@@ -1250,29 +1721,28 @@ pub(crate) fn prepare_codex_oauth_upstream_request(
         }
     };
 
-    // 规范化或按单账号/服务默认速度档位补齐 service_tier
+    // 规范化 service_tier（严格对齐 cockpit-tools `codex_wire.rs`：只允许 priority / ultrafast，
+    // 剔除客户端 config.toml 可能传入的 "default"/"standard" 等非线协议值，避免拼出非法 `;tier=default` 路由头）
+    let mut normalized_tier: Option<&'static str> = None;
     if let Some(tier_raw) = responses_body
         .get("service_tier")
         .and_then(Value::as_str)
         .map(|t| t.trim().to_ascii_lowercase())
     {
-        if tier_raw == "fast" {
-            responses_body["service_tier"] = Value::String("priority".to_string());
-        } else if tier_raw.is_empty()
-            && let Some(obj) = responses_body.as_object_mut()
-        {
-            obj.remove("service_tier");
-        }
-    } else if responses_body.get("service_tier").is_none_or(Value::is_null) {
-        if let Some(obj) = responses_body.as_object_mut() {
-            obj.remove("service_tier");
-        }
-        if !is_compact && let Some(wire) = effective_speed.service_tier_wire() {
-            responses_body["service_tier"] = Value::String(wire.to_string());
+        match tier_raw.as_str() {
+            "priority" | "fast" => normalized_tier = Some("priority"),
+            "ultrafast" => normalized_tier = Some("ultrafast"),
+            _ => {}
         }
     }
-
-    sanitize_codex_oauth_reasoning(&mut responses_body);
+    if let Some(obj) = responses_body.as_object_mut() {
+        obj.remove("service_tier");
+    }
+    if !is_compact {
+        if let Some(tier) = normalized_tier.or_else(|| effective_speed.service_tier_wire()) {
+            responses_body["service_tier"] = Value::String(tier.to_string());
+        }
+    }
 
     let connection_scoped = connection_scoped_headers(client_headers);
     let mut outbound_headers: Vec<(String, String)> = Vec::new();
@@ -1322,6 +1792,10 @@ pub(crate) fn prepare_codex_oauth_upstream_request(
         outbound_headers.push(("session-id".to_string(), legacy.to_string()));
         has_session_id = true;
     }
+
+    normalize_codex_oauth_wire_body(&mut responses_body, &mut outbound_headers, is_compact);
+    sanitize_codex_oauth_reasoning(&mut responses_body);
+    sanitize_codex_input_ids(&mut responses_body);
 
     // 为 Chat Completions / Anthropic (Claude Code) 与未显式携带 prompt_cache_key 的 Responses 补齐稳定缓存键
     if client_protocol != ClientProtocol::ImageGeneration {
@@ -1486,8 +1960,167 @@ fn is_http1_fallback_active(cache: &mut UpstreamClientCache, scope: &str, now: I
         .is_some_and(|entry| entry.fallback_until.is_some())
 }
 
-/// 按账号+代理+超时维度复用持久化 `reqwest::blocking::Client`（启用 HTTP/2 连接池与 keepalive），
-/// 避免每次请求重新建立 TCP/TLS 连接并保持单账号隔离（对齐 cockpit-tools `NativeHttpClientCache`）。
+const CODEX_ZSTD_MIN_BYTES: usize = 1024;
+const CODEX_ZSTD_FAST_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+const TLS_ROOTS_TTL: Duration = Duration::from_secs(30 * 60);
+
+static CACHED_TLS_ROOTS: OnceLock<Mutex<Option<(Instant, Arc<rustls::RootCertStore>)>>> =
+    OnceLock::new();
+
+/// 复用系统受信任根证书（定期刷新），避免为每个账号重复扫描钥匙串；
+/// 但每次构建 Client 都会新建独立 `rustls::ClientConfig`，确保各账号 TLS session resumption store 完全隔离。
+#[cfg(target_os = "macos")]
+fn load_shared_tls_roots() -> Option<Arc<rustls::RootCertStore>> {
+    let slot = CACHED_TLS_ROOTS.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock()
+        && let Some((loaded_at, roots)) = guard.as_ref()
+        && loaded_at.elapsed() < TLS_ROOTS_TTL
+    {
+        return Some(roots.clone());
+    }
+
+    use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
+    let mut denied: HashSet<Vec<u8>> = HashSet::new();
+    let mut trusted_ders: Vec<Vec<u8>> = Vec::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+
+    for domain in [Domain::User, Domain::Admin, Domain::System] {
+        let ts = TrustSettings::new(domain);
+        let Ok(iter) = ts.iter() else {
+            continue;
+        };
+        for cert in iter {
+            let der = cert.to_der();
+            let digest = Sha256::digest(&der).to_vec();
+            if denied.contains(&digest) {
+                continue;
+            }
+            let trust = ts.tls_trust_settings_for_certificate(&cert).ok().flatten();
+            match trust {
+                Some(TrustSettingsForCertificate::Deny) => {
+                    denied.insert(digest);
+                }
+                Some(
+                    TrustSettingsForCertificate::TrustRoot
+                    | TrustSettingsForCertificate::TrustAsRoot,
+                ) => {
+                    if seen.insert(digest) {
+                        trusted_ders.push(der);
+                    }
+                }
+                None if domain == Domain::System => {
+                    if seen.insert(digest) {
+                        trusted_ders.push(der);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(
+        trusted_ders
+            .into_iter()
+            .map(rustls::pki_types::CertificateDer::from),
+    );
+    if added == 0 {
+        return None;
+    }
+    let arc = Arc::new(roots);
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((Instant::now(), arc.clone()));
+    }
+    Some(arc)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_shared_tls_roots() -> Option<Arc<rustls::RootCertStore>> {
+    None
+}
+
+fn build_isolated_rustls_config(http1_only: bool) -> Option<rustls::ClientConfig> {
+    let roots = load_shared_tls_roots()?;
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = if http1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    Some(tls)
+}
+
+/// 重复的内联 base64 图片可能触发 ChatGPT 后端对 zstd 请求体的偶发 400（对齐 cockpit-tools `http_compression.rs`）。
+pub(crate) fn has_duplicate_inline_images(body: &Value) -> bool {
+    fn visit<'a>(value: &'a Value, seen: &mut HashSet<&'a str>) -> bool {
+        match value {
+            Value::Object(obj) => {
+                if obj.get("type").and_then(Value::as_str) == Some("input_image")
+                    && let Some(url) = obj.get("image_url").and_then(Value::as_str)
+                    && url.starts_with("data:image/")
+                    && !seen.insert(url)
+                {
+                    return true;
+                }
+                obj.values().any(|v| visit(v, seen))
+            }
+            Value::Array(items) => items.iter().any(|v| visit(v, seen)),
+            _ => false,
+        }
+    }
+    let mut seen = HashSet::new();
+    body.get("input")
+        .is_some_and(|input| visit(input, &mut seen))
+}
+
+/// 对发往 ChatGPT Codex 后端的 >= 1KB 请求体做 zstd 压缩（对齐 cockpit-tools `http_compression.rs`）。
+/// 返回 `(最终字节, 是否已启用 zstd)`；若压缩后不小于原文则自动回退明文。
+pub(crate) fn maybe_compress_codex_request_body(
+    body: &Value,
+    plain_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if plain_bytes.len() < CODEX_ZSTD_MIN_BYTES || has_duplicate_inline_images(body) {
+        return None;
+    }
+    let level = if plain_bytes.len() > CODEX_ZSTD_FAST_THRESHOLD_BYTES {
+        1
+    } else {
+        3
+    };
+    let compressed = zstd::stream::encode_all(plain_bytes, level).ok()?;
+    (compressed.len() < plain_bytes.len()).then_some(compressed)
+}
+
+/// 判断上游 400/415 是否因拒绝 zstd 请求压缩所致（若是则立即透明回退明文重发）。
+fn is_zstd_request_rejection(status: u16, body: &[u8]) -> bool {
+    if status == 415 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    [
+        "content-encoding",
+        "content encoding",
+        "zstd",
+        "decompress",
+        "unsupported encoding",
+        "could not parse the json body",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// 按账号+代理+超时维度复用持久化 `reqwest::blocking::Client`（独立 TLS session store + HTTP/2 keepalive），
+/// 避免每次请求重新建立 TCP/TLS 连接并保持单账号完全隔离（对齐 cockpit-tools `codex_local_access_native_transport.rs`）。
 pub(crate) fn get_or_build_upstream_client(
     account_id: &str,
     proxy_url: Option<String>,
@@ -1523,9 +2156,13 @@ pub(crate) fn get_or_build_upstream_client(
         .connect_timeout(Duration::from_millis(key.connect_timeout_ms))
         .timeout(Duration::from_millis(key.total_timeout_ms))
         .pool_max_idle_per_host(8)
-        .pool_idle_timeout(Duration::from_secs(45))
-        .tcp_keepalive(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(30))
         .tcp_keepalive_interval(Duration::from_secs(10));
+
+    if let Some(tls) = build_isolated_rustls_config(key.http1_only) {
+        builder = builder.use_preconfigured_tls(tls);
+    }
 
     if key.http1_only {
         builder = builder.http1_only();
@@ -2400,6 +3037,21 @@ fn refresh_oauth_profile_blocking(app: &AppHandle, profile_id: &str) -> Result<S
     Ok(updated)
 }
 
+/// 计算入站 `x-codex-turn-state` 是否允许参与粘性路由：
+/// - 令牌已被标记为不可路由（原账号过载/限流/鉴权失败或已切号）时返回 `None`；
+/// - 若当前会话已明确绑定到另一账号（前序请求已完成故障转移），同样以更新的会话亲和为准，禁止旧令牌反劫持回原号。
+pub(crate) fn resolve_preferred_turn_state_account<'a>(
+    turn_state_owner: Option<&'a str>,
+    turn_state_routable: bool,
+    session_bound_account: Option<&str>,
+) -> Option<&'a str> {
+    let owner = turn_state_owner.filter(|_| turn_state_routable)?;
+    if session_bound_account.is_some_and(|bound| bound != owner) {
+        return None;
+    }
+    Some(owner)
+}
+
 /// 判断向 `selected_account_id` 发送请求时是否必须剥离入站 `x-codex-turn-state`：
 /// - 已知该令牌归属于另一账号；
 /// - 当前会话已绑定到另一账号（说明本次因额度耗尽/冷却/暂停发生了切号）；
@@ -2413,6 +3065,40 @@ pub(crate) fn should_strip_turn_state_for_account(
     tried_other_account
         || turn_state_owner.is_some_and(|owner| owner != selected_account_id)
         || session_bound_account.is_some_and(|bound| bound != selected_account_id)
+}
+
+/// 计算单次请求内的过载退避恢复等待时长（毫秒，对齐 cockpit-tools `codex_native_api/overload.rs`）：
+/// 25 秒恢复窗口内最多 3 轮退避（`1s -> 2s -> 4s` + `0..=150ms` 抖动，单次封顶 `5s`）。
+pub(crate) const MAX_OVERLOAD_RECOVERY_ROUNDS: u8 = 3;
+pub(crate) const OVERLOAD_RECOVERY_WINDOW_MS: u64 = 25_000;
+
+pub(crate) fn compute_overload_recovery_delay_ms(
+    round: u8,
+    elapsed_ms: u64,
+    jitter_seed: u8,
+) -> Option<u64> {
+    if round >= MAX_OVERLOAD_RECOVERY_ROUNDS || elapsed_ms >= OVERLOAD_RECOVERY_WINDOW_MS {
+        return None;
+    }
+    let backoff_ms = 1_000u64.saturating_mul(1u64 << u32::from(round.min(4)));
+    let jitter_ms = u64::from(jitter_seed) % 151;
+    let delay_ms = backoff_ms.saturating_add(jitter_ms).min(5_000);
+    if elapsed_ms.saturating_add(delay_ms) >= OVERLOAD_RECOVERY_WINDOW_MS {
+        return None;
+    }
+    Some(delay_ms)
+}
+
+/// 计算单轮最多尝试的不同账号数：对齐 cockpit-tools，`max_retry_credentials == 0` 表示不限制次数（遍历池内全部可用账号）。
+pub(crate) fn effective_max_credential_attempts(
+    max_retry_credentials: u32,
+    pool_size: usize,
+) -> usize {
+    if max_retry_credentials == 0 {
+        pool_size.clamp(1, 64)
+    } else {
+        (max_retry_credentials.saturating_add(1)).clamp(1, 64) as usize
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2498,21 +3184,27 @@ fn handle_proxy_request(
     let master_key = load_master_key(&app).map_err(|e| fail(500, "key_error", e))?;
     let proxy_url = resolve_proxy_url(collection, &store.settings.probe_proxy);
 
-    let max_attempts = (collection.max_retry_credentials.saturating_add(1)).clamp(1, 16) as usize;
+    let scoped_pool_len = scoped_account_ids_for_key(collection, api_key).len().max(1);
+    let max_attempts =
+        effective_max_credential_attempts(collection.max_retry_credentials, scoped_pool_len);
     let is_image = matches!(
         client_protocol,
         ClientProtocol::ImageGeneration | ClientProtocol::ImageEdit
     );
 
-    // 解析入站 x-codex-turn-state 所属账号，并从 SQLite 回源重启前保存的会话亲和绑定
-    let turn_state_owner = (!is_image)
-        .then(|| {
-            identities
-                .incoming_turn_states
-                .iter()
-                .find_map(|tok| lookup_turn_state_owner(tok))
-        })
-        .flatten();
+    // 解析入站 x-codex-turn-state 所属账号与可路由状态，并从 SQLite 回源重启前保存的会话亲和绑定
+    let (turn_state_owner, turn_state_routable) = if !is_image {
+        match identities
+            .incoming_turn_states
+            .iter()
+            .find_map(|tok| lookup_turn_state_owner_status(tok))
+        {
+            Some((owner, routable)) => (Some(owner), routable),
+            None => (None, true),
+        }
+    } else {
+        (None, true)
+    };
     let session_bound_account = if collection.session_affinity && !is_image {
         if let Some(ref key) = session_id {
             lookup_session_affinity(Some(key)).or_else(|| {
@@ -2526,20 +3218,31 @@ fn handle_proxy_request(
     } else {
         None
     };
+    let preferred_turn_state_account = resolve_preferred_turn_state_account(
+        turn_state_owner.as_deref(),
+        turn_state_routable,
+        session_bound_account.as_deref(),
+    )
+    .map(ToString::to_string);
 
     let mut attempted = HashSet::new();
+    let mut hard_excluded = HashSet::new();
     let mut ever_tried = HashSet::new();
     let mut token_refreshed_ids = HashSet::new();
     let mut attempt_records: Vec<Value> = Vec::new();
     let mut last_failure: Option<ProxyFailure> = None;
     let mut credential_attempts: usize = 0;
     let mut same_account_network_retries: u8 = 0;
+    let mut overload_recovery_rounds: u8 = 0;
+    let mut overload_recovery_started: Option<Instant> = None;
     let mut waited_for_cooldown_round = false;
     let mut skip_next_retry_sleep = false;
     let loop_limit = max_attempts
+        .saturating_mul(usize::from(MAX_OVERLOAD_RECOVERY_ROUNDS) + 1)
         .saturating_add(usize::from(MAX_SAME_ACCOUNT_NETWORK_RETRIES))
         .saturating_add(max_attempts)
-        .saturating_add(2);
+        .saturating_add(4)
+        .min(128);
 
     for loop_idx in 0..loop_limit {
         if loop_idx > 0 && !skip_next_retry_sleep && collection.max_retry_interval_ms > 0 {
@@ -2563,7 +3266,7 @@ fn handle_proxy_request(
             &current_store.profiles,
             &upstream_model,
             session_id.as_deref(),
-            turn_state_owner.as_deref(),
+            preferred_turn_state_account.as_deref(),
             &attempted,
             is_image,
         ) {
@@ -2609,12 +3312,13 @@ fn handle_proxy_request(
             }
         };
         let tried_other_account = ever_tried.iter().any(|id| id != &selected.id);
-        let strip_turn_state = should_strip_turn_state_for_account(
-            &selected.id,
-            turn_state_owner.as_deref(),
-            session_bound_account.as_deref(),
-            tried_other_account,
-        );
+        let strip_turn_state = !turn_state_routable
+            || should_strip_turn_state_for_account(
+                &selected.id,
+                turn_state_owner.as_deref(),
+                session_bound_account.as_deref(),
+                tried_other_account,
+            );
         attempted.insert(selected.id.clone());
         ever_tried.insert(selected.id.clone());
         let sequence = attempt_records.len() + 1;
@@ -2632,12 +3336,15 @@ fn handle_proxy_request(
         {
             Ok(s) => s,
             Err(err) => {
-                if mark_account_failure(
+                hard_excluded.insert(selected.id.clone());
+                if mark_account_model_failure(
                     &selected.id,
+                    Some(&upstream_model),
                     None,
                     "credential_error",
                     &err,
                     collection.disable_cooling,
+                    collection.transient_cooldown_ms,
                     FailureCooldownOptions::default(),
                 ) {
                     let _ = app.emit("codex-service://updated", ());
@@ -2681,6 +3388,7 @@ fn handle_proxy_request(
 
         let attempt_started = Instant::now();
         let send_outcome = send_to_upstream(
+            &app,
             &client,
             collection,
             api_key,
@@ -2696,8 +3404,14 @@ fn handle_proxy_request(
             strip_turn_state,
         );
 
-        let (upstream_resp, upstream_protocol, actual_upstream_model) = match send_outcome {
-            Ok(tuple) => tuple,
+        let UpstreamDispatchResult {
+            status,
+            headers: upstream_headers,
+            body: mut upstream_resp_body,
+            upstream_protocol,
+            actual_upstream_model,
+        } = match send_outcome {
+            Ok(res) => res,
             Err(err_msg) => {
                 // 对齐 cockpit-tools：共享网络/传输/连接超时不是坏凭据，绝不把账号打进冷却！
                 // 若当前命中的是会话亲和账号，先重建连接并在原账号重试 1 次以保住 Prompt Cache，
@@ -2706,7 +3420,7 @@ fn handle_proxy_request(
                 let prefer_affinity_retry = should_retry_same_affinity_account_on_network_error(
                     &selected.id,
                     session_bound_account.as_deref(),
-                    turn_state_owner.as_deref(),
+                    preferred_turn_state_account.as_deref(),
                     tried_other_account,
                     same_account_network_retries,
                 );
@@ -2775,8 +3489,6 @@ fn handle_proxy_request(
             }
         };
 
-        let status = upstream_resp.status().as_u16();
-
         // 401/403 且是 OAuth 账号时，每个账号优先尝试刷新 Token 重试一次
         if matches!(status, 401 | 403)
             && selected.api_config.is_none()
@@ -2812,20 +3524,24 @@ fn handle_proxy_request(
             .is_ok()
         {
             let mut err_bytes = Vec::new();
-            let _ = upstream_resp
+            let _ = (&mut upstream_resp_body)
                 .take(MAX_ERROR_BODY_BYTES as u64)
                 .read_to_end(&mut err_bytes);
             let err_summary = summarize_http_error(&err_bytes, status);
-            if mark_account_failure(
+            hard_excluded.insert(selected.id.clone());
+            if mark_account_model_failure(
                 &selected.id,
+                Some(&upstream_model),
                 Some(status),
                 "auth_error",
                 &err_summary,
                 collection.disable_cooling,
+                collection.transient_cooldown_ms,
                 FailureCooldownOptions::default(),
             ) {
                 let _ = app.emit("codex-service://updated", ());
             }
+            demote_turn_state_owners_for_account(&identities.incoming_turn_states, &selected.id);
             attempt_records.push(json!({
                 "sequence": sequence,
                 "accountId": selected.id,
@@ -2852,69 +3568,139 @@ fn handle_proxy_request(
             continue;
         }
 
-        // 可重试状态码（408 / 429 / 500 / 502 / 503 / 504 / 529）时按精确分类写入冷却并切换下一账号
-        if matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
-            && credential_attempts + 1 < max_attempts
-        {
-            let retry_after_hdr = header_retry_after_str(upstream_resp.headers());
-            let mut err_bytes = Vec::new();
-            let _ = upstream_resp
-                .take(MAX_ERROR_BODY_BYTES as u64)
-                .read_to_end(&mut err_bytes);
-            let err_summary = summarize_http_error(&err_bytes, status);
-            let cooldown_opts = classify_upstream_failure_cooldown(
-                status,
-                retry_after_hdr.as_deref(),
-                &err_bytes,
-                now_ms(),
-            );
-            let category = if status == 429 && cooldown_opts.confirmed_quota {
-                "quota_exhausted"
-            } else if status == 429 {
-                "rate_limited"
-            } else {
-                "upstream_overloaded"
-            };
-            if mark_account_failure(
-                &selected.id,
-                Some(status),
-                category,
-                &err_summary,
-                collection.disable_cooling,
-                cooldown_opts,
-            ) {
-                let _ = app.emit("codex-service://updated", ());
+        // 可重试状态码（408 / 429 / 500 / 502 / 503 / 504 / 529）时按精确分类写入模型/账号冷却并切换下一账号；
+        // 若为过载/5xx 且首轮候选已耗尽，则在 25 秒恢复窗口内执行最多 3 轮指数退避重试（对齐 cockpit-tools `overload.rs`）。
+        if matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529) {
+            let has_round_alternate = credential_attempts + 1 < max_attempts
+                && select_upstream_account(
+                    collection,
+                    api_key,
+                    &current_store.profiles,
+                    &upstream_model,
+                    session_id.as_deref(),
+                    None,
+                    &attempted,
+                    is_image,
+                )
+                .is_ok();
+            let is_http_overload_status = matches!(status, 408 | 500 | 502 | 503 | 504 | 529);
+            let can_overload_round = is_http_overload_status
+                && overload_recovery_rounds < MAX_OVERLOAD_RECOVERY_ROUNDS
+                && overload_recovery_started
+                    .is_none_or(|t0| (t0.elapsed().as_millis() as u64) < OVERLOAD_RECOVERY_WINDOW_MS);
+            if has_round_alternate || can_overload_round {
+                let retry_after_hdr = header_retry_after_str(&upstream_headers);
+                let mut err_bytes = Vec::new();
+                let _ = (&mut upstream_resp_body)
+                    .take(MAX_ERROR_BODY_BYTES as u64)
+                    .read_to_end(&mut err_bytes);
+                let err_summary = summarize_http_error(&err_bytes, status);
+                let cooldown_opts = classify_upstream_failure_cooldown(
+                    status,
+                    retry_after_hdr.as_deref(),
+                    &err_bytes,
+                    now_ms(),
+                );
+                let category = if status == 429 && cooldown_opts.confirmed_quota {
+                    "quota_exhausted"
+                } else if status == 429 {
+                    "rate_limited"
+                } else {
+                    "upstream_overloaded"
+                };
+                if cooldown_opts.confirmed_quota {
+                    hard_excluded.insert(selected.id.clone());
+                }
+                if mark_account_model_failure(
+                    &selected.id,
+                    Some(&upstream_model),
+                    Some(status),
+                    category,
+                    &err_summary,
+                    collection.disable_cooling,
+                    collection.transient_cooldown_ms,
+                    cooldown_opts,
+                ) {
+                    let _ = app.emit("codex-service://updated", ());
+                }
+                demote_turn_state_owners_for_account(&identities.incoming_turn_states, &selected.id);
+                if is_http_overload_status || cooldown_opts.transient_rate_limit {
+                    invalidate_upstream_client(&client_key, false);
+                }
+                if cooldown_opts.confirmed_quota && selected.api_config.is_none() {
+                    trigger_quota_probe_for_account_debounced(app.clone(), selected.id.clone());
+                }
+                if let Some(ref key) = session_id {
+                    clear_session_affinity_if_owner(Some(key), &selected.id);
+                    delete_session_affinity_if_owner(&app, key, &selected.id);
+                }
+                let mut attempt_entry = json!({
+                    "sequence": sequence,
+                    "accountId": selected.id,
+                    "alias": selected.alias,
+                    "status": status,
+                    "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                    "success": false,
+                    "error": err_summary
+                });
+                last_failure = Some(ProxyFailure {
+                    status,
+                    category: category.to_string(),
+                    message: err_summary,
+                    account_id: selected.id.clone(),
+                    account_alias: selected.alias.clone(),
+                    account_email: selected.summary.email.clone().unwrap_or_default(),
+                    requested_model: requested_model.clone(),
+                    upstream_model: actual_upstream_model,
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    attempts_json: None,
+                });
+                if has_round_alternate {
+                    attempt_records.push(attempt_entry);
+                    credential_attempts = credential_attempts.saturating_add(1);
+                    drop(conn_guard);
+                    continue;
+                }
+                if is_http_overload_status || cooldown_opts.transient_rate_limit {
+                    let rec_start = *overload_recovery_started.get_or_insert_with(Instant::now);
+                    let elapsed_ms = rec_start.elapsed().as_millis() as u64;
+                    if let Some(delay_ms) = compute_overload_recovery_delay_ms(
+                        overload_recovery_rounds,
+                        elapsed_ms,
+                        rand::random::<u8>(),
+                    ) && select_upstream_account(
+                        collection,
+                        api_key,
+                        &current_store.profiles,
+                        &upstream_model,
+                        session_id.as_deref(),
+                        None,
+                        &hard_excluded,
+                        is_image,
+                    )
+                    .is_ok()
+                    {
+                        attempt_entry["note"] = json!(format!(
+                            "overload_backoff_round_{}",
+                            overload_recovery_rounds + 1
+                        ));
+                        attempt_records.push(attempt_entry);
+                        overload_recovery_rounds = overload_recovery_rounds.saturating_add(1);
+                        attempted = hard_excluded.clone();
+                        credential_attempts = 0;
+                        drop(conn_guard);
+                        thread::sleep(Duration::from_millis(delay_ms));
+                        skip_next_retry_sleep = true;
+                        continue;
+                    }
+                }
+                attempt_records.push(attempt_entry);
+                drop(conn_guard);
+                break;
             }
-            if cooldown_opts.confirmed_quota && selected.api_config.is_none() {
-                trigger_quota_probe_for_account_debounced(app.clone(), selected.id.clone());
-            }
-            attempt_records.push(json!({
-                "sequence": sequence,
-                "accountId": selected.id,
-                "alias": selected.alias,
-                "status": status,
-                "latencyMs": attempt_started.elapsed().as_millis() as u64,
-                "success": false,
-                "error": err_summary
-            }));
-            last_failure = Some(ProxyFailure {
-                status,
-                category: category.to_string(),
-                message: err_summary,
-                account_id: selected.id.clone(),
-                account_alias: selected.alias.clone(),
-                account_email: selected.summary.email.clone().unwrap_or_default(),
-                requested_model: requested_model.clone(),
-                upstream_model: actual_upstream_model,
-                session_id: session_id.clone(),
-                thread_id: thread_id.clone(),
-                attempts_json: None,
-            });
-            credential_attempts = credential_attempts.saturating_add(1);
-            continue;
         }
 
-        let upstream_headers = upstream_resp.headers().clone();
         let upstream_ct_raw = upstream_headers
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -2941,6 +3727,9 @@ fn handle_proxy_request(
                 is_image,
             )
             .is_ok();
+        let can_overload_recover = overload_recovery_rounds < MAX_OVERLOAD_RECOVERY_ROUNDS
+            && overload_recovery_started
+                .is_none_or(|t0| (t0.elapsed().as_millis() as u64) < OVERLOAD_RECOVERY_WINDOW_MS);
         let can_retry_transport = has_alternate_for_failover
             || same_account_network_retries < MAX_SAME_ACCOUNT_NETWORK_RETRIES;
         let peek_skip_reason: Option<String> = if status >= 400 {
@@ -2951,16 +3740,16 @@ fn handle_proxy_request(
             Some("immediate_sse".to_string())
         } else if !expect_responses_sse {
             Some(format!("non_sse:{upstream_protocol}:{upstream_ct_raw}"))
-        } else if !has_alternate_for_failover && !can_retry_transport {
+        } else if !has_alternate_for_failover && !can_retry_transport && !can_overload_recover {
             Some(format!("retry_budget:{credential_attempts}/{max_attempts}"))
         } else {
             None
         };
         let already_idle_guarded = status < 400 && !is_image && (expect_responses_sse || upstream_is_sse);
         let mut raw_upstream: Box<dyn Read + Send> = if already_idle_guarded {
-            IdleGuardedSseReader::wrap(Box::new(upstream_resp), SSE_KEEPALIVE_INTERVAL, sse_idle_timeout)
+            IdleGuardedSseReader::wrap(upstream_resp_body, SSE_KEEPALIVE_INTERVAL, sse_idle_timeout)
         } else {
-            Box::new(upstream_resp)
+            upstream_resp_body
         };
         let (upstream_body, peek_trace): (Box<dyn Read + Send>, Option<String>) =
             if peek_skip_reason.is_none() {
@@ -2972,61 +3761,166 @@ fn handle_proxy_request(
                         message,
                         cooldown_opts,
                         raw_prefix,
-                    } if has_alternate_for_failover => {
-                        if mark_account_failure(
-                            &selected.id,
-                            Some(synth_status),
-                            category,
-                            &message,
-                            collection.disable_cooling,
-                            cooldown_opts,
-                        ) {
-                            let _ = app.emit("codex-service://updated", ());
+                    } => {
+                        let is_overload_like =
+                            matches!(category, "upstream_overloaded" | "empty_completion")
+                                || cooldown_opts.transient_rate_limit;
+                        if cooldown_opts.confirmed_quota {
+                            hard_excluded.insert(selected.id.clone());
                         }
-                        if cooldown_opts.confirmed_quota && selected.api_config.is_none() {
-                            trigger_quota_probe_for_account_debounced(
-                                app.clone(),
-                                selected.id.clone(),
+                        if has_alternate_for_failover {
+                            if mark_account_model_failure(
+                                &selected.id,
+                                Some(&upstream_model),
+                                Some(synth_status),
+                                category,
+                                &message,
+                                collection.disable_cooling,
+                                collection.transient_cooldown_ms,
+                                cooldown_opts,
+                            ) {
+                                let _ = app.emit("codex-service://updated", ());
+                            }
+                            demote_turn_state_owners_for_account(
+                                &identities.incoming_turn_states,
+                                &selected.id,
                             );
+                            if is_overload_like {
+                                invalidate_upstream_client(&client_key, false);
+                            }
+                            if cooldown_opts.confirmed_quota && selected.api_config.is_none() {
+                                trigger_quota_probe_for_account_debounced(
+                                    app.clone(),
+                                    selected.id.clone(),
+                                );
+                            }
+                            if let Some(ref key) = session_id {
+                                clear_session_affinity_if_owner(Some(key), &selected.id);
+                                delete_session_affinity_if_owner(&app, key, &selected.id);
+                            }
+                            let mut entry = json!({
+                                "sequence": sequence,
+                                "accountId": selected.id,
+                                "alias": selected.alias,
+                                "status": synth_status,
+                                "httpStatus": status,
+                                "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                                "success": false,
+                                "error": message,
+                                "note": "pre_output_sse_failover"
+                            });
+                            if let Some(ms) = cooldown_opts.retry_after_ms {
+                                entry["cooldownMs"] = json!(ms);
+                            }
+                            let _ = raw_prefix;
+                            attempt_records.push(entry);
+                            last_failure = Some(ProxyFailure {
+                                status: synth_status,
+                                category: category.to_string(),
+                                message,
+                                account_id: selected.id.clone(),
+                                account_alias: selected.alias.clone(),
+                                account_email: selected.summary.email.clone().unwrap_or_default(),
+                                requested_model: requested_model.clone(),
+                                upstream_model: actual_upstream_model,
+                                session_id: session_id.clone(),
+                                thread_id: thread_id.clone(),
+                                attempts_json: None,
+                            });
+                            credential_attempts = credential_attempts.saturating_add(1);
+                            drop(conn_guard);
+                            continue;
                         }
-                        if let Some(ref key) = session_id {
-                            clear_session_affinity_if_owner(Some(key), &selected.id);
-                            delete_session_affinity_if_owner(&app, key, &selected.id);
+                        // 首轮备用账号已用完时，若属服务端过载/瞬时限流且处于 25 秒恢复窗口内，
+                        // 执行退避 + 抖动后重置非额度耗尽账号集合再尝试一轮（对齐 cockpit-tools `overload.rs`）。
+                        if is_overload_like && can_overload_recover {
+                            let rec_start =
+                                *overload_recovery_started.get_or_insert_with(Instant::now);
+                            let elapsed_ms = rec_start.elapsed().as_millis() as u64;
+                            if let Some(delay_ms) = compute_overload_recovery_delay_ms(
+                                overload_recovery_rounds,
+                                elapsed_ms,
+                                rand::random::<u8>(),
+                            ) {
+                                if mark_account_model_failure(
+                                    &selected.id,
+                                    Some(&upstream_model),
+                                    Some(synth_status),
+                                    category,
+                                    &message,
+                                    collection.disable_cooling,
+                                    collection.transient_cooldown_ms,
+                                    cooldown_opts,
+                                ) {
+                                    let _ = app.emit("codex-service://updated", ());
+                                }
+                                demote_turn_state_owners_for_account(
+                                    &identities.incoming_turn_states,
+                                    &selected.id,
+                                );
+                                invalidate_upstream_client(&client_key, false);
+                                if let Some(ref key) = session_id {
+                                    clear_session_affinity_if_owner(Some(key), &selected.id);
+                                    delete_session_affinity_if_owner(&app, key, &selected.id);
+                                }
+                                if select_upstream_account(
+                                    collection,
+                                    api_key,
+                                    &current_store.profiles,
+                                    &upstream_model,
+                                    session_id.as_deref(),
+                                    None,
+                                    &hard_excluded,
+                                    is_image,
+                                )
+                                .is_ok()
+                                {
+                                    let mut entry = json!({
+                                        "sequence": sequence,
+                                        "accountId": selected.id,
+                                        "alias": selected.alias,
+                                        "status": synth_status,
+                                        "httpStatus": status,
+                                        "latencyMs": attempt_started.elapsed().as_millis() as u64,
+                                        "success": false,
+                                        "error": message,
+                                        "note": format!(
+                                            "pre_output_sse_overload_backoff_round_{}",
+                                            overload_recovery_rounds + 1
+                                        )
+                                    });
+                                    if let Some(ms) = cooldown_opts.retry_after_ms {
+                                        entry["cooldownMs"] = json!(ms);
+                                    }
+                                    attempt_records.push(entry);
+                                    last_failure = Some(ProxyFailure {
+                                        status: synth_status,
+                                        category: category.to_string(),
+                                        message,
+                                        account_id: selected.id.clone(),
+                                        account_alias: selected.alias.clone(),
+                                        account_email: selected
+                                            .summary
+                                            .email
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        requested_model: requested_model.clone(),
+                                        upstream_model: actual_upstream_model,
+                                        session_id: session_id.clone(),
+                                        thread_id: thread_id.clone(),
+                                        attempts_json: None,
+                                    });
+                                    overload_recovery_rounds =
+                                        overload_recovery_rounds.saturating_add(1);
+                                    attempted = hard_excluded.clone();
+                                    credential_attempts = 0;
+                                    drop(conn_guard);
+                                    thread::sleep(Duration::from_millis(delay_ms));
+                                    skip_next_retry_sleep = true;
+                                    continue;
+                                }
+                            }
                         }
-                        let mut entry = json!({
-                            "sequence": sequence,
-                            "accountId": selected.id,
-                            "alias": selected.alias,
-                            "status": synth_status,
-                            "httpStatus": status,
-                            "latencyMs": attempt_started.elapsed().as_millis() as u64,
-                            "success": false,
-                            "error": message,
-                            "note": "pre_output_sse_failover"
-                        });
-                        if let Some(ms) = cooldown_opts.retry_after_ms {
-                            entry["cooldownMs"] = json!(ms);
-                        }
-                        let _ = raw_prefix;
-                        attempt_records.push(entry);
-                        last_failure = Some(ProxyFailure {
-                            status: synth_status,
-                            category: category.to_string(),
-                            message,
-                            account_id: selected.id.clone(),
-                            account_alias: selected.alias.clone(),
-                            account_email: selected.summary.email.clone().unwrap_or_default(),
-                            requested_model: requested_model.clone(),
-                            upstream_model: actual_upstream_model,
-                            session_id: session_id.clone(),
-                            thread_id: thread_id.clone(),
-                            attempts_json: None,
-                        });
-                        credential_attempts = credential_attempts.saturating_add(1);
-                        drop(conn_guard);
-                        continue;
-                    }
-                    SsePeekOutcome::RetryableFailure { raw_prefix, .. } => {
                         let len = raw_prefix.len();
                         (
                             Box::new(Cursor::new(raw_prefix).chain(raw_upstream)),
@@ -3044,7 +3938,7 @@ fn handle_proxy_request(
                             should_retry_same_affinity_account_on_network_error(
                                 &selected.id,
                                 session_bound_account.as_deref(),
-                                turn_state_owner.as_deref(),
+                                preferred_turn_state_account.as_deref(),
                                 tried_other_account,
                                 same_account_network_retries,
                             );
@@ -3138,6 +4032,7 @@ fn handle_proxy_request(
                     record_turn_state_owner(token, &selected.id);
                 }
             }
+            demote_turn_state_owners_other_than(&identities.incoming_turn_states, &selected.id);
         }
 
         let fallback_note = (sequence > 1).then(|| {
@@ -3191,6 +4086,7 @@ fn handle_proxy_request(
                 .request_payload_logging
                 .then(|| String::from_utf8_lossy(raw_body).into_owned()),
             serde_json::to_string(&attempt_records).ok(),
+            identities.incoming_turn_states.clone(),
             estimated_input_tokens,
             started,
         );
@@ -3230,8 +4126,33 @@ fn filter_provider_forward_headers(
         .collect()
 }
 
+struct UpstreamDispatchResult {
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    body: Box<dyn Read + Send>,
+    upstream_protocol: String,
+    actual_upstream_model: String,
+}
+
+fn wrap_upstream_response(
+    resp: reqwest::blocking::Response,
+    upstream_protocol: String,
+    actual_upstream_model: String,
+) -> UpstreamDispatchResult {
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    UpstreamDispatchResult {
+        status,
+        headers,
+        body: Box::new(resp),
+        upstream_protocol,
+        actual_upstream_model,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_to_upstream(
+    app: &AppHandle,
     client: &Client,
     collection: &CodexServiceCollection,
     api_key_record: &ServiceApiKey,
@@ -3245,7 +4166,7 @@ fn send_to_upstream(
     upstream_model: &str,
     client_streaming: bool,
     strip_turn_state: bool,
-) -> Result<(reqwest::blocking::Response, String, String), String> {
+) -> Result<UpstreamDispatchResult, String> {
     let auth: Value = serde_json::from_str(auth_json).map_err(display_err)?;
 
     // 分支 A：第三方 API Key 供应商账号
@@ -3271,7 +4192,7 @@ fn send_to_upstream(
                 .body(raw_body.to_vec())
                 .send()
                 .map_err(|e| format!("上游图片请求失败：{e}"))?;
-            return Ok((resp, "images".to_string(), target_model));
+            return Ok(wrap_upstream_response(resp, "images".to_string(), target_model));
         }
 
         if client_protocol == ClientProtocol::ChatCompletions
@@ -3299,7 +4220,11 @@ fn send_to_upstream(
                 .json(&body)
                 .send()
                 .map_err(|e| format!("上游 Chat 请求失败：{e}"))?;
-            return Ok((resp, "chat_completions_direct".to_string(), target_model));
+            return Ok(wrap_upstream_response(
+                resp,
+                "chat_completions_direct".to_string(),
+                target_model,
+            ));
         }
 
         if client_protocol == ClientProtocol::AnthropicMessages
@@ -3332,7 +4257,11 @@ fn send_to_upstream(
                 .json(&body)
                 .send()
                 .map_err(|e| format!("上游 Anthropic 请求失败：{e}"))?;
-            return Ok((resp, "anthropic_direct".to_string(), target_model));
+            return Ok(wrap_upstream_response(
+                resp,
+                "anthropic_direct".to_string(),
+                target_model,
+            ));
         }
 
         // 其余组合：统一经 Responses 中间格式 + 现有 routing_protocol 转换到目标供应商协议
@@ -3381,21 +4310,21 @@ fn send_to_upstream(
             .body(prepared.body)
             .send()
             .map_err(|e| format!("上游 API 请求失败：{e}"))?;
-        return Ok((
+        return Ok(wrap_upstream_response(
             resp,
             format!("provider_{}", prepared.protocol.canonical()),
             target_model,
         ));
     }
 
-    // 分支 B：ChatGPT Codex OAuth 账号（完整透传粘性路由与会话缓存头）
+    // 分支 B：ChatGPT Codex OAuth 账号（账号级会话隔离 + 独立安装 ID + zstd 请求压缩）
     let effective_speed = collection
         .account_speeds
         .get(&profile.id)
         .copied()
         .unwrap_or(collection.default_speed_tier);
 
-    let (outbound_headers, responses_body, accept) = prepare_codex_oauth_upstream_request(
+    let (mut outbound_headers, mut responses_body, accept) = prepare_codex_oauth_upstream_request(
         client_protocol,
         json_body,
         client_headers,
@@ -3407,24 +4336,93 @@ fn send_to_upstream(
         strip_turn_state,
     )?;
 
+    // 1. 账号级会话/线程/窗口/缓存键隔离映射（同账号稳定命中 Prompt Cache，跨号完全隔离）
+    if collection.session_identity_mapping {
+        identity::rewrite_session_identities_for_account(
+            app,
+            &api_key_record.id,
+            profile,
+            &mut outbound_headers,
+            &mut responses_body,
+        );
+    }
+
+    // 2. 账号级持久化独立 x-codex-installation-id（覆盖 Header、body 与 turn metadata）
+    if let Ok(installation_id) = identity::resolve_account_installation_id(app, profile) {
+        identity::apply_account_installation_id(
+            &installation_id,
+            &mut outbound_headers,
+            &mut responses_body,
+        );
+    }
+
     let url = if client_protocol == ClientProtocol::ResponsesCompact {
         CHATGPT_CODEX_COMPACT_URL
     } else {
         CHATGPT_CODEX_RESPONSES_URL
     };
 
-    let req = apply_header_pairs(client.post(url), &outbound_headers)
-        .header("content-type", "application/json")
-        .header("accept", accept);
-
-    let body_bytes =
+    let plain_bytes =
         serde_json::to_vec(&responses_body).map_err(|e| format!("序列化上游请求体失败：{e}"))?;
-    let resp = authenticate_codex_oauth_request(req, profile, &auth)?
-        .body(body_bytes)
+    let build_codex_req = |body: Vec<u8>, compressed: bool| -> Result<reqwest::blocking::RequestBuilder, String> {
+        let mut req = apply_header_pairs(client.post(url), &outbound_headers)
+            .header("content-type", "application/json")
+            .header("accept", accept);
+        if compressed {
+            req = req.header("content-encoding", "zstd");
+        }
+        Ok(authenticate_codex_oauth_request(req, profile, &auth)?.body(body))
+    };
+
+    if let Some(compressed_bytes) = maybe_compress_codex_request_body(&responses_body, &plain_bytes) {
+        let mut resp = build_codex_req(compressed_bytes, true)?
+            .send()
+            .map_err(|e| format!("请求 ChatGPT Codex 上游失败：{}", format_error_chain(&e)))?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let is_sse = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+        if matches!(status, 400 | 415) && !is_sse {
+            let mut prefix = Vec::new();
+            let _ = (&mut resp).take(64 * 1024).read_to_end(&mut prefix);
+            if is_zstd_request_rejection(status, &prefix) {
+                let fallback_resp = build_codex_req(plain_bytes, false)?
+                    .send()
+                    .map_err(|e| format!("请求 ChatGPT Codex 上游失败：{}", format_error_chain(&e)))?;
+                return Ok(wrap_upstream_response(
+                    fallback_resp,
+                    "codex_oauth_responses".to_string(),
+                    upstream_model.to_string(),
+                ));
+            }
+            return Ok(UpstreamDispatchResult {
+                status,
+                headers,
+                body: Box::new(Cursor::new(prefix).chain(resp)),
+                upstream_protocol: "codex_oauth_responses".to_string(),
+                actual_upstream_model: upstream_model.to_string(),
+            });
+        }
+        return Ok(UpstreamDispatchResult {
+            status,
+            headers,
+            body: Box::new(resp),
+            upstream_protocol: "codex_oauth_responses".to_string(),
+            actual_upstream_model: upstream_model.to_string(),
+        });
+    }
+
+    let resp = build_codex_req(plain_bytes, false)?
         .send()
         .map_err(|e| format!("请求 ChatGPT Codex 上游失败：{}", format_error_chain(&e)))?;
 
-    Ok((resp, "codex_oauth_responses".to_string(), upstream_model.to_string()))
+    Ok(wrap_upstream_response(
+        resp,
+        "codex_oauth_responses".to_string(),
+        upstream_model.to_string(),
+    ))
 }
 
 /// 为官方 Codex 请求附加 OAuth 凭据与账号标识。
@@ -3498,6 +4496,7 @@ fn build_client_response(
     fallback_note: Option<String>,
     request_payload: Option<String>,
     attempts_json: Option<String>,
+    incoming_turn_states: Vec<String>,
     estimated_input_tokens: Option<u64>,
     started: Instant,
 ) -> Result<Response<Box<dyn Read + Send>>, ProxyFailure> {
@@ -3544,14 +4543,22 @@ fn build_client_response(
         } else {
             "upstream_http_error"
         };
-        mark_account_failure(
+        mark_account_model_failure(
             &profile.id,
+            Some(&upstream_model),
             Some(status),
             category,
             &err_msg,
             collection.disable_cooling,
+            collection.transient_cooldown_ms,
             cooldown_opts,
         );
+        if matches!(status, 401 | 402 | 403 | 408 | 429 | 500..=599) {
+            demote_turn_state_owners_for_account(&incoming_turn_states, &profile.id);
+        }
+        if matches!(status, 500..=599) || cooldown_opts.transient_rate_limit {
+            invalidate_upstream_client(&client_key, false);
+        }
         if cooldown_opts.confirmed_quota && profile.api_config.is_none() {
             trigger_quota_probe_for_account_debounced(app.clone(), profile.id.clone());
         }
@@ -3702,7 +4709,8 @@ fn build_client_response(
         status,
         None,
     )
-    .with_client_key(client_key);
+    .with_client_key(client_key)
+    .with_incoming_turn_states(incoming_turn_states);
 
     Ok(Response::new(
         StatusCode(status),
@@ -4098,6 +5106,7 @@ pub(crate) struct ObservedResponseReader {
     fallback_note: Option<String>,
     request_payload: Option<String>,
     attempts_json: Option<String>,
+    incoming_turn_states: Vec<String>,
     estimated_input_tokens: Option<u64>,
     started: Instant,
     http_status: u16,
@@ -4284,6 +5293,7 @@ impl ObservedResponseReader {
             fallback_note,
             request_payload,
             attempts_json,
+            incoming_turn_states: Vec::new(),
             estimated_input_tokens,
             started,
             http_status,
@@ -4297,6 +5307,11 @@ impl ObservedResponseReader {
 
     fn with_client_key(mut self, client_key: UpstreamClientKey) -> Self {
         self.client_key = Some(client_key);
+        self
+    }
+
+    fn with_incoming_turn_states(mut self, tokens: Vec<String>) -> Self {
+        self.incoming_turn_states = tokens;
         self
     }
 
@@ -4377,35 +5392,49 @@ impl ObservedResponseReader {
             None
         };
         if empty_completion {
-            // 空 200 必须等同于坏网关：把该账号按 502 语义冷却并解除会话亲和，
+            // 空 200 必须等同于坏网关：把该账号当前模型按 502 语义冷却并解除会话亲和，
             // 否则下一次模型调用仍会被粘在同一账号上，三层兜底全部拿到空串。
-            let _ = mark_account_failure(
+            let _ = mark_account_model_failure(
                 &self.profile.id,
+                Some(&self.upstream_model),
                 Some(502),
                 "empty_completion",
                 "上游返回空响应（HTTP 200，无输出增量、无 token 用量）",
                 self.collection.disable_cooling,
+                self.collection.transient_cooldown_ms,
                 FailureCooldownOptions::default(),
             );
+            demote_turn_state_owners_for_account(&self.incoming_turn_states, &self.profile.id);
+            if let Some(ref key) = self.client_key {
+                invalidate_upstream_client(key, false);
+            }
             self.sink
                 .clear_session_affinity_if_owner(self.session_id.as_deref(), &self.profile.id);
         } else if let Some((status, category, cooldown_opts)) = stream_failure_cooldown {
             // 上游在 HTTP 200 SSE 流内明确下发过载/限流/额度耗尽事件时，按对应语义冷却并解除会话亲和，
             // 避免重试与切换模型继续死锁在异常账号上；纯传输中断与 client_aborted 仍不冷却账号。
-            let _ = mark_account_failure(
+            let _ = mark_account_model_failure(
                 &self.profile.id,
+                Some(&self.upstream_model),
                 Some(status),
                 category,
                 probe_err.as_deref().unwrap_or("上游响应流返回错误事件"),
                 self.collection.disable_cooling,
+                self.collection.transient_cooldown_ms,
                 cooldown_opts,
             );
+            demote_turn_state_owners_for_account(&self.incoming_turn_states, &self.profile.id);
+            if category == "upstream_overloaded" || cooldown_opts.transient_rate_limit {
+                if let Some(ref key) = self.client_key {
+                    invalidate_upstream_client(key, false);
+                }
+            }
             self.sink
                 .clear_session_affinity_if_owner(self.session_id.as_deref(), &self.profile.id);
         }
         if success {
             self.flush_observed_turn_states();
-            mark_account_success(&self.profile.id);
+            mark_account_model_success(&self.profile.id, Some(&self.upstream_model));
         } else {
             let _ = self.probe.take_observed_turn_states();
         }

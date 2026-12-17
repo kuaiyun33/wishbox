@@ -90,10 +90,11 @@ pub(crate) struct AutoLoginState {
     pub(crate) pending: Vec<PendingEmailRequest>,
 }
 
-/// 批量提交后的排队统计
+/// 批量提交后的保存与排队统计
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AutoLoginBatchResult {
+    pub(crate) saved: usize,
     pub(crate) queued: usize,
     pub(crate) errors: Vec<BatchParseError>,
     pub(crate) duplicates: Vec<BatchDuplicate>,
@@ -293,6 +294,21 @@ impl AutoLoginManager {
         store.list()
     }
 
+    /// 仅写入本机密钥库，不创建登录任务
+    pub(crate) fn save_batch(&self, text: &str) -> Result<AutoLoginBatchResult, String> {
+        let batch = parse_batch(text)?;
+        self.secrets
+            .lock()
+            .map_err(|_| "自动登录密钥库锁已损坏".to_string())?
+            .save_batch(&batch.items, Utc::now().timestamp_millis())?;
+        Ok(AutoLoginBatchResult {
+            saved: batch.items.len(),
+            queued: 0,
+            errors: batch.errors,
+            duplicates: batch.duplicates,
+        })
+    }
+
     /// 批量解析密钥账号串、按需加密保存并加入并发登录队列
     pub(crate) fn start_batch(
         self: &Arc<Self>,
@@ -301,19 +317,12 @@ impl AutoLoginManager {
         join_api_pool: Option<bool>,
     ) -> Result<AutoLoginBatchResult, String> {
         let batch = parse_batch(text)?;
-        if batch.items.is_empty() {
-            let detail = batch
-                .errors
-                .first()
-                .map(|err| format!("：{}", err.error))
-                .unwrap_or_default();
-            return Err(format!("没有可用的密钥账号串{detail}"));
-        }
         let default_join = self.state().settings.join_api_pool;
         let join_pool = join_api_pool.unwrap_or(default_join);
         let now_ms = Utc::now().timestamp_millis();
 
         let mut duplicates = batch.duplicates;
+        let saved = if save { batch.items.len() } else { 0 };
         let mut queued = 0usize;
 
         for item in batch.items {
@@ -339,6 +348,7 @@ impl AutoLoginManager {
             }
         }
         Ok(AutoLoginBatchResult {
+            saved,
             queued,
             errors: batch.errors,
             duplicates,

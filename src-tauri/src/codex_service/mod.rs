@@ -4,6 +4,7 @@ pub(crate) mod cdp_ws;
 pub(crate) mod commands;
 pub(crate) mod desktop_capsule;
 pub(crate) mod gateway;
+pub(crate) mod identity;
 mod model_catalog;
 pub(crate) mod models;
 pub(crate) mod protocol;

@@ -28,6 +28,7 @@ import {
   VuiPopconfirm,
   VuiPopover,
   VuiSelect,
+  type SelectValue,
 } from "vueui";
 import {
   ArrowLeft,
@@ -618,7 +619,7 @@ export default defineComponent({
       }
     }
 
-    async function onChangeDraftCategory(val: string | string[] | undefined): Promise<void> {
+    async function onChangeDraftCategory(val: SelectValue): Promise<void> {
       if (typeof val !== "string") return;
       if (!draft.id || isViewingTrash.value) return;
       const nextCat = val === "__none__" ? null : val;

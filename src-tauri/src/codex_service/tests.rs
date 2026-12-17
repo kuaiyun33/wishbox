@@ -9,8 +9,9 @@ use super::models::*;
 use super::protocol::*;
 use super::routing::{
     FailureCooldownOptions, build_account_health_list, build_account_health_list_at,
-    clear_cooldown_after_quota_refresh, compute_pool_quota_overview, mark_account_failure_at,
-    recover_accounts, reserve_upstream_account, select_upstream_account_at,
+    clamp_active_transient_cooldowns_at, clear_cooldown_after_quota_refresh,
+    compute_pool_quota_overview, mark_account_failure_at, recover_accounts,
+    reserve_upstream_account, select_upstream_account_at,
 };
 use super::store::*;
 use crate::accounts::{
@@ -1034,18 +1035,27 @@ fn oauth_reasoning_and_compact_preserve_official_wire_contract() {
         sanitize_codex_oauth_reasoning,
     };
 
+    use base64::Engine as _;
+    let mut fernet_raw = vec![0x42u8; 73];
+    fernet_raw[0] = 0x80;
+    fernet_raw[1..9].fill(0);
+    let valid_fernet = base64::engine::general_purpose::URL_SAFE.encode(fernet_raw);
+
     let mut body = json!({
+        "store": false,
         "input": [
             {
                 "type": "reasoning",
                 "summary": [{ "type": "summary_text", "text": "kept" }],
                 "content": [],
-                "encrypted_content": "gAAAA_opaque"
+                "encrypted_content": valid_fernet
             },
             {
                 "type": "reasoning",
+                "id": "rs_invalid_orphan",
                 "summary": [],
-                "content": [{ "type": "reasoning_text", "text": "migrated thought" }]
+                "content": [{ "type": "reasoning_text", "text": "migrated thought" }],
+                "encrypted_content": "gAAAA_invalid_short"
             },
             {
                 "type": "reasoning",
@@ -1054,13 +1064,15 @@ fn oauth_reasoning_and_compact_preserve_official_wire_contract() {
         ]
     });
     sanitize_codex_oauth_reasoning(&mut body);
-    // 空数组 content: [] 必须保持为 []，不能被改写成 null
+    // 空数组 content: [] 必须保持为 []，合法 Fernet encrypted_content 保留
     assert_eq!(body["input"][0]["content"], json!([]));
-    assert_eq!(body["input"][0]["encrypted_content"], "gAAAA_opaque");
-    // 非空 reasoning_text 在 summary 为空时迁移到 summary，再将 content 置为 []
+    assert_eq!(body["input"][0]["encrypted_content"], valid_fernet);
+    // 非空 reasoning_text 在 summary 为空时迁移到 summary，再将 content 置为 []；非法 encrypted_content 与孤儿 id 被剥离
     assert_eq!(body["input"][1]["summary"][0]["type"], "summary_text");
     assert_eq!(body["input"][1]["summary"][0]["text"], "migrated thought");
     assert_eq!(body["input"][1]["content"], json!([]));
+    assert!(body["input"][1].get("encrypted_content").is_none());
+    assert!(body["input"][1].get("id").is_none());
     assert_eq!(body["input"][2]["content"], serde_json::Value::Null);
 
     // /v1/responses/compact 不应强制注入 stream: true，且 Accept 为 application/json
@@ -1323,6 +1335,7 @@ fn network_and_request_scoped_errors_do_not_cool_account() {
         "network_error",
         "connection reset",
         false,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions::default(),
         t0,
     ));
@@ -1332,6 +1345,7 @@ fn network_and_request_scoped_errors_do_not_cool_account() {
         "upstream_http_error",
         "model is not supported",
         false,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions::default(),
         t0,
     ));
@@ -1341,6 +1355,7 @@ fn network_and_request_scoped_errors_do_not_cool_account() {
         "upstream_http_error",
         "not found",
         false,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions::default(),
         t0,
     ));
@@ -1350,6 +1365,7 @@ fn network_and_request_scoped_errors_do_not_cool_account() {
         "upstream_http_error",
         "invalid payload",
         false,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions::default(),
         t0,
     ));
@@ -1385,6 +1401,7 @@ fn soft_cooldown_auto_expires_and_allows_soft_fallback_when_pool_has_no_healthy_
         "upstream_overloaded",
         "bad gateway",
         false,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions::default(),
         t0,
     ));
@@ -1409,6 +1426,7 @@ fn soft_cooldown_auto_expires_and_allows_soft_fallback_when_pool_has_no_healthy_
         "auth_error",
         "unauthorized",
         false,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions::default(),
         t0,
     ));
@@ -1462,6 +1480,7 @@ fn confirmed_quota_cooldown_blocks_even_when_cooling_disabled_and_clears_after_f
         "quota_exhausted",
         "usage limit reached",
         true,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions {
             retry_after_ms: Some(120_000),
             confirmed_quota: true,
@@ -1578,6 +1597,7 @@ fn health_reports_persisted_and_active_upstream_auth_failures() {
         "auth_error",
         "forbidden",
         false,
+        DEFAULT_TRANSIENT_COOLDOWN_MS,
         FailureCooldownOptions::default(),
         now,
     ));
@@ -2577,22 +2597,51 @@ fn peek_upstream_sse_and_nested_retry_after_headers_work() {
 
             let dir = tempfile::tempdir().expect("tempdir");
             let mut col = load_collection_in_dir(dir.path()).expect("load col");
+            assert_eq!(col.transient_cooldown_ms, DEFAULT_TRANSIENT_COOLDOWN_MS);
             let acc_id = format!("acc-retry-after-{}", uuid::Uuid::new_v4().simple());
             col.account_ids = vec![acc_id.clone()];
             let profile = mock_quota_profile(&acc_id, "plus", Some(90), Some(90), false);
-            assert!(mark_account_failure(
-                &acc_id,
-                Some(status),
-                category,
-                "Our servers are currently overloaded. Please try again later.",
-                false,
-                cooldown_opts,
-            ));
-            let health = build_account_health_list(&col, &[profile]);
-            let remaining = health[0].cooldown_remaining_ms;
+            // 严格对齐 cockpit-tools：503 过载走 [3s, 8s, 15s, 30s] 阶梯并受 transient_cooldown_ms 上限约束，
+            // 绝不再被上游 323s retry-after 在首次过载时一击打满。
+            let expected_steps = [3_000u64, 8_000, 15_000, 30_000];
+            for expected in expected_steps {
+                assert!(mark_account_failure(
+                    &acc_id,
+                    Some(status),
+                    category,
+                    "Our servers are currently overloaded. Please try again later.",
+                    false,
+                    col.transient_cooldown_ms,
+                    cooldown_opts,
+                ));
+                let health = build_account_health_list(&col, &[profile.clone()]);
+                let remaining = health[0].cooldown_remaining_ms;
+                assert!(
+                    remaining >= expected.saturating_sub(1_500) && remaining <= expected + 500,
+                    "expected ~{expected}ms stepped cooldown, got {remaining}ms"
+                );
+            }
+
+            // 自定义较短上限 5s 时，即使连续多次过载也受 5s 上限约束
+            let custom_acc_id = format!("acc-retry-after-custom-{}", uuid::Uuid::new_v4().simple());
+            col.account_ids = vec![custom_acc_id.clone()];
+            let custom_profile = mock_quota_profile(&custom_acc_id, "plus", Some(90), Some(90), false);
+            for _ in 0..4 {
+                assert!(mark_account_failure(
+                    &custom_acc_id,
+                    Some(status),
+                    category,
+                    "Our servers are currently overloaded. Please try again later.",
+                    false,
+                    5_000,
+                    cooldown_opts,
+                ));
+            }
+            let custom_health = build_account_health_list(&col, &[custom_profile]);
+            let custom_remaining = custom_health[0].cooldown_remaining_ms;
             assert!(
-                remaining >= 310_000 && remaining <= 325_000,
-                "expected ~323s cooldown, got {remaining}ms"
+                custom_remaining >= 3_500 && custom_remaining <= 5_500,
+                "expected ~5s custom cap cooldown, got {custom_remaining}ms"
             );
         }
         _ => panic!("expected retryable failure for overloaded SSE"),
@@ -2812,4 +2861,905 @@ fn idle_guarded_sse_reader_emits_boundary_keepalive_and_enforces_idle_timeout() 
     assert!(format_error_chain(&outer).contains("INTERNAL_ERROR"));
     assert!(is_probable_h2_transport_error("request or response body error"));
     assert!(is_probable_h2_transport_error("unexpected eof"));
+}
+
+#[test]
+fn transient_cooldown_setting_defaults_to_30s_supports_zero_and_clamps_active_overload_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load col");
+    assert_eq!(col.transient_cooldown_ms, 30_000);
+
+    // 旧配置文件不含 transientCooldownMs 字段时自动兼容为 30s
+    let path = dir.path().join("codex_service.json");
+    let mut legacy = serde_json::to_value(&col).expect("serialize");
+    legacy
+        .as_object_mut()
+        .expect("object")
+        .remove("transientCooldownMs");
+    std::fs::write(&path, serde_json::to_vec(&legacy).expect("vec")).expect("write");
+    let reloaded = load_collection_in_dir(dir.path()).expect("reload legacy");
+    assert_eq!(reloaded.transient_cooldown_ms, 30_000);
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let acc_overload = format!("acc-cap-overload-{suffix}");
+    let acc_rl = format!("acc-cap-transient-429-{suffix}");
+    let acc_quota = format!("acc-cap-quota-{suffix}");
+    let acc_auth = format!("acc-cap-auth-{suffix}");
+    col.account_ids = vec![
+        acc_overload.clone(),
+        acc_rl.clone(),
+        acc_quota.clone(),
+        acc_auth.clone(),
+    ];
+    let profiles = vec![
+        mock_quota_profile(&acc_overload, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_rl, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_quota, "plus", Some(90), Some(90), false),
+        mock_quota_profile(&acc_auth, "plus", Some(90), Some(90), false),
+    ];
+    let t0 = 1_900_010_000_000_i64;
+
+    // 设为 0 时，503 过载与瞬时 429 均不写入冷却；但确认额度耗尽与 401 鉴权失败仍正常冷却
+    assert!(!mark_account_failure_at(
+        &acc_overload,
+        Some(503),
+        "upstream_overloaded",
+        "Our servers are currently overloaded. Please try again later.",
+        false,
+        0,
+        FailureCooldownOptions {
+            retry_after_ms: Some(323_000),
+            confirmed_quota: false,
+            transient_rate_limit: true,
+        },
+        t0,
+    ));
+    assert!(!mark_account_failure_at(
+        &acc_rl,
+        Some(429),
+        "rate_limited",
+        "Our servers are currently overloaded.",
+        false,
+        0,
+        FailureCooldownOptions {
+            retry_after_ms: Some(323_000),
+            confirmed_quota: false,
+            transient_rate_limit: true,
+        },
+        t0,
+    ));
+
+    // 连续 4 次 503 让阶梯升至 30s，同时写入瞬时 429（250s）、额度硬冷却（600s）和 401 鉴权（60s）
+    for _ in 0..4 {
+        assert!(mark_account_failure_at(
+            &acc_overload,
+            Some(503),
+            "upstream_overloaded",
+            "Our servers are currently overloaded. Please try again later.",
+            false,
+            300_000,
+            FailureCooldownOptions {
+                retry_after_ms: Some(323_000),
+                confirmed_quota: false,
+                transient_rate_limit: true,
+            },
+            t0,
+        ));
+    }
+    assert!(mark_account_failure_at(
+        &acc_rl,
+        Some(429),
+        "rate_limited",
+        "Too many requests",
+        false,
+        300_000,
+        FailureCooldownOptions {
+            retry_after_ms: Some(250_000),
+            confirmed_quota: false,
+            transient_rate_limit: true,
+        },
+        t0,
+    ));
+    assert!(mark_account_failure_at(
+        &acc_quota,
+        Some(429),
+        "quota_exhausted",
+        "usage limit reached",
+        false,
+        300_000,
+        FailureCooldownOptions {
+            retry_after_ms: Some(600_000),
+            confirmed_quota: true,
+            transient_rate_limit: false,
+        },
+        t0,
+    ));
+    assert!(mark_account_failure_at(
+        &acc_auth,
+        Some(401),
+        "auth_error",
+        "unauthorized",
+        false,
+        300_000,
+        FailureCooldownOptions::default(),
+        t0,
+    ));
+
+    // 调低上限为 20s：仅收敛过载与瞬时 429 至 20s，额度硬冷却与 401 鉴权冷却保持不变
+    let clamped = clamp_active_transient_cooldowns_at(20_000, t0 + 1_000);
+    assert!(clamped >= 2);
+    let list_20s = build_account_health_list_at(&col, &profiles, t0 + 1_000);
+    fn find<'a>(list: &'a [AccountHealthState], id: &str) -> &'a AccountHealthState {
+        list.iter().find(|h| h.account_id == id).expect(id)
+    }
+    assert_eq!(find(&list_20s, &acc_overload).cooldown_remaining_ms, 20_000);
+    assert_eq!(find(&list_20s, &acc_rl).cooldown_remaining_ms, 20_000);
+    assert_eq!(find(&list_20s, &acc_quota).cooldown_remaining_ms, 599_000);
+    assert_eq!(find(&list_20s, &acc_auth).cooldown_remaining_ms, 59_000);
+
+    // 调整上限为 0s：立即释放过载与瞬时 429，保留额度硬冷却与 401 鉴权冷却
+    let cleared = clamp_active_transient_cooldowns_at(0, t0 + 2_000);
+    assert!(cleared >= 2);
+    let list_0s = build_account_health_list_at(&col, &profiles, t0 + 2_000);
+    assert!(find(&list_0s, &acc_overload).available);
+    assert!(find(&list_0s, &acc_rl).available);
+    assert!(!find(&list_0s, &acc_quota).available);
+    assert!(!find(&list_0s, &acc_auth).available);
+
+    recover_accounts(&[acc_overload, acc_rl, acc_quota, acc_auth]);
+}
+
+#[test]
+fn overload_demotion_prevents_high_quota_throttled_accounts_from_blocking_healthy_pool() {
+    use super::gateway::resolve_preferred_turn_state_account;
+    use super::routing::{
+        OVERLOAD_HYDRATE_WINDOW_MS, demote_turn_state_owners_for_account,
+        demote_turn_state_owners_other_than, hydrate_recent_health_events_at,
+        lookup_turn_state_owner, lookup_turn_state_owner_status, mark_account_success,
+        record_turn_state_owner,
+    };
+    use super::store::{NewRequestLogRecord, insert_request_log_in_dir, load_recent_health_events_in_dir};
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("load col");
+    col.routing_strategy = RoutingStrategy::Auto;
+    col.transient_cooldown_ms = 30_000;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let acc_throttled = format!("acc-ov-throttled-{suffix}");
+    let acc_throttled_zero = format!("acc-ov-zero-{suffix}");
+    let acc_healthy = format!("acc-ov-healthy-{suffix}");
+    let acc_recovered = format!("acc-ov-recovered-{suffix}");
+    col.account_ids = vec![
+        acc_throttled.clone(),
+        acc_throttled_zero.clone(),
+        acc_healthy.clone(),
+        acc_recovered.clone(),
+    ];
+    // 复现真实死循环场景：受限账号因持续失败不扣额度而保持 99% 周额度，健康账号因持续干活周额度降至 60%
+    let profiles = vec![
+        mock_quota_profile(&acc_throttled, "plus", Some(99), Some(99), false),
+        mock_quota_profile(&acc_throttled_zero, "plus", Some(98), Some(98), false),
+        mock_quota_profile(&acc_healthy, "plus", Some(90), Some(60), false),
+        mock_quota_profile(&acc_recovered, "plus", Some(95), Some(70), false),
+    ];
+
+    let t0 = 1_900_020_000_000_i64;
+    let ov_opts = FailureCooldownOptions {
+        retry_after_ms: Some(330_000),
+        confirmed_quota: false,
+        transient_rate_limit: true,
+    };
+    // 1. 正常 30s 冷却写入 + 0s 不冷却写入均应记录过载降权，且 30s 冷却到期后仍保持降权优先级低于健康号
+    assert!(mark_account_failure_at(
+        &acc_throttled,
+        Some(503),
+        "upstream_overloaded",
+        "Our servers are currently overloaded. Please try again later.",
+        false,
+        30_000,
+        ov_opts,
+        t0,
+    ));
+    assert!(!mark_account_failure_at(
+        &acc_throttled_zero,
+        Some(503),
+        "upstream_overloaded",
+        "Our servers are currently overloaded. Please try again later.",
+        false,
+        0,
+        ov_opts,
+        t0,
+    ));
+
+    // t0 + 35s：30s UI 冷却已自然结束（账号恢复可用不锁池），但仍在 330s 过载降权缓冲窗内
+    let t_after_30s = t0 + 35_000;
+    let health_after_30s = build_account_health_list_at(&col, &profiles, t_after_30s);
+    assert!(
+        health_after_30s
+            .iter()
+            .find(|h| h.account_id == acc_throttled)
+            .expect("throttled")
+            .available
+    );
+    assert!(
+        health_after_30s
+            .iter()
+            .find(|h| h.account_id == acc_throttled_zero)
+            .expect("throttled_zero")
+            .available
+    );
+
+    let empty_attempted = HashSet::new();
+    let picked = select_upstream_account_at(
+        &col,
+        &col.api_keys[0],
+        &profiles,
+        "gpt-6.3-astra",
+        None,
+        None,
+        &empty_attempted,
+        false,
+        t_after_30s,
+    )
+    .expect("pick healthy");
+    assert_eq!(
+        picked.id, acc_recovered,
+        "healthy lower-quota account must outrank 99% overload-demoted accounts"
+    );
+
+    // 2. 故障转移时（attempted 非空），若存在近期已验证成功的健康号，应优先跳向已验证健康号而非未验证高额度号
+    mark_account_success(&acc_healthy);
+    let mut failover_attempted = HashSet::new();
+    failover_attempted.insert(acc_throttled.clone());
+    let rescued = select_upstream_account_at(
+        &col,
+        &col.api_keys[0],
+        &profiles,
+        "gpt-6.3-astra",
+        None,
+        None,
+        &failover_attempted,
+        false,
+        t_after_30s,
+    )
+    .expect("rescue healthy");
+    assert_eq!(rescued.id, acc_healthy);
+
+    // 3. 若所有健康号都已尝试完毕，仍允许兜底调度过载降权号，绝不锁死返回 503
+    let mut all_healthy_tried = HashSet::new();
+    all_healthy_tried.insert(acc_healthy.clone());
+    all_healthy_tried.insert(acc_recovered.clone());
+    let fallback_pick = select_upstream_account_at(
+        &col,
+        &col.api_keys[0],
+        &profiles,
+        "gpt-6.3-astra",
+        None,
+        None,
+        &all_healthy_tried,
+        false,
+        t_after_30s,
+    )
+    .expect("fallback demoted account");
+    assert!(fallback_pick.id == acc_throttled || fallback_pick.id == acc_throttled_zero);
+
+    // 4. 手动恢复立即解除过载降权，99% 账号重回队列首位
+    recover_accounts(&[acc_throttled.clone()]);
+    let picked_after_recover = select_upstream_account_at(
+        &col,
+        &col.api_keys[0],
+        &profiles,
+        "gpt-6.3-astra",
+        None,
+        None,
+        &empty_attempted,
+        false,
+        t_after_30s,
+    )
+    .expect("picked after recover");
+    assert_eq!(picked_after_recover.id, acc_throttled);
+
+    // 5. x-codex-turn-state 故障降级：保留归属用于跨号剥离，但不再把已迁移到健康号的会话拉回异常号
+    let ts_tok = format!("ts-hijack-{suffix}");
+    record_turn_state_owner(&ts_tok, &acc_throttled);
+    assert_eq!(
+        lookup_turn_state_owner_status(&ts_tok),
+        Some((acc_throttled.clone(), true))
+    );
+    assert_eq!(
+        resolve_preferred_turn_state_account(Some(&acc_throttled), true, Some(&acc_healthy)),
+        None
+    );
+    demote_turn_state_owners_for_account(&[ts_tok.clone()], &acc_throttled);
+    assert_eq!(lookup_turn_state_owner(&ts_tok).as_deref(), Some(acc_throttled.as_str()));
+    assert_eq!(
+        lookup_turn_state_owner_status(&ts_tok),
+        Some((acc_throttled.clone(), false))
+    );
+    assert_eq!(
+        resolve_preferred_turn_state_account(Some(&acc_throttled), false, None),
+        None
+    );
+
+    let ts_tok2 = format!("ts-migrated-{suffix}");
+    record_turn_state_owner(&ts_tok2, &acc_throttled);
+    demote_turn_state_owners_other_than(&[ts_tok2.clone()], &acc_healthy);
+    assert_eq!(
+        lookup_turn_state_owner_status(&ts_tok2),
+        Some((acc_throttled.clone(), false))
+    );
+
+    // 6. SQLite 近期日志预热：重启后立即识别刚过载的账号并降权，同时已后续成功的账号保持健康、不产生 UI 冷却
+    let acc_hyd_bad = format!("acc-hyd-bad-{suffix}");
+    let acc_hyd_ok = format!("acc-hyd-ok-{suffix}");
+    let acc_hyd_healed = format!("acc-hyd-healed-{suffix}");
+    let now = now_ms();
+    let base_record = |req_id: &str, ts: i64, acc: &str, success: bool, err: &str, attempts: serde_json::Value| {
+        NewRequestLogRecord {
+            timestamp: ts,
+            request_id: req_id.to_string(),
+            account_id: acc.to_string(),
+            account_alias: acc.to_string(),
+            account_email: String::new(),
+            api_key_id: col.api_keys[0].id.clone(),
+            api_key_label: col.api_keys[0].label.clone(),
+            client_protocol: "responses".to_string(),
+            upstream_protocol: "codex_oauth_responses".to_string(),
+            model_id: "gpt-6.3-astra".to_string(),
+            requested_model: "gpt-6.3-astra".to_string(),
+            upstream_model: "gpt-6.3-astra".to_string(),
+            request_kind: RequestKind::Text,
+            reasoning_effort: Some("max".to_string()),
+            success,
+            http_status: Some(200),
+            error_category: if success { String::new() } else { "stream_error".to_string() },
+            error_message: err.to_string(),
+            latency_ms: 8000,
+            first_response_ms: Some(7000),
+            output_generation_ms: None,
+            input_tokens: 1000,
+            output_tokens: 100,
+            total_tokens: 1100,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            estimated_cost_usd: 0.0,
+            session_id: None,
+            thread_id: None,
+            peer_ip: "127.0.0.1".to_string(),
+            fallback_note: None,
+            client_request_id: None,
+            request_payload: None,
+            response_payload: None,
+            attempts_json: Some(attempts.to_string()),
+        }
+    };
+    insert_request_log_in_dir(
+        dir.path(),
+        base_record(
+            &format!("hyd-1-{suffix}"),
+            now - 120_000,
+            &acc_hyd_ok,
+            true,
+            "",
+            json!([
+                { "accountId": acc_hyd_bad, "status": 503, "cooldownMs": 350_000, "success": false, "error": "Our servers are currently overloaded. Please try again later." },
+                { "accountId": acc_hyd_healed, "status": 503, "cooldownMs": 340_000, "success": false, "error": "Our servers are currently overloaded. Please try again later." },
+                { "accountId": acc_hyd_ok, "status": 200, "success": true }
+            ]),
+        ),
+        30,
+    )
+    .expect("insert log 1");
+    insert_request_log_in_dir(
+        dir.path(),
+        base_record(
+            &format!("hyd-2-{suffix}"),
+            now - 30_000,
+            &acc_hyd_healed,
+            true,
+            "",
+            json!([{ "accountId": acc_hyd_healed, "status": 200, "success": true }]),
+        ),
+        30,
+    )
+    .expect("insert log 2");
+
+    let events = load_recent_health_events_in_dir(dir.path(), OVERLOAD_HYDRATE_WINDOW_MS, now);
+    assert!(hydrate_recent_health_events_at(&events, now) >= 3);
+
+    col.account_ids = vec![acc_hyd_bad.clone(), acc_hyd_ok.clone(), acc_hyd_healed.clone()];
+    let hyd_profiles = vec![
+        mock_quota_profile(&acc_hyd_bad, "plus", Some(100), Some(100), false),
+        mock_quota_profile(&acc_hyd_ok, "plus", Some(90), Some(60), false),
+        mock_quota_profile(&acc_hyd_healed, "plus", Some(90), Some(75), false),
+    ];
+    let hyd_health = build_account_health_list_at(&col, &hyd_profiles, now);
+    // 预热不产生虚假 UI 冷却
+    assert!(hyd_health.iter().all(|h| h.available && h.cooldown_remaining_ms == 0));
+    let picked_hyd = select_upstream_account_at(
+        &col,
+        &col.api_keys[0],
+        &hyd_profiles,
+        "gpt-6.3-astra",
+        None,
+        None,
+        &empty_attempted,
+        false,
+        now,
+    )
+    .expect("pick hydrated");
+    assert_eq!(
+        picked_hyd.id, acc_hyd_healed,
+        "hydrated healthy/healed account must beat 100% recently-overloaded account"
+    );
+
+    recover_accounts(&[
+        acc_throttled,
+        acc_throttled_zero,
+        acc_healthy,
+        acc_recovered,
+        acc_hyd_bad,
+        acc_hyd_ok,
+        acc_hyd_healed,
+    ]);
+}
+
+#[test]
+fn account_installation_and_session_identity_mapping_isolate_cross_account_requests() {
+    use super::identity::{
+        account_identity_owner, apply_account_installation_id, map_session_identity_at,
+        resolve_account_installation_id_at, rewrite_session_identities_with,
+        strip_cross_account_state_anchors,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("codex_service_identity.sqlite");
+    let acc_a = mock_quota_profile("acc-iso-a", "plus", Some(90), Some(90), false);
+    let acc_b = mock_quota_profile("acc-iso-b", "plus", Some(90), Some(90), false);
+
+    // 1. 每个账号获得独立持久化 UUIDv4 installation_id，重复查询完全稳定，跨账号互不相同
+    let inst_a1 = resolve_account_installation_id_at(&db_path, &acc_a).expect("inst a1");
+    let inst_a2 = resolve_account_installation_id_at(&db_path, &acc_a).expect("inst a2");
+    let inst_b = resolve_account_installation_id_at(&db_path, &acc_b).expect("inst b");
+    assert_eq!(inst_a1, inst_a2);
+    assert_ne!(inst_a1, inst_b);
+    assert!(uuid::Uuid::parse_str(&inst_a1).is_ok());
+
+    // 2. 同一账号内映射稳定保持 Prompt Cache，跨号映射完全隔离
+    let owner_a = account_identity_owner(&acc_a);
+    let owner_b = account_identity_owner(&acc_b);
+    let map_a1 = map_session_identity_at(&db_path, "primary", &owner_a, "sess-shared-1").expect("a1");
+    let map_a2 = map_session_identity_at(&db_path, "primary", &owner_a, "sess-shared-1").expect("a2");
+    let map_b = map_session_identity_at(&db_path, "primary", &owner_b, "sess-shared-1").expect("b");
+    assert_eq!(map_a1, map_a2);
+    assert_ne!(map_a1, "sess-shared-1");
+    assert_ne!(map_a1, map_b);
+
+    // 3. 完整覆写请求头、client_metadata 与嵌套 turn-metadata，并保留 window_id `:0` 序号后缀
+    let mut headers = vec![
+        ("session-id".to_string(), "sess-shared-1".to_string()),
+        ("thread-id".to_string(), "thread-shared-1".to_string()),
+        ("x-client-request-id".to_string(), "thread-shared-1".to_string()),
+        ("x-codex-window-id".to_string(), "thread-shared-1:2".to_string()),
+        ("x-codex-installation-id".to_string(), "client-raw-install".to_string()),
+        ("x-codex-turn-state".to_string(), "stale-turn-state".to_string()),
+        (
+            "x-codex-turn-metadata".to_string(),
+            json!({
+                "session_id": "sess-shared-1",
+                "thread_id": "thread-shared-1",
+                "window_id": "thread-shared-1:2",
+                "prompt_cache_key": "sess-shared-1",
+                "installation_id": "client-raw-install",
+                "parent_response_id": "resp_old_owner",
+                "x-codex-turn-state": "stale-turn-state"
+            })
+            .to_string(),
+        ),
+    ];
+    let mut body = json!({
+        "model": "gpt-6.3-astra",
+        "prompt_cache_key": "sess-shared-1",
+        "previous_response_id": "resp_old_owner",
+        "conversation_id": "conv_old_owner",
+        "installation_id": "client-raw-install",
+        "client_metadata": {
+            "session_id": "sess-shared-1",
+            "thread_id": "thread-shared-1",
+            "x-codex-window-id": "thread-shared-1:2",
+            "installation_id": "client-raw-install",
+            "parent_response_id": "resp_old_owner",
+            "x-codex-turn-metadata": json!({
+                "session_id": "sess-shared-1",
+                "window_id": "thread-shared-1:2",
+                "installation_id": "client-raw-install",
+                "parent_response_id": "resp_old_owner"
+            }).to_string()
+        }
+    });
+
+    strip_cross_account_state_anchors(&mut headers, &mut body);
+    rewrite_session_identities_with(&mut headers, &mut body, |orig| {
+        map_session_identity_at(&db_path, "primary", &owner_b, orig).expect("map")
+    });
+    apply_account_installation_id(&inst_b, &mut headers, &mut body);
+
+    let find = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(find("x-codex-turn-state"), None);
+    assert!(body.get("previous_response_id").is_none());
+    assert!(body.get("conversation_id").is_none());
+    assert!(body["client_metadata"].get("parent_response_id").is_none());
+    assert_eq!(find("x-codex-installation-id"), Some(inst_b.as_str()));
+    assert_eq!(body["installation_id"], inst_b);
+    assert_eq!(body["client_metadata"]["installation_id"], inst_b);
+    assert_eq!(find("session-id"), Some(map_b.as_str()));
+    assert_eq!(body["prompt_cache_key"], map_b);
+    let mapped_thread = map_session_identity_at(&db_path, "primary", &owner_b, "thread-shared-1").expect("t");
+    assert_eq!(find("thread-id"), Some(mapped_thread.as_str()));
+    assert_eq!(find("x-codex-window-id"), Some(format!("{mapped_thread}:2").as_str()));
+    let hdr_meta: serde_json::Value =
+        serde_json::from_str(find("x-codex-turn-metadata").expect("hdr meta")).expect("json");
+    assert_eq!(hdr_meta["installation_id"], inst_b);
+    assert_eq!(hdr_meta["session_id"], map_b);
+    assert_eq!(hdr_meta["window_id"], format!("{mapped_thread}:2"));
+    assert!(hdr_meta.get("parent_response_id").is_none());
+    assert!(hdr_meta.get("x-codex-turn-state").is_none());
+}
+
+#[test]
+fn codex_wire_normalization_strips_default_service_tier_and_compresses_large_zstd_bodies() {
+    use super::gateway::{
+        ClientProtocol, extract_request_identities, maybe_compress_codex_request_body,
+        prepare_codex_oauth_upstream_request,
+    };
+    use std::io::Read as _;
+
+    let long_id = format!("fc_{}", "a".repeat(80));
+    let long_call = format!("call_{}", "b".repeat(80));
+    let body = json!({
+        "model": "gpt-6.3-astra",
+        "service_tier": "default",
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_completion_tokens": 4096,
+        "truncation": "auto",
+        "user": "local-user",
+        "safety_identifier": "sec-1",
+        "generate": true,
+        "stream_options": { "include_usage": true, "reasoning_summary_delivery": "concise" },
+        "tools": [{ "type": "web_search_preview" }],
+        "input": [
+            {
+                "type": "message",
+                "role": "system",
+                "content": [{ "type": "input_text", "text": "rule", "prompt_cache_breakpoint": true }]
+            },
+            {
+                "type": "function_call",
+                "id": long_id,
+                "call_id": long_call,
+                "name": "exec_command",
+                "arguments": "{}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": long_call,
+                "output": "ok"
+            }
+        ],
+        "stream": true
+    });
+    let ids = extract_request_identities(&[], &body);
+    let (out_headers, out_body, _) = prepare_codex_oauth_upstream_request(
+        ClientProtocol::Responses,
+        &body,
+        &[],
+        &ids,
+        "primary",
+        "acc-1",
+        "gpt-6.3-astra",
+        AccountSpeedTier::Standard,
+        false,
+    )
+    .expect("prepare");
+
+    // 根因验证：service_tier: "default" 必须被彻底移除，routing hint 绝不含 `;tier=default`
+    assert!(out_body.get("service_tier").is_none());
+    let hint = out_headers
+        .iter()
+        .find(|(k, _)| k == "x-codex-routing-hint")
+        .map(|(_, v)| v.as_str());
+    assert_eq!(hint, Some("model=gpt-6.3-astra"));
+
+    // 非 ChatGPT 后端字段被剥离，官方字段被规范化
+    for stripped in [
+        "temperature",
+        "top_p",
+        "max_completion_tokens",
+        "truncation",
+        "user",
+        "safety_identifier",
+        "generate",
+    ] {
+        assert!(out_body.get(stripped).is_none(), "{stripped} should be stripped");
+    }
+    assert_eq!(out_body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(out_body["parallel_tool_calls"], json!(true));
+    assert_eq!(out_body["stream_options"], json!({ "reasoning_summary_delivery": "concise" }));
+    assert_eq!(out_body["tools"][0]["type"], "web_search");
+    assert_eq!(out_body["input"][0]["role"], "developer");
+    assert!(out_body["input"][0]["content"][0].get("prompt_cache_breakpoint").is_none());
+    let norm_id = out_body["input"][1]["id"].as_str().expect("id");
+    let norm_call_1 = out_body["input"][1]["call_id"].as_str().expect("call 1");
+    let norm_call_2 = out_body["input"][2]["call_id"].as_str().expect("call 2");
+    assert!(norm_id.chars().count() <= 64);
+    assert!(norm_call_1.len() <= 64);
+    assert_eq!(norm_call_1, norm_call_2);
+
+    // 大上下文请求体自动做 zstd 压缩且无损还原；重复内联图片跳过压缩
+    let large_body = json!({
+        "model": "gpt-6.3-astra",
+        "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hello world ".repeat(400) }] }]
+    });
+    let plain = serde_json::to_vec(&large_body).expect("plain");
+    let compressed = maybe_compress_codex_request_body(&large_body, &plain).expect("compressed");
+    assert!(compressed.len() < plain.len());
+    let mut decoded = Vec::new();
+    zstd::stream::read::Decoder::new(compressed.as_slice())
+        .expect("decoder")
+        .read_to_end(&mut decoded)
+        .expect("decode");
+    assert_eq!(decoded, plain);
+
+    let dup_img_body = json!({
+        "model": "gpt-6.3-astra",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(2048)) },
+                { "type": "input_image", "image_url": format!("data:image/png;base64,{}", "A".repeat(2048)) }
+            ]
+        }]
+    });
+    let dup_plain = serde_json::to_vec(&dup_img_body).expect("dup plain");
+    assert!(maybe_compress_codex_request_body(&dup_img_body, &dup_plain).is_none());
+}
+
+#[test]
+fn model_scoped_overload_cooldown_and_backoff_recovery_do_not_block_other_models() {
+    use super::gateway::{
+        OVERLOAD_RECOVERY_WINDOW_MS, compute_overload_recovery_delay_ms,
+        effective_max_credential_attempts,
+    };
+    use super::routing::{mark_account_model_failure_at, mark_account_model_success};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut col = load_collection_in_dir(dir.path()).expect("col");
+    assert!(col.session_identity_mapping);
+    assert_eq!(col.max_retry_credentials, 0);
+    assert_eq!(effective_max_credential_attempts(0, 19), 19);
+    assert_eq!(effective_max_credential_attempts(6, 19), 7);
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let acc_a = format!("acc-model-iso-a-{suffix}");
+    let acc_b = format!("acc-model-iso-b-{suffix}");
+    col.account_ids = vec![acc_a.clone(), acc_b.clone()];
+    let profiles = vec![
+        mock_quota_profile(&acc_a, "plus", Some(95), Some(95), false),
+        mock_quota_profile(&acc_b, "plus", Some(80), Some(70), false),
+    ];
+    let t0 = 1_900_050_000_000_i64;
+
+    // 账号 A 在 gpt-6.3-astra 上触发 503 过载：仅对 gpt-6.3-astra 记 3s 软冷却与降权
+    assert!(mark_account_model_failure_at(
+        &acc_a,
+        Some("gpt-6.3-astra"),
+        Some(503),
+        "upstream_overloaded",
+        "Our servers are currently overloaded. Please try again later.",
+        false,
+        30_000,
+        FailureCooldownOptions {
+            retry_after_ms: Some(330_000),
+            confirmed_quota: false,
+            transient_rate_limit: true,
+        },
+        t0,
+    ));
+
+    let empty = std::collections::HashSet::new();
+    // 路由 gpt-6.3-astra 时跳过过载的 A，选择健康的 B
+    let picked_astra = select_upstream_account_at(
+        &col,
+        &col.api_keys[0],
+        &profiles,
+        "gpt-6.3-astra",
+        None,
+        None,
+        &empty,
+        false,
+        t0 + 1_000,
+    )
+    .expect("pick astra");
+    assert_eq!(picked_astra.id, acc_b);
+
+    // 路由 gpt-6.2-sol 时，A 未受影响且额度更高，依然可直接命中 A！
+    let picked_sol = select_upstream_account_at(
+        &col,
+        &col.api_keys[0],
+        &profiles,
+        "gpt-6.2-sol",
+        None,
+        None,
+        &empty,
+        false,
+        t0 + 1_000,
+    )
+    .expect("pick sol");
+    assert_eq!(picked_sol.id, acc_a);
+
+    // A 在 gpt-6.3-astra 成功一次后即刻恢复健康
+    mark_account_model_success(&acc_a, Some("gpt-6.3-astra"));
+    let health = build_account_health_list_at(&col, &profiles, t0 + 1_500);
+    assert!(health.iter().all(|h| h.available && h.cooldown_remaining_ms == 0));
+
+    // 25s 过载退避恢复窗口：3 轮指数退避 + 抖动，超轮次或超窗口停止
+    let d0 = compute_overload_recovery_delay_ms(0, 0, 50).expect("r0");
+    let d1 = compute_overload_recovery_delay_ms(1, 2_000, 50).expect("r1");
+    let d2 = compute_overload_recovery_delay_ms(2, 6_000, 50).expect("r2");
+    assert_eq!(d0, 1_050);
+    assert_eq!(d1, 2_050);
+    assert_eq!(d2, 4_050);
+    assert!(compute_overload_recovery_delay_ms(3, 10_000, 0).is_none());
+    assert!(compute_overload_recovery_delay_ms(0, OVERLOAD_RECOVERY_WINDOW_MS - 500, 0).is_none());
+
+    recover_accounts(&[acc_a, acc_b]);
+}
+
+#[test]
+fn codex_responses_lite_forces_parallel_tool_calls_false_and_filters_tools() {
+    use super::gateway::{
+        ClientProtocol, extract_request_identities, prepare_codex_oauth_upstream_request,
+    };
+
+    // 场景 1：携带 Responses-Lite 头且无 tools（客户端传 false 或未传），绝不能删除 parallel_tool_calls
+    let lite_headers = vec![(
+        "X-OpenAI-Internal-Codex-Responses-Lite".to_string(),
+        "true".to_string(),
+    )];
+    let no_tools_body = json!({
+        "model": "gpt-6.3-astra",
+        "input": [{ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "hi" }] }],
+        "parallel_tool_calls": false,
+        "stream": true
+    });
+    let ids = extract_request_identities(&lite_headers, &no_tools_body);
+    let (_, out_no_tools, _) = prepare_codex_oauth_upstream_request(
+        ClientProtocol::Responses,
+        &no_tools_body,
+        &lite_headers,
+        &ids,
+        "primary",
+        "acc-1",
+        "gpt-6.3-astra",
+        AccountSpeedTier::Standard,
+        false,
+    )
+    .expect("prepare lite without tools");
+    assert_eq!(out_no_tools["parallel_tool_calls"], json!(false));
+
+    // 场景 2：携带 Responses-Lite 头且有混合 tools（含 true），必须强制 false 并过滤非 Lite 托管工具
+    let mixed_tools_body = json!({
+        "model": "gpt-6.3-astra",
+        "parallel_tool_calls": true,
+        "tools": [
+            { "type": "web_search_preview" },
+            { "type": "tool_search", "execution": "server" },
+            { "type": "tool_search", "execution": "client" },
+            { "type": "function", "name": "read_file", "parameters": { "type": "object", "properties": {} } }
+        ],
+        "tool_choice": { "type": "web_search_preview" },
+        "input": [
+            { "type": "additional_tools", "tools": [{ "type": "web_search" }] },
+            { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "inspect" }] }
+        ],
+        "stream": true
+    });
+    let (_, out_mixed, _) = prepare_codex_oauth_upstream_request(
+        ClientProtocol::Responses,
+        &mixed_tools_body,
+        &lite_headers,
+        &ids,
+        "primary",
+        "acc-1",
+        "gpt-6.3-astra",
+        AccountSpeedTier::Standard,
+        false,
+    )
+    .expect("prepare lite with mixed tools");
+    assert_eq!(out_mixed["parallel_tool_calls"], json!(false));
+    assert!(out_mixed.get("tool_choice").is_none());
+    let tools = out_mixed["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["type"], "tool_search");
+    assert_eq!(tools[0]["execution"], "client");
+    assert_eq!(tools[1]["type"], "function");
+    assert_eq!(out_mixed["input"].as_array().expect("input").len(), 1);
+
+    // 场景 3：未传 Lite 头但 client_metadata 启用了 Lite（支持字符串 " True "），自动补齐头并强制 false
+    let meta_lite_body = json!({
+        "model": "gpt-6.3-astra",
+        "client_metadata": {
+            "ws_request_header_x_openai_internal_codex_responses_lite": " True "
+        },
+        "tools": [
+            { "type": "web_search" },
+            { "type": "function", "name": "ping", "parameters": { "type": "object", "properties": {} } }
+        ],
+        "input": [],
+        "stream": true
+    });
+    let meta_ids = extract_request_identities(&[], &meta_lite_body);
+    let (out_meta_headers, out_meta_body, _) = prepare_codex_oauth_upstream_request(
+        ClientProtocol::Responses,
+        &meta_lite_body,
+        &[],
+        &meta_ids,
+        "primary",
+        "acc-1",
+        "gpt-6.3-astra",
+        AccountSpeedTier::Standard,
+        false,
+    )
+    .expect("prepare metadata lite");
+    assert_eq!(out_meta_body["parallel_tool_calls"], json!(false));
+    assert_eq!(out_meta_body["tools"].as_array().expect("tools").len(), 1);
+    assert!(
+        out_meta_headers
+            .iter()
+            .any(|(k, v)| k == "x-openai-internal-codex-responses-lite" && v == "true")
+    );
+
+    // 场景 4：Lite + image_gen 命名空间工具：保留工具且 parallel_tool_calls 仍为 false
+    let image_lite_body = json!({
+        "model": "gpt-6.3-astra",
+        "tools": [
+            { "type": "namespace", "name": "image_gen", "tools": [{ "name": "imagegen" }] },
+            { "type": "web_search" }
+        ],
+        "input": [],
+        "stream": true
+    });
+    let (_, out_img_lite, _) = prepare_codex_oauth_upstream_request(
+        ClientProtocol::Responses,
+        &image_lite_body,
+        &lite_headers,
+        &ids,
+        "primary",
+        "acc-1",
+        "gpt-6.3-astra",
+        AccountSpeedTier::Standard,
+        false,
+    )
+    .expect("prepare image lite");
+    assert_eq!(out_img_lite["parallel_tool_calls"], json!(false));
+    assert_eq!(out_img_lite["tools"].as_array().expect("tools").len(), 2);
+
+    // 场景 5：普通非 Lite 且无 tools 的请求，仍然移除 parallel_tool_calls
+    let (_, out_plain_no_tools, _) = prepare_codex_oauth_upstream_request(
+        ClientProtocol::Responses,
+        &no_tools_body,
+        &[],
+        &meta_ids,
+        "primary",
+        "acc-1",
+        "gpt-6.2-sol",
+        AccountSpeedTier::Standard,
+        false,
+    )
+    .expect("prepare non-lite without tools");
+    assert!(out_plain_no_tools.get("parallel_tool_calls").is_none());
 }

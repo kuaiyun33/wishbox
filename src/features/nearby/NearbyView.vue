@@ -211,7 +211,7 @@
 
             <div v-else class="nearby-message-list">
               <div v-if="store.loadingHistory" class="nearby-history-status">正在加载更早消息…</div>
-              <VuiButton v-else-if="store.hasMore" class="nearby-older" type="text" size="small" :disabled="!connected" @click="older">
+              <VuiButton v-else-if="store.hasMore" class="nearby-older" variant="text" size="small" :disabled="!connected" @click="older">
                 上滑或点击加载更早消息
               </VuiButton>
               <div v-else-if="store.messages.length >= historyPageSize" class="nearby-history-status">已显示全部消息</div>
@@ -393,7 +393,6 @@
         </footer>
       </div>
 
-      <!-- 传输任务 -->
       <section v-else-if="section === 'transfers'" class="nb-subpage" aria-label="传输任务">
         <div class="nb-subpage__inner">
           <div class="nb-toolbar">
@@ -418,33 +417,90 @@
           </div>
 
           <div v-else class="nb-panel-list">
-            <article v-for="item in transferRows" :key="item.id" class="nb-list-row">
-              <component
-                :is="fileTypeIcon(item.name)"
-                :size="18"
-                class="nb-file-glyph"
-                :class="fileToneClass(item.name)"
-                aria-hidden="true"
-              />
+            <article v-for="item in transferRows" :key="item.id" class="nb-list-row nb-transfer-row">
+              <button
+                type="button"
+                class="nb-transfer-row__preview"
+                :aria-label="`快速查看 ${item.name}`"
+                :title="item.status === 'complete' ? '快速查看' : undefined"
+                :disabled="item.status !== 'complete'"
+                @click="localAction(item.id, 'preview')"
+              >
+                <NearbyFileThumb :file="item" :available="item.status === 'complete'" />
+              </button>
 
               <div class="nb-list-row__main">
-                <div class="nb-list-row__title-line">
-                  <strong :title="item.name">{{ item.name }}</strong>
-                  <VuiTag size="small" :color="transferStatusColor(item.status)">
-                    {{ statusLabels[item.status] }}
-                  </VuiTag>
-                </div>
-                <small class="nb-meta-inline">
-                  <ArrowUpRight v-if="item.upload" :size="12" aria-hidden="true" />
-                  <ArrowDownLeft v-else :size="12" aria-hidden="true" />
-                  <span>{{ item.upload ? "发送" : "接收" }}</span>
-                  <span>·</span>
-                  <span>{{ formatBytes(item.size) }}</span>
-                  <template v-if="item.status === 'running' || item.status === 'paused'">
+                <strong class="nb-transfer-row__name" :title="item.name">{{ item.name }}</strong>
+                <div class="nb-transfer-row__details">
+                  <small class="nb-meta-inline">
+                    <VuiTag size="small" :color="transferStatusColor(item.status)">
+                      {{ statusLabels[item.status] }}
+                    </VuiTag>
+                    <ArrowUpRight v-if="item.upload" :size="12" aria-hidden="true" />
+                    <ArrowDownLeft v-else :size="12" aria-hidden="true" />
+                    <span>{{ item.upload ? "发送" : "接收" }}</span>
                     <span>·</span>
-                    <span>{{ formatBytes(item.offset) }} ({{ transferProgress(item) }}%)</span>
-                  </template>
-                </small>
+                    <span>{{ formatBytes(item.size) }}</span>
+                    <template v-if="item.status === 'running' || item.status === 'paused'">
+                      <span>·</span>
+                      <span>{{ formatBytes(item.offset) }} ({{ transferProgress(item) }}%)</span>
+                    </template>
+                  </small>
+                  <div
+                    v-if="item.status !== 'cancelled' || !item.upload"
+                    class="nb-list-row__actions"
+                    role="group"
+                    :aria-label="`${item.name} 的操作`"
+                  >
+                    <template v-if="item.status === 'complete'">
+                      <VuiButton size="small" variant="text" tone="neutral" @click="localAction(item.id, 'open')">打开</VuiButton>
+                      <VuiButton size="small" variant="text" tone="neutral" @click="localAction(item.id, 'reveal')">定位</VuiButton>
+                      <VuiButton size="small" variant="text" tone="neutral" @click="localAction(item.id, 'save')">另存</VuiButton>
+                    </template>
+                    <template v-else>
+                      <VuiButton
+                        v-if="item.status === 'running'"
+                        size="small"
+                        variant="text"
+                        tone="neutral"
+                        :disabled="fileBusy.has(item.id)"
+                        @click="fileAction(item.id, 'pause')"
+                      >
+                        暂停
+                      </VuiButton>
+                      <VuiButton
+                        v-else-if="item.status === 'paused'"
+                        size="small"
+                        variant="text"
+                        tone="brand"
+                        :disabled="!connected || fileBusy.has(item.id)"
+                        @click="fileAction(item.id, 'resume')"
+                      >
+                        继续
+                      </VuiButton>
+                      <VuiButton
+                        v-else-if="item.status === 'failed' || (item.status === 'cancelled' && !item.upload)"
+                        size="small"
+                        variant="text"
+                        tone="brand"
+                        :disabled="!connected || fileBusy.has(item.id)"
+                        @click="fileAction(item.id, 'retry')"
+                      >
+                        重试
+                      </VuiButton>
+                      <VuiButton
+                        v-if="item.status !== 'cancelled'"
+                        size="small"
+                        variant="text"
+                        tone="error"
+                        :disabled="fileBusy.has(item.id)"
+                        @click="fileAction(item.id, 'cancel')"
+                      >
+                        取消
+                      </VuiButton>
+                    </template>
+                  </div>
+                </div>
                 <small v-if="item.error" class="nb-row-error">{{ item.error }}</small>
                 <VuiProgress
                   v-if="item.status === 'running' || item.status === 'paused'"
@@ -457,56 +513,6 @@
                   :show-label="false"
                   aria-label="附件传输进度"
                 />
-              </div>
-
-              <div class="nb-list-row__actions">
-                <template v-if="item.status === 'complete'">
-                  <VuiButton size="small" variant="soft" tone="neutral" @click="localAction(item.id, 'open')">打开</VuiButton>
-                  <VuiButton size="small" variant="soft" tone="neutral" @click="localAction(item.id, 'reveal')">定位</VuiButton>
-                  <VuiButton size="small" variant="soft" tone="neutral" @click="localAction(item.id, 'save')">另存</VuiButton>
-                </template>
-                <template v-else>
-                  <VuiButton
-                    v-if="item.status === 'running'"
-                    size="small"
-                    variant="soft"
-                    tone="neutral"
-                    :disabled="fileBusy.has(item.id)"
-                    @click="fileAction(item.id, 'pause')"
-                  >
-                    暂停
-                  </VuiButton>
-                  <VuiButton
-                    v-else-if="item.status === 'paused'"
-                    size="small"
-                    variant="soft"
-                    tone="brand"
-                    :disabled="!connected || fileBusy.has(item.id)"
-                    @click="fileAction(item.id, 'resume')"
-                  >
-                    继续
-                  </VuiButton>
-                  <VuiButton
-                    v-else-if="item.status === 'failed' || (item.status === 'cancelled' && !item.upload)"
-                    size="small"
-                    variant="soft"
-                    tone="brand"
-                    :disabled="!connected || fileBusy.has(item.id)"
-                    @click="fileAction(item.id, 'retry')"
-                  >
-                    重试
-                  </VuiButton>
-                  <VuiButton
-                    v-if="item.status !== 'cancelled'"
-                    size="small"
-                    variant="soft"
-                    tone="error"
-                    :disabled="fileBusy.has(item.id)"
-                    @click="fileAction(item.id, 'cancel')"
-                  >
-                    取消
-                  </VuiButton>
-                </template>
               </div>
             </article>
           </div>

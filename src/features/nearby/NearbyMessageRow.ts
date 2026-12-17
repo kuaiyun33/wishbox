@@ -1,14 +1,14 @@
-import { Play, Reply } from "@lucide/vue";
-import { invoke } from "@tauri-apps/api/core";
-import { computed, defineComponent, ref, shallowRef, watch, type PropType } from "vue";
+import { ArrowUpRight, Link2, Play, Reply } from "@lucide/vue";
+import { computed, defineComponent, ref, watch, type PropType } from "vue";
 import { VuiButton, VuiProgress } from "vueui";
 import type { NearbyMessage, NearbyThumbnail, NearbyTransfer } from "../../types/nearby";
 import { fileToneClass, fileTypeIcon, formatBytes, transferProgress } from "./format";
-import { link } from "./nearby-message";
+import { linkSource, parseMessageLinks } from "./nearby-message";
+import { useNearbyPreview } from "./useNearbyPreview";
 
 export default defineComponent({
   name: "NearbyMessageRow",
-  components: { Play, Reply, VuiButton, VuiProgress },
+  components: { ArrowUpRight, Link2, Play, Reply, VuiButton, VuiProgress },
   props: {
     message: { type: Object as PropType<NearbyMessage>, required: true },
     transfer: Object as PropType<NearbyTransfer>,
@@ -31,11 +31,34 @@ export default defineComponent({
   },
   setup(props, { emit }) {
     const bubble = ref<HTMLElement | null>(null);
-    const thumbnail = shallowRef<NearbyThumbnail | null>(null);
     const local = computed(() => props.transfer?.status === "complete");
+    /** 附件名称和引用片段不参与网页解析 */
+    const body = computed(() => props.message.kind === "text" ? props.message.text ?? "" : "");
+    /** 聊天原文与可点击的网页分段 */
+    const links = computed(() => parseMessageLinks(body.value));
+    /** 预览引起气泡高度变化前保留消息的滚动位置 */
+    const { thumbnail, linkPreview } = useNearbyPreview(bubble, {
+      file: () => local.value && props.message.kind === "file" ? props.message : null,
+      link: () => links.value.first?.href,
+      beforeShow: (element) => emit("resize", element.closest<HTMLElement>(".nearby-message") ?? element),
+    });
+    /** 单条网址保留原地址，混排消息在卡片中仅显示来源域名 */
+    const card = computed(() => {
+      const { first, standalone } = links.value;
+      if (!first) return null;
+      const preview = linkPreview.value;
+      const title = preview?.title || linkSource(first, body.value);
+      if (!standalone && title === first.host && !preview?.description && !preview?.image) return null;
+      return {
+        href: first.href,
+        title,
+        description: preview?.description !== title ? preview?.description : "",
+        image: preview?.image,
+        source: standalone ? body.value.trim() : first.host,
+      };
+    });
     const iconComp = computed(() => fileTypeIcon(props.message.name));
     const toneClass = computed(() => fileToneClass(props.message.name));
-    const url = computed(() => link(props.message));
     const kind = computed(() => thumbnail.value?.kind);
     const media = computed(() => kind.value === "image" || kind.value === "video");
     const dimensions = computed(() => {
@@ -65,32 +88,10 @@ export default defineComponent({
       sampledAt = now;
     });
 
-    // 附件下载完成并进入可视区域后才读取本机缩略图。
-    const requestKey = computed(() => (
-      local.value && props.message.kind === "file"
-        ? `${props.message.id}:${props.message.name ?? ""}`
-        : ""
-    ));
-    watch([bubble, requestKey], ([element, key], _, cleanup) => {
-      thumbnail.value = null;
-      if (!element || !key) return;
-      let active = true;
-      const observer = new IntersectionObserver((entries) => {
-        if (!entries.some(({ isIntersecting }) => isIntersecting)) return;
-        observer.disconnect();
-        const { id, name } = props.message;
-        void invoke<NearbyThumbnail | null>("nearby_thumbnail", { id, name: name ?? "" }).then((result) => {
-          if (!active || key !== requestKey.value || !result || result.width <= 0 || result.height <= 0) return;
-          emit("resize", element.closest<HTMLElement>(".nearby-message") ?? element);
-          thumbnail.value = result;
-        }).catch(() => {});
-      }, { rootMargin: "100px" });
-      observer.observe(element);
-      cleanup(() => {
-        active = false;
-        observer.disconnect();
-      });
-    }, { flush: "post" });
+    /** 损坏的封面不影响标题和原链接 */
+    function hideCover(event: Event) {
+      if (event.target instanceof HTMLImageElement) event.target.hidden = true;
+    }
 
     function keyMenu(event: KeyboardEvent) {
       if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -107,7 +108,8 @@ export default defineComponent({
       thumbnail,
       iconComp,
       toneClass,
-      url,
+      links,
+      card,
       media,
       dimensions,
       running,
@@ -116,6 +118,7 @@ export default defineComponent({
       percent,
       rate,
       formatBytes,
+      hideCover,
       keyMenu,
       openFile,
     };

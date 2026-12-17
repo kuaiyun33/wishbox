@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { VuiButton as Button, VuiTag as Tag } from "vueui";
+import { VuiButton as Button, VuiTag as Tag, VuiTooltip as Tooltip } from "vueui";
 import { Drawer, Progress } from "../shared/account-controls";
 import { computed } from "vue";
 import type { AccountProfileView } from "../../types/accounts";
@@ -37,6 +37,9 @@ const visible = computed({
 
 const inApiPool = computed(() => props.controller.isInApiPool(props.profile.id));
 const apiPaused = computed(() => props.controller.isApiPaused(props.profile.id));
+const needsReauth = computed(() => props.controller.needsReauthorization(props.profile));
+const reloginState = computed(() => props.controller.quickReloginState(props.profile));
+const reloginStarting = computed(() => props.controller.reloginProfileId === props.profile.id);
 const validityInfo = computed(() => {
   const nowMs = props.controller.now;
   const expiry = subscriptionExpiryState(props.profile, nowMs);
@@ -180,9 +183,34 @@ function formatEpochSec(sec: number | null | undefined): string {
     </div>
 
     <template #footer>
+      <template v-if="needsReauth && reloginState">
+        <Tooltip :content="reloginState.tooltip">
+          <Button
+            type="primary"
+            :icon-before="reloginState.mode === 'idle' ? 'v-key-round' : undefined"
+            :loading="reloginStarting || reloginState.mode === 'running'"
+            :disabled="controller.busy && reloginState.mode === 'idle'"
+            @click="controller.quickRelogin(profile)"
+          >
+            {{ reloginState.label }}
+          </Button>
+        </Tooltip>
+        <Button :disabled="controller.busy" @click="emit('close'); controller.reauthorize(profile)">
+          手动授权
+        </Button>
+      </template>
+      <Button
+        v-else-if="needsReauth"
+        type="primary"
+        icon-before="v-key-round"
+        :disabled="controller.busy"
+        @click="emit('close'); controller.reauthorize(profile)"
+      >
+        重新授权
+      </Button>
       <Button
         v-if="!inApiPool"
-        type="primary"
+        :type="needsReauth ? undefined : 'primary'"
         icon-before="v-plus"
         :disabled="controller.busy"
         @click="controller.addToApiPool(profile)"
@@ -191,11 +219,21 @@ function formatEpochSec(sec: number | null | undefined): string {
       </Button>
       <Button
         v-else
-        type="primary"
+        :type="needsReauth ? undefined : 'primary'"
         @click="emit('close'); controller.openApiDetail(profile)"
       >
         查看 API 详情
       </Button>
+      <Tooltip v-if="!needsReauth && reloginState" :content="reloginState.tooltip">
+        <Button
+          :icon-before="reloginState.mode === 'idle' ? 'v-key-round' : undefined"
+          :loading="reloginStarting || reloginState.mode === 'running'"
+          :disabled="controller.busy && reloginState.mode === 'idle'"
+          @click="controller.quickRelogin(profile)"
+        >
+          {{ reloginState.mode === "idle" ? "重新登录" : reloginState.label }}
+        </Button>
+      </Tooltip>
       <Button icon-before="v-refresh-cw" :disabled="controller.busy" @click="controller.probe(profile)">
         探测额度
       </Button>

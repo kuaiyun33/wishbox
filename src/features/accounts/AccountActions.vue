@@ -4,13 +4,15 @@ import { VuiButton as Button, VuiTooltip as Tooltip } from "vueui";
 
 import type { AccountProfileView } from "../../types/accounts";
 import type { AccountsController } from "./useAccounts";
-import { profileNeedsReauthorization } from "./profile-format";
 
 const props = defineProps<{ profile: AccountProfileView; controller: AccountsController }>();
 const resetBlockedReason = computed(() => {
   const safety = props.profile.usageResetSafety;
   return safety ? safety.blockedReason : "无法确认当前剩余额度，请先探测额度";
 });
+const needsReauth = computed(() => props.controller.needsReauthorization(props.profile));
+const reloginState = computed(() => props.controller.quickReloginState(props.profile));
+const reloginStarting = computed(() => props.controller.reloginProfileId === props.profile.id);
 </script>
 
 <template>
@@ -22,9 +24,24 @@ const resetBlockedReason = computed(() => {
       :disabled="controller.busy || resetBlockedReason || false"
       @click="controller.resetUsage(profile)"
     >重置卡</Button>
-    <Tooltip v-if="profileNeedsReauthorization(profile)" content="重新授权">
-      <Button size="small" icon="v-key-round" aria-label="重新授权" :disabled="controller.busy" @click="controller.reauthorize(profile)" />
-    </Tooltip>
+    <template v-if="needsReauth">
+      <Tooltip v-if="reloginState" :content="reloginState.tooltip">
+        <Button
+          size="small"
+          :type="reloginState.mode === 'running' ? undefined : 'primary'"
+          :variant="reloginState.mode === 'running' ? 'soft' : undefined"
+          :tone="reloginState.mode === 'running' ? 'brand' : undefined"
+          :icon-before="reloginState.mode === 'idle' ? 'v-key-round' : undefined"
+          :loading="reloginStarting || reloginState.mode === 'running'"
+          :disabled="controller.busy && reloginState.mode === 'idle'"
+          :aria-label="reloginState.label"
+          @click="controller.quickRelogin(profile)"
+        >{{ reloginState.compactLabel }}</Button>
+      </Tooltip>
+      <Tooltip v-else content="重新授权">
+        <Button size="small" icon="v-key-round" aria-label="重新授权" :disabled="controller.busy" @click="controller.reauthorize(profile)" />
+      </Tooltip>
+    </template>
     <Tooltip content="编辑账号">
       <Button size="small" icon="v-edit-pencil-outline" aria-label="编辑账号" :disabled="controller.busy" @click="controller.editProfile = profile" />
     </Tooltip>

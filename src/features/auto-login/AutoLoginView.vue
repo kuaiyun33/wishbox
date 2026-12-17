@@ -96,14 +96,14 @@ const statusOptions = [
 
 const filteredSaved = computed(() => {
   const query = search.value.trim().toLowerCase();
-  return saved.value.filter((row) => {
-    const status = savedRowStatus(row).kind;
-    if (statusFilter.value !== "all" && status !== statusFilter.value) return false;
-    if (!query) return true;
-    return [row.email, row.lastError, row.errorCode, savedRowStatus(row).label]
-      .filter(Boolean)
-      .some((text) => String(text).toLowerCase().includes(query));
-  });
+  return saved.value
+    .map((row) => ({ row, status: savedRowStatus(row) }))
+    .filter(({ row, status }) => {
+      if (statusFilter.value !== "all" && status.kind !== statusFilter.value) return false;
+      if (!query) return true;
+      return [row.email, row.lastError, row.errorCode, status.label]
+        .some((text) => text?.toLowerCase().includes(query));
+    });
 });
 
 // 当后台产生新的邮箱验证码请求时，自动提示并弹出补录抽屉
@@ -152,20 +152,34 @@ function jobStatusMeta(job: AutoLoginJob): {
 function savedRowStatus(row: SavedLoginRow): {
   kind: "ok" | "pending" | "failed" | "disabled";
   label: string;
-  color: "neutral" | "orange" | "green" | "red";
+  color: "blue" | "purple" | "orange" | "green" | "red";
+  icon: string;
 } {
-  if (row.errorCode === "banned") return { kind: "disabled", label: "已封禁/停用", color: "red" };
-  if (!row.enabled) return { kind: "disabled", label: "已停用", color: "neutral" };
-  if (row.failCount >= state.value.settings.retryLimit) {
-    return { kind: "failed", label: "自动重试已停止", color: "orange" };
+  if (row.errorCode === "banned") return { kind: "disabled", label: "已封禁/停用", color: "red", icon: "v-ban" };
+  if (!row.enabled) {
+    return {
+      kind: row.lastLoginAt || row.lastError ? "disabled" : "pending",
+      label: "仅手动登录",
+      color: "blue",
+      icon: "v-mouse-pointer-click",
+    };
   }
-  if (row.lastError) return { kind: "failed", label: "上次失败", color: "orange" };
-  if (row.lastLoginAt) return { kind: "ok", label: "可用", color: "green" };
-  return { kind: "pending", label: "未登录", color: "neutral" };
+  if (row.failCount >= state.value.settings.retryLimit) {
+    return { kind: "failed", label: "自动重试已停止", color: "orange", icon: "v-circle-pause" };
+  }
+  if (row.lastError) return { kind: "failed", label: "上次失败", color: "red", icon: "v-circle-x" };
+  if (row.lastLoginAt) return { kind: "ok", label: "可用", color: "green", icon: "v-circle-check" };
+  return { kind: "pending", label: "未登录", color: "purple", icon: "v-hourglass" };
 }
 
 function handleTabChange(next: string): void {
   activeTab.value = next === "queue" ? "queue" : "saved";
+}
+
+function handleBatchSaved(): void {
+  search.value = "";
+  statusFilter.value = "all";
+  activeTab.value = "saved";
 }
 
 async function handleRefresh(): Promise<void> {
@@ -480,9 +494,9 @@ onMounted(async () => {
 
         <ul v-else class="al-list" data-testid="auto-login-saved-list">
           <li
-            v-for="row in filteredSaved"
+            v-for="{ row, status } in filteredSaved"
             :key="row.email"
-            class="al-row-card"
+            class="al-row-card al-row-card--saved"
             :class="{
               'is-abnormal': row.errorCode === 'banned' || Boolean(row.lastError),
               'is-banned': row.errorCode === 'banned',
@@ -490,15 +504,25 @@ onMounted(async () => {
           >
             <div class="al-row-card__body">
               <div class="al-row-card__top">
-                <strong>{{ row.email }}</strong>
-                <Tag size="small" :color="savedRowStatus(row).color">{{ savedRowStatus(row).label }}</Tag>
-                <Tag size="small" color="neutral">{{ row.hasPickupUrl ? "有接码网址" : "无接码网址" }}</Tag>
+                <strong :title="row.email">{{ row.email }}</strong>
               </div>
               <div class="al-row-card__meta">
-                <span v-if="row.lastLoginAt">最近成功：{{ formatTime(row.lastLoginAt) }}</span>
-                <span v-else>尚未完成首次登录</span>
-                <span v-if="row.failCount">连续失败：{{ row.failCount }} 次</span>
-                <span v-if="row.nextAttemptAt">下次自动重试：{{ formatTime(row.nextAttemptAt) }}</span>
+                <Tag size="small" :color="status.color" :icon="status.icon">{{ status.label }}</Tag>
+                <Tag v-if="row.hasPickupUrl" size="small" color="cyan" icon="v-link">有接码网址</Tag>
+                <Tag v-else size="small" color="orange" icon="v-link-off">无接码网址</Tag>
+                <Tag v-if="row.failCount" size="small" color="red" icon="v-circle-exclamation-point">
+                  连续失败：{{ row.failCount }} 次
+                </Tag>
+                <Tag v-if="row.nextAttemptAt" size="small" color="purple" icon="v-timer-reset">
+                  下次自动重试：{{ formatTime(row.nextAttemptAt) }}
+                </Tag>
+                <time
+                  v-if="row.lastLoginAt"
+                  class="al-row-card__time"
+                  :datetime="new Date(row.lastLoginAt).toISOString()"
+                  title="最近成功登录"
+                >{{ formatTime(row.lastLoginAt) }}</time>
+                <span v-else class="al-row-card__time">尚未完成首次登录</span>
               </div>
               <TypographyParagraph
                 v-if="row.lastError"
@@ -529,7 +553,13 @@ onMounted(async () => {
                 </template>
                 {{ row.lastLoginAt ? "重新授权" : "立即登录" }}
               </Button>
-              <Button size="small" variant="soft" tone="neutral" @click="handleToggleSaved(row)">
+              <Button
+                size="small"
+                variant="soft"
+                tone="neutral"
+                :title="row.enabled ? '停用自动重授权' : '启用自动重授权'"
+                @click="handleToggleSaved(row)"
+              >
                 <template #icon-before><Power :size="13" /></template>
                 {{ row.enabled ? "停用" : "启用" }}
               </Button>
@@ -627,6 +657,7 @@ onMounted(async () => {
       v-model:visible="batchDrawerVisible"
       :default-join-api-pool="state.settings.joinApiPool"
       @started="activeTab = 'queue'"
+      @saved="handleBatchSaved"
     />
     <AutoLoginSettingsDrawer v-model:visible="settingsDrawerVisible" />
     <AutoLoginCodeDrawer v-model:visible="codeDrawerVisible" />

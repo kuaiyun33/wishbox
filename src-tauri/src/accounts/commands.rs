@@ -66,11 +66,11 @@ pub(crate) async fn accounts_import_current_auth_as_profile(
 pub(crate) async fn accounts_add_auth_json_profile(
     app: AppHandle,
     alias: Option<String>,
-    auth_json: String,
+    documents: Vec<String>,
 ) -> Result<AuthImportResult, String> {
     let _guard = runtime::OPERATIONS.lock().await;
     tauri::async_runtime::spawn_blocking(move || {
-        super::profiles::add_auth_json_profile(app, alias, auth_json)
+        super::profiles::add_auth_json_profile(app, alias, documents)
     })
     .await
     .map_err(display_err)?
@@ -620,6 +620,18 @@ pub(crate) async fn accounts_auto_login_batch(
 ) -> Result<auto_login::manager::AutoLoginBatchResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         super::auto_login::cmd_batch(&app, text, save, join_api_pool)
+    })
+    .await
+    .map_err(display_err)?
+}
+
+#[tauri::command]
+pub(crate) async fn accounts_auto_login_save_batch(
+    app: AppHandle,
+    text: String,
+) -> Result<auto_login::manager::AutoLoginBatchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        auto_login::ensure_manager(&app)?.save_batch(&text)
     })
     .await
     .map_err(display_err)?

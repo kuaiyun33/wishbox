@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::{
     discovery::{self, Computer},
     files::{self, Preview},
+    link_preview,
     session::{self, ConnectionView, Nearby},
     store::{Store, Transfer, display},
     wire::{Events, Kind, Message, Offer, Page, Profile, Sync},
@@ -378,8 +379,18 @@ pub async fn nearby_file_path(app: AppHandle, id: Uuid) -> Result<PathBuf, Strin
 #[tauri::command]
 pub async fn nearby_quick_look(app: AppHandle, id: Uuid) -> Result<(), String> {
     let file = files::local_copy(&app, id)?;
-    std::process::Command::new("/usr/bin/qlmanage")
-        .arg("-p")
+    let mut command = std::process::Command::new("/usr/bin/qlmanage");
+    command.arg("-p");
+    #[cfg(target_os = "macos")]
+    if let Some(format) = files::PreviewFormat::detect(&file.path, &file.name).await
+        && let Some(content_type) =
+            objc2_uniform_type_identifiers::UTType::typeWithFilenameExtension(
+                &objc2_foundation::NSString::from_str(&format.extension),
+            )
+    {
+        command.arg("-c").arg(content_type.identifier().to_string());
+    }
+    command
         .arg(file.path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -388,10 +399,25 @@ pub async fn nearby_quick_look(app: AppHandle, id: Uuid) -> Result<(), String> {
     Ok(())
 }
 
+/// 只为聊天中的首个网页请求公开预览，站点不支持时由气泡展示原链接。
+#[tauri::command]
+pub async fn nearby_link_preview(
+    app: AppHandle,
+    state: State<'_, Nearby>,
+    link: String,
+) -> Result<Option<link_preview::LinkPreview>, String> {
+    let url = url::Url::parse(&link).map_err(display)?;
+    Ok(link_preview::load(url, &state.previews, app.path().app_cache_dir().ok()).await)
+}
+
 #[tauri::command]
 pub async fn nearby_open_link(link: String) -> Result<(), String> {
     let url = url::Url::parse(&link).map_err(display)?;
-    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err("仅支持 HTTP 和 HTTPS 链接".into());
     }
     std::process::Command::new("open")

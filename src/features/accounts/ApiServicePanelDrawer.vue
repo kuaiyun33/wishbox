@@ -65,6 +65,7 @@ const keyVisible = ref(false);
 const busy = ref(false);
 const copiedField = ref<"url" | "key" | null>(null);
 const portDraft = ref(1455);
+const transientCooldownSecsDraft = ref(30);
 const connectModalVisible = ref(false);
 const testDrawerVisible = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -98,10 +99,13 @@ const strategyOptions = ROUTING_STRATEGY_OPTIONS.map((item) => ({
 }));
 
 watch(
-  [visible, () => col.value?.port],
-  ([open, port]) => {
+  [visible, () => col.value?.port, () => col.value?.transientCooldownMs],
+  ([open, port, cooldownMs]) => {
     if (open && port) {
       portDraft.value = port;
+    }
+    if (open && cooldownMs != null) {
+      transientCooldownSecsDraft.value = Math.round(cooldownMs / 1000);
     }
   },
   { immediate: true },
@@ -184,6 +188,7 @@ async function handleChangeStrategy(nextStrategy: unknown): Promise<void> {
         maxRetryCredentials: col.value!.maxRetryCredentials,
         maxRetryIntervalMs: col.value!.maxRetryIntervalMs,
         disableCooling: col.value!.disableCooling,
+        transientCooldownMs: col.value!.transientCooldownMs ?? 30_000,
         restrictFreeAccounts: col.value!.restrictFreeAccounts,
         immediateSseResponse: col.value!.immediateSseResponse,
         maxConcurrentImageRequests: col.value!.maxConcurrentImageRequests,
@@ -194,6 +199,19 @@ async function handleChangeStrategy(nextStrategy: unknown): Promise<void> {
         logRetentionDays: col.value!.logRetentionDays,
       }),
     "API 服务调度策略已更新",
+  );
+}
+
+async function handleSaveTransientCooldown(): Promise<void> {
+  if (!col.value) return;
+  const secs = Math.round(transientCooldownSecsDraft.value);
+  if (!Number.isFinite(secs) || secs < 0 || secs > 3600) {
+    Message.warning("过载冷却上限需在 0 至 3600 秒之间");
+    return;
+  }
+  await runAction(
+    () => serviceStore.updateTransientCooldown(secs * 1000),
+    secs === 0 ? "已关闭上游过载/瞬时故障冷却" : `过载冷却上限已更新为 ${secs} 秒`,
   );
 }
 
@@ -412,6 +430,30 @@ async function handleClearStats(): Promise<void> {
               :disabled="busy || !col"
               @update:value="handleChangeStrategy"
             />
+          </div>
+
+          <div class="api-panel-setting-row">
+            <Tooltip content="针对上游服务端过载/5xx 等非账号故障的最长冷却时长（默认 30 秒，0 表示不冷却）">
+              <span>过载冷却上限（秒）</span>
+            </Tooltip>
+            <div class="api-panel-port-inline">
+              <InputNumber
+                v-model:value="transientCooldownSecsDraft"
+                :min="0"
+                :max="3600"
+                :step="5"
+                :disabled="busy || !col || col.disableCooling"
+              />
+              <Button
+                size="small"
+                variant="soft"
+                tone="neutral"
+                :disabled="busy || !col || col.disableCooling || transientCooldownSecsDraft === Math.round((col.transientCooldownMs ?? 30_000) / 1000)"
+                @click="handleSaveTransientCooldown"
+              >
+                保存
+              </Button>
+            </div>
           </div>
 
           <div class="api-panel-setting-row">

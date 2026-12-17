@@ -485,7 +485,7 @@ function keyScopeSummary(apiKey: ServiceApiKey): string {
           </label>
         </div>
 
-        <FormItem v-if="!policyDraft.accountPoolId && !policyDraft.inheritAccountPool" label="指定可用账号">
+        <FormItem v-if="!policyDraft.accountPoolId && !policyDraft.inheritAccountPool" label="指定可用账号" :content-flex="false">
           <div class="cs-grid-stack">
             <Checkbox
               v-for="p in memberProfiles"
@@ -525,7 +525,7 @@ function keyScopeSummary(apiKey: ServiceApiKey): string {
         <FormItem label="账号池名称">
           <Input v-model:value="poolDraft.label" placeholder="例如：主力 Pro 组" />
         </FormItem>
-        <FormItem label="选择账号成员">
+        <FormItem label="选择账号成员" :content-flex="false">
           <Empty v-if="!allProfiles.length" description="请先在 Codex 账号页添加账号" />
           <div v-else class="cs-grid-stack">
             <Checkbox

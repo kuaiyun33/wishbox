@@ -135,46 +135,39 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   font-variant-numeric: tabular-nums;
 }
 
-/* ── 左侧导航栏（对齐主侧栏的无底块扁平风格，无冗余页首，+ 位于设置右侧） ── */
-
+/* 成员标题和底部传输操作保持固定，仅设备列表滚动 */
 .nb-nav {
+  --nb-nav-bg: color-mix(in srgb, var(--app-sidebar) 64%, var(--app-bg));
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  padding: 10px 9px;
-  gap: 12px;
-  background: var(--app-sidebar);
+  padding: 10px;
+  gap: var(--app-space-3);
+  background: var(--nb-nav-bg);
   user-select: none;
-}
-
-.nb-nav button {
-  font: inherit;
 }
 
 .nb-nav-item {
   display: flex;
   align-items: center;
-  gap: 9px;
-  flex: 1;
-  width: 100%;
   min-width: 0;
-  height: 33px;
-  padding: 0 9px;
+  gap: var(--app-space-2);
+  padding: 0 var(--app-space-2);
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--app-radius-lg);
   background: transparent;
   color: var(--app-text-2);
   font-size: 13px;
+  line-height: 1.4;
   text-align: left;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
-.nb-nav-item--primary {
+.nb-nav-item svg {
   flex: none;
-  height: 36px;
-  font-weight: 550;
 }
 
 .nb-nav-item:hover {
@@ -182,39 +175,14 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   color: var(--app-text);
 }
 
-.nb-nav-item.is-active {
+.nb-nav-item[aria-current]:not(.nb-nav__chat-link) {
   background: var(--app-nav-active-bg);
   color: var(--app-nav-active-text);
 }
 
-.nb-nav-item__icon {
-  flex: none;
-}
-
-.nb-nav-item__label {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nb-nav-item__meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: none;
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--app-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.nb-nav-item__count {
-  flex: none;
-  font-size: 11px;
-  color: var(--app-muted);
-  font-variant-numeric: tabular-nums;
+.nb-nav-item:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: -2px;
 }
 
 .nb-nav__members {
@@ -222,179 +190,184 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   flex-direction: column;
   flex: 1 1 0%;
   min-height: 0;
-  gap: 4px;
+  gap: var(--app-space-1);
 }
 
-.nb-nav__label {
+.nb-nav__members-head {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 9px 2px;
-  font-size: 11px;
+  flex: none;
+  height: 30px;
+  padding-inline-end: 28px;
+}
+
+.nb-nav__members-link {
+  flex: none;
+  height: 100%;
+  padding-inline-end: var(--app-space-1);
+  gap: 2px;
+  color: var(--app-text);
+  font-weight: 600;
+}
+
+.nb-nav__chat-link {
+  height: 100%;
+  gap: var(--app-space-1);
+  padding: 0 var(--app-space-1);
   color: var(--app-muted);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
+.nb-nav__chat-link span:not(.nb-badge),
+.nb-endpoint-row span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nb-nav__join {
+  position: absolute;
+  inset-inline-end: 0;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+/* 已加入时按需显示加号，首次加入和触屏操作始终可见 */
+@media (hover: hover) {
+  .nb-nav:not(:hover, :has(:focus-visible)) .nb-nav__join.is-joined {
+    opacity: 0;
+  }
+}
+
+.nb-nav__tools .nb-nav-item > span:first-of-type {
+  margin-inline-end: auto;
+}
+
+.nb-nav__members-link:not([aria-current]) svg,
+.nb-nav__tools .nb-nav-item:not([aria-current]) svg:last-child {
+  color: var(--app-muted);
+}
+
 .nb-nav__member-scroll {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
   flex: 1 1 0%;
   min-height: 0;
-  overflow-y: auto;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
 }
 
 .nb-member-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   width: 100%;
   min-width: 0;
-  padding: 6px 9px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--app-text-2);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  min-height: clamp(44px, 7.5vh, 50px);
+  padding: var(--app-space-1) var(--app-space-2);
 }
 
-.nb-member-row:hover {
-  background: var(--app-hover);
-  color: var(--app-text);
-}
-
-.nb-member-row--skeleton {
-  height: 38px;
-  cursor: default;
-}
-
-.nb-member-row--skeleton .nb-member-row__text {
-  gap: 4px;
-}
-
-.nb-member-row__icon {
+.nb-member-row__device {
+  position: relative;
+  display: grid;
   flex: none;
-  color: var(--app-muted);
-  opacity: 0.62;
+  width: 20px;
+  place-items: center;
 }
 
-.nb-member-row.is-online .nb-member-row__icon {
-  color: var(--app-text-2);
-  opacity: 1;
+.is-online > .nb-member-row .nb-member-row__device {
+  color: var(--app-accent-text);
 }
 
-.nb-member-row__text {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-  gap: 1px;
+.nb-member-row__device .nb-dot {
+  position: absolute;
+  bottom: -2px;
+  inset-inline-end: -1px;
+  outline: 2px solid var(--nb-nav-bg);
 }
 
-.nb-member-row__text strong,
-.nb-member-row__text small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.nb-member-row:hover .nb-dot {
+  outline-color: var(--app-hover);
 }
 
-.nb-member-row__text strong {
+.nb-member-row strong {
   font-size: 12.5px;
   font-weight: 500;
-  line-height: 1.3;
-  color: var(--app-text-2);
 }
 
-.nb-member-row.is-online .nb-member-row__text strong {
+.is-online > .nb-member-row strong {
   color: var(--app-text);
 }
 
-.nb-member-row__text small {
-  font-size: 10.5px;
-  line-height: 1.25;
+.nb-member-row small {
   color: var(--app-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.nb-nav__offline {
+  gap: var(--app-space-1);
+  width: 100%;
+  height: 30px;
+  font-size: 11.5px;
+}
+
+.nb-nav__member-scroll > .is-online + .nb-nav__offline {
+  margin-top: var(--app-space-1);
+}
+
+.nb-nav__offline::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  margin-inline-start: var(--app-space-1);
+  background: var(--app-border);
+}
+
+.nb-nav__offline[aria-expanded="true"] svg {
+  transform: rotate(90deg);
 }
 
 .nb-nav__hint {
   margin: 0;
-  padding: 4px 9px;
-  font-size: 11.5px;
-  line-height: 1.55;
+  padding: var(--app-space-2);
+  font-size: 12px;
+  line-height: 1.6;
   color: var(--app-muted);
+}
+
+.nb-nav__foot,
+.nb-nav__tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--app-space-1);
 }
 
 .nb-nav__foot {
   flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--app-divider);
+  padding-top: var(--app-space-2);
+  border-top: 1px solid var(--app-border);
 }
 
-.nb-nav__links {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.nb-nav-split {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-.nb-nav-split .nb-nav-item {
-  width: auto;
+.nb-nav__tools .nb-nav-item {
+  height: 32px;
 }
 
 .nb-endpoint-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
-  min-width: 0;
-  height: 28px;
-  padding: 0 9px;
-  border: 0;
-  border-top: 1px solid var(--app-divider);
-  padding-top: 6px;
-  background: transparent;
+  height: 30px;
+  padding: 0 var(--app-space-2);
   color: var(--app-muted);
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  transition: color 120ms ease;
-}
-
-.nb-endpoint-row:hover {
-  color: var(--app-text);
-}
-
-.nb-endpoint-row--skeleton {
-  cursor: default;
 }
 
 .nb-endpoint-row span {
   flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-}
-
-.nb-endpoint-row__copy {
-  flex: none;
-  opacity: 0.6;
-}
-
-.nb-endpoint-row:hover .nb-endpoint-row__copy {
-  opacity: 1;
 }
 
 /* ── 主工作区与统一顶栏 ── */
@@ -671,7 +644,7 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   outline-offset: 2px;
 }
 
-.nearby-bubble a {
+.nearby-message-text a {
   color: var(--app-accent-text);
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -679,6 +652,64 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
 
 .nearby-message.outgoing .nearby-bubble {
   background: var(--app-accent-soft);
+}
+
+.nearby-link-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 328px;
+  max-width: 100%;
+  color: inherit;
+  text-decoration: none;
+  white-space: normal;
+}
+
+.nearby-message-text + .nearby-link-card {
+  width: 100%;
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--app-divider);
+}
+
+.nearby-link-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nearby-link-copy strong,
+.nearby-link-description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.45;
+}
+
+.nearby-link-copy strong { font-weight: 600; }
+.nearby-link-card:hover strong { color: var(--app-accent-text); }
+.nearby-link-description { color: var(--app-text-2); font-size: 12px; }
+
+.nearby-link-source {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--app-muted);
+  font-size: 11.5px;
+}
+
+.nearby-link-source svg { flex: none; }
+.nearby-link-source span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.nearby-link-card img {
+  flex: none;
+  width: 62px;
+  height: 62px;
+  border-radius: 7px;
+  object-fit: cover;
 }
 
 .nb-shell .nearby-file {
@@ -1157,7 +1188,7 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   transition: background-color 120ms ease;
 }
 
-.nb-list-row + .nb-list-row { border-top: 1px solid var(--app-divider); }
+.nb-list-row + .nb-list-row:not(.nb-transfer-row) { border-top: 1px solid var(--app-divider); }
 .nb-list-row:hover { background: var(--app-hover); }
 
 .nb-list-row__main {
@@ -1168,14 +1199,7 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   min-width: 0;
 }
 
-.nb-list-row__title-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.nb-list-row__title-line strong,
+.nb-transfer-row__name,
 .nb-history-snippet {
   min-width: 0;
   overflow: hidden;
@@ -1208,6 +1232,75 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   gap: 4px;
   margin-left: auto;
   flex: none;
+}
+
+.nb-transfer-row {
+  --nb-row-hover: color-mix(in srgb, var(--app-text) 4%, var(--app-surface));
+  position: relative;
+  flex-wrap: nowrap;
+  padding: 10px 14px;
+  gap: 11px;
+}
+
+.nb-transfer-row + .nb-transfer-row::before {
+  content: "";
+  position: absolute;
+  inset: 0 12px auto 64px;
+  height: 1px;
+  background: linear-gradient(to right, transparent, var(--app-divider) 12px calc(100% - 16px), transparent);
+  pointer-events: none;
+}
+
+.nb-transfer-row__preview {
+  display: flex;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.nb-transfer-row__preview:enabled { cursor: zoom-in; }
+.nb-transfer-row__preview:disabled { opacity: 1; }
+.nb-transfer-row__preview .nb-file-thumb { width: 42px; height: 42px; }
+.nb-transfer-row__details {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+
+.nb-transfer-row .nb-meta-inline { gap: 5px; }
+.nb-transfer-row .nb-meta-inline .vui-tag { margin-right: 3px; }
+
+.nb-transfer-row:is(:hover, :has(:focus-visible)) {
+  background: var(--nb-row-hover);
+}
+
+.nb-transfer-row .nb-list-row__actions {
+  position: absolute;
+  inset: -2px -6px -2px auto;
+  flex-wrap: nowrap;
+  gap: 0;
+  padding-left: 18px;
+  background: linear-gradient(to right, transparent, var(--nb-row-hover) 18px);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 110ms ease;
+}
+
+.nb-transfer-row:is(:hover, :has(:focus-visible)) .nb-list-row__actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.nb-transfer-row .nb-list-row__actions .vui-button {
+  padding-inline: 8px;
+  font-size: 12px;
+  border-radius: 5px;
+}
+
+.nb-transfer-row .nb-list-row__actions .vui-button:hover:not(:disabled) {
+  background: var(--app-surface);
 }
 
 .nb-load-more { display: flex; justify-content: center; padding-top: 4px; }
@@ -1400,8 +1493,10 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   transition: background-color 120ms ease;
 }
 
-.nb-drawer-thumb {
+.nb-file-thumb {
   position: relative;
+  display: inline-grid;
+  place-items: center;
   flex: none;
   width: 38px;
   height: 38px;
@@ -1410,7 +1505,7 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   background: transparent;
 }
 
-.nb-drawer-thumb::after {
+.nb-file-thumb:has(img)::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -1419,14 +1514,16 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   pointer-events: none;
 }
 
-.nb-drawer-thumb img {
+.nb-file-thumb img {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
 }
 
-.nb-drawer-thumb__play {
+.nb-file-thumb__play {
   position: absolute;
   left: 50%;
   top: 50%;
@@ -1435,17 +1532,6 @@ body:has(.wishbox-windowbar) .vui-drawer__overlay:has(.nb-below-titlebar) {
   fill: rgba(255, 255, 255, 0.92);
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.72));
   pointer-events: none;
-}
-
-/* 无缩略图的普通文件与缩略图列左对齐，不加任何底框背景 */
-.nb-drawer-glyph-slot {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 38px;
-  height: 38px;
-  background: transparent;
 }
 
 .nb-drawer-file:hover { background: var(--app-hover); }

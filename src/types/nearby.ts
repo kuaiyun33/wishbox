@@ -74,6 +74,14 @@ export interface NearbyTransfer {
   error: string | null;
 }
 
+/** 群聊网页预览的后端原始字段 */
+export interface NearbyLinkPreview {
+  title: string;
+  description: string;
+  /** 已验证的封面图片数据地址 */
+  image: string | null;
+}
+
 export interface NearbyThumbnail {
   kind: "image" | "video" | "pdf" | "audio" | "document";
   data: string;

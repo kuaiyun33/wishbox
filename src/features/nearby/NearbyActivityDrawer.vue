@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import { ArrowDownLeft, ArrowUpRight, ChevronRight, Pause, Play } from "@lucide/vue";
-import { invoke } from "@tauri-apps/api/core";
-import { onBeforeUnmount, ref, watch } from "vue";
 import { VuiButton, VuiDrawer, VuiDrawerBody, VuiDrawerHeader, VuiProgress, VuiTag } from "vueui";
-import type { NearbyMessage, NearbyThumbnail, NearbyTransfer } from "../../types/nearby";
+import type { NearbyMessage, NearbyTransfer } from "../../types/nearby";
 import { fileToneClass, fileTypeIcon, formatBytes, statusLabels, transferProgress, transferStatusColor } from "./format";
+import NearbyFileThumb from "./NearbyFileThumb.vue";
 
 const props = defineProps<{
   open: boolean;
@@ -24,96 +23,9 @@ const emit = defineEmits<{
   openFile: [message: NearbyMessage];
 }>();
 
-const thumbnails = ref<Record<string, NearbyThumbnail>>({});
-const requested = new Set<string>();
-const rowElements = new Map<string, Element>();
-const pendingMeta = new Map<string, { id: string; name: string }>();
-let observer: IntersectionObserver | null = null;
-let disposed = false;
-
-function thumbKey(message: NearbyMessage): string {
-  return `${message.id}:${message.name ?? ""}`;
-}
-
 function isLocalComplete(message: NearbyMessage): boolean {
   return props.byTransferId.get(message.id)?.status === "complete";
 }
-
-function loadThumbnail(key: string, id: string, name: string) {
-  if (requested.has(key)) return;
-  requested.add(key);
-  void invoke<NearbyThumbnail | null>("nearby_thumbnail", { id, name })
-    .then((result) => {
-      if (disposed || !result || result.width <= 0 || result.height <= 0) return;
-      thumbnails.value = { ...thumbnails.value, [key]: result };
-    })
-    .catch(() => {
-      requested.delete(key);
-    });
-}
-
-function ensureObserver(): IntersectionObserver {
-  if (observer) return observer;
-  observer = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      const key = (entry.target as HTMLElement).dataset.thumbKey;
-      observer?.unobserve(entry.target);
-      if (!key) continue;
-      const meta = pendingMeta.get(key);
-      if (meta) loadThumbnail(key, meta.id, meta.name);
-    }
-  }, { rootMargin: "120px" });
-  return observer;
-}
-
-function bindFileRow(message: NearbyMessage, el: unknown) {
-  const key = thumbKey(message);
-  const previous = rowElements.get(key);
-  const element = el instanceof Element ? el : null;
-  if (previous && previous !== element) {
-    observer?.unobserve(previous);
-    rowElements.delete(key);
-  }
-  if (!element) {
-    pendingMeta.delete(key);
-    return;
-  }
-  (element as HTMLElement).dataset.thumbKey = key;
-  rowElements.set(key, element);
-  pendingMeta.set(key, { id: message.id, name: message.name ?? "" });
-  if (props.open && isLocalComplete(message) && !requested.has(key)) {
-    ensureObserver().observe(element);
-  }
-}
-
-watch(
-  [() => props.open, () => props.latestFiles, () => props.byTransferId],
-  ([open, files]) => {
-    if (!open) {
-      observer?.disconnect();
-      return;
-    }
-    const io = ensureObserver();
-    for (const message of files) {
-      if (!isLocalComplete(message)) continue;
-      const key = thumbKey(message);
-      if (requested.has(key)) continue;
-      pendingMeta.set(key, { id: message.id, name: message.name ?? "" });
-      const element = rowElements.get(key);
-      if (element) io.observe(element);
-    }
-  },
-  { flush: "post", immediate: true },
-);
-
-onBeforeUnmount(() => {
-  disposed = true;
-  observer?.disconnect();
-  observer = null;
-  rowElements.clear();
-  pendingMeta.clear();
-});
 
 function close() {
   emit("update:open", false);
@@ -223,33 +135,12 @@ function close() {
             <button
               v-for="message in latestFiles"
               :key="message.id"
-              :ref="(el) => bindFileRow(message, el)"
               type="button"
               class="nb-drawer-file"
               :title="isLocalComplete(message) ? '预览或打开附件' : '定位到消息'"
               @click="emit('openFile', message)"
             >
-              <span v-if="thumbnails[thumbKey(message)]" class="nb-drawer-thumb">
-                <img
-                  :src="`data:image/png;base64,${thumbnails[thumbKey(message)].data}`"
-                  :alt="message.name ?? '附件预览'"
-                  loading="lazy"
-                />
-                <Play
-                  v-if="thumbnails[thumbKey(message)].kind === 'video'"
-                  :size="14"
-                  class="nb-drawer-thumb__play"
-                  aria-hidden="true"
-                />
-              </span>
-              <span v-else class="nb-drawer-glyph-slot" aria-hidden="true">
-                <component
-                  :is="fileTypeIcon(message.name)"
-                  :size="19"
-                  class="nb-file-glyph"
-                  :class="fileToneClass(message.name)"
-                />
-              </span>
+              <NearbyFileThumb :file="message" :available="open && isLocalComplete(message)" />
               <span class="nb-copy-col">
                 <strong :title="message.name ?? '附件'">{{ message.name || "附件" }}</strong>
                 <small>{{ message.senderName }} · {{ formatBytes(message.size) }} · {{ messageFileLabel(message) }}</small>

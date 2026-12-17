@@ -675,6 +675,64 @@ where
     panic!("等待条件超时");
 }
 
+#[test]
+fn save_only_persists_valid_rows_without_starting_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("auto-login.sqlite3");
+    let key = [0x28; 32];
+    let store = LoginSecretsStore::open(&path, key).unwrap();
+    let host = Arc::new(MockHost::new());
+    let browser = Arc::new(FnBrowser {
+        handler: Arc::new(|_| panic!("只保存信息不应启动登录窗口")),
+    });
+    let manager = AutoLoginManager::new(Arc::new(Mutex::new(store)), host.clone(), browser);
+
+    assert!(manager.save_batch("# 空批次\n").is_err());
+    assert!(manager.save_batch("invalid").is_err());
+    assert!(manager.saved_list().unwrap().is_empty());
+
+    let text = format!("# 注释\n{FIRST}\n\ninvalid----private-value\n{SECOND}\n{FIRST}");
+    let result = manager.save_batch(&text).unwrap();
+    assert_eq!((result.saved, result.queued), (2, 0));
+    assert_eq!(result.duplicates.len(), 1);
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(result.errors[0].index, 3);
+    assert!(!serde_json::to_string(&result).unwrap().contains("private-value"));
+    let rows = manager.saved_list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| !r.enabled && r.last_login_at.is_none()));
+    let mut expired = sample_profile_view("demo.user@example.com");
+    expired.usage.last_token_refresh_status = Some("relogin_required".to_string());
+    assert_eq!(manager.scan_profiles(&[expired]), 0);
+    assert!(manager.state().jobs.is_empty());
+    assert!(host.saved_emails.lock().unwrap().is_empty());
+    drop(manager);
+
+    let bytes = std::fs::read(&path).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(!raw.contains("DemoPass-123") && !raw.contains("JBSWY3DPEHPK3PXP"));
+    let reopened = LoginSecretsStore::open(&path, key).unwrap();
+    assert_eq!(reopened.get("demo.user@example.com").unwrap(), FIRST);
+    assert_eq!(reopened.get("demo.two@example.com").unwrap(), SECOND);
+}
+
+#[test]
+fn save_only_updates_credentials_without_changing_reauth_policy() {
+    let store = LoginSecretsStore::open_in_memory([0x29; 32]).unwrap();
+    store.upsert(FIRST, 1_000).unwrap();
+    store.upsert(SECOND, 1_000).unwrap();
+    store.set_enabled("demo.two@example.com", false).unwrap();
+    let updated = cred("DEMO.TWO@example.com", Some("https://mail.example/new"));
+    let batch = parse_batch(&format!("{FIRST}\n{updated}")).unwrap();
+    store.save_batch(&batch.items, 2_000).unwrap();
+    let rows = store.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.created_at == 1_000 && r.updated_at == 2_000));
+    assert!(rows.iter().any(|r| r.email == "demo.user@example.com" && r.enabled));
+    assert!(rows.iter().any(|r| r.email == "demo.two@example.com" && !r.enabled && r.has_pickup_url));
+    assert_eq!(store.get("demo.two@example.com").unwrap(), updated);
+}
+
 #[tokio::test]
 async fn manager_runs_batch_with_configured_concurrency() {
     let secrets = Arc::new(Mutex::new(
@@ -715,6 +773,7 @@ async fn manager_runs_batch_with_configured_concurrency() {
     .join("\n");
     let res = manager.start_batch(&batch, true, Some(true)).unwrap();
     assert_eq!(res.queued, 4);
+    assert_eq!(res.saved, 4);
 
     wait_until(|| {
         let st = manager.state();

@@ -190,6 +190,7 @@ async fn save_tokens_to_wishbox(
     };
 
     let _ = app.emit("accounts-updated", ());
+    let _ = app.emit("codex-service://updated", ());
 
     // 尝试立即探测一次额度以刷新 5h / 周剩余比例；探测失败不阻断账号保存成功
     let mut hourly_remaining = None;
@@ -242,6 +243,7 @@ async fn save_tokens_to_wishbox(
     }
 
     let _ = app.emit("accounts-updated", ());
+    let _ = app.emit("codex-service://updated", ());
 
     Ok(AutoLoginAccountSummary {
         profile_id,

@@ -33,6 +33,21 @@ pub(crate) struct FailureCooldownOptions {
 }
 
 #[derive(Debug, Clone, Default)]
+struct ModelSoftHealthEntry {
+    consecutive_failures: u32,
+    backoff_level: u8,
+    last_failure_at: Option<i64>,
+    last_failure_status: Option<u16>,
+    last_failure_category: Option<String>,
+    last_failure_message: Option<String>,
+    cooldown_until_ms: Option<i64>,
+    cooldown_recorded_at_ms: Option<i64>,
+    overload_strikes: u8,
+    last_overload_at: Option<i64>,
+    overload_demote_until_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct RuntimeHealthEntry {
     active_connections: u32,
     last_dispatch_order: u64,
@@ -47,6 +62,18 @@ struct RuntimeHealthEntry {
     cooldown_until_ms: Option<i64>,
     cooldown_recorded_at_ms: Option<i64>,
     cooldown_kind: Option<CooldownKind>,
+    /// 当前活跃冷却是否源自上游过载 / 5xx / 瞬时限流等非账号故障，供动态收敛冷却上限使用。
+    cooldown_is_transient: bool,
+    /// 最近上游过载/瞬时限流的连续命中次数（独立于 UI 冷却倒计时，用于调度降权；成功一次或手动恢复即清零）。
+    overload_strikes: u8,
+    /// 最近一次触发上游过载/瞬时限流的时间戳（用于按时间窗口衰减 `overload_strikes`）。
+    last_overload_at: Option<i64>,
+    /// 过载优先级降权截止时间（参考上游 `retry-after` 300~360s 并随连续过载递增至最高 10 分钟）。
+    /// 期间不阻断账号可用性，但只要池中存在未降权的健康账号便优先走健康账号，防止受限高额度号堵死重试队列。
+    overload_demote_until_ms: Option<i64>,
+    /// 按模型维度的瞬时软冷却与过载降权（对齐 cockpit-tools `NativeCooldownScope::Model`，
+    /// 使单模型容量过载不牵连同一账号对其他模型的可用性）。
+    model_soft: HashMap<String, ModelSoftHealthEntry>,
 }
 
 const BACKOFF_DECAY_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -56,14 +83,181 @@ const MIN_CONFIRMED_QUOTA_HINT_MS: i64 = 10_000;
 const AUTH_FAILURE_COOLDOWN_MS: i64 = 60_000;
 const TRANSIENT_STREAK_FLOOR_MS: i64 = 15_000;
 const DEFAULT_TRANSIENT_RATE_LIMIT_MS: i64 = 1_000;
-const MAX_TRANSIENT_RATE_LIMIT_MS: i64 = 10 * 60 * 1000;
+const OVERLOAD_DEMOTE_DELAYS_MS: [i64; 4] = [90_000, 180_000, 360_000, 600_000];
+const MIN_OVERLOAD_DEMOTE_MS: i64 = 60_000;
+const MAX_OVERLOAD_DEMOTE_MS: i64 = 600_000;
+const OVERLOAD_STRIKE_DECAY_MS: i64 = 15 * 60 * 1000;
+pub(crate) const OVERLOAD_HYDRATE_WINDOW_MS: i64 = 30 * 60 * 1000;
 
-/// 清空条目的活跃冷却与对外失败字段。`reset_backoff` 为 true 时同步清零退避阶梯。
-fn clear_entry_failure_state(entry: &mut RuntimeHealthEntry, reset_backoff: bool) {
+fn normalize_model_scope(model: Option<&str>) -> Option<String> {
+    model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| m.to_ascii_lowercase())
+}
+
+fn clear_entry_overload_state(entry: &mut RuntimeHealthEntry) {
+    entry.overload_strikes = 0;
+    entry.last_overload_at = None;
+    entry.overload_demote_until_ms = None;
+    for model_entry in entry.model_soft.values_mut() {
+        model_entry.overload_strikes = 0;
+        model_entry.last_overload_at = None;
+        model_entry.overload_demote_until_ms = None;
+    }
+}
+
+fn compute_effective_strikes(
+    strikes: u8,
+    last_overload_at: Option<i64>,
+    demote_until_ms: Option<i64>,
+    now: i64,
+) -> u8 {
+    if strikes == 0 {
+        return 0;
+    }
+    if demote_until_ms.is_some_and(|u| u > now) {
+        return strikes;
+    }
+    let Some(last) = last_overload_at else {
+        return 0;
+    };
+    let elapsed = now.saturating_sub(last).max(0);
+    let decayed = (elapsed / OVERLOAD_STRIKE_DECAY_MS).min(i64::from(u8::MAX)) as u8;
+    strikes.saturating_sub(decayed)
+}
+
+fn effective_overload_strikes_for(
+    entry: &RuntimeHealthEntry,
+    model_scope: Option<&str>,
+    now: i64,
+) -> u8 {
+    let account_strikes = compute_effective_strikes(
+        entry.overload_strikes,
+        entry.last_overload_at,
+        entry.overload_demote_until_ms,
+        now,
+    );
+    let model_strikes = model_scope
+        .and_then(|m| entry.model_soft.get(m))
+        .map_or(0, |m| {
+            compute_effective_strikes(
+                m.overload_strikes,
+                m.last_overload_at,
+                m.overload_demote_until_ms,
+                now,
+            )
+        });
+    account_strikes.max(model_strikes)
+}
+
+fn overload_demote_until_for(
+    entry: &RuntimeHealthEntry,
+    model_scope: Option<&str>,
+    now: i64,
+) -> Option<i64> {
+    let acc = entry.overload_demote_until_ms.filter(|u| *u > now);
+    let mdl = model_scope
+        .and_then(|m| entry.model_soft.get(m))
+        .and_then(|m| m.overload_demote_until_ms)
+        .filter(|u| *u > now);
+    match (acc, mdl) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// 计算账号在指定模型上的过载降权梯队：
+/// - `0`: 正常健康账号（无近期过载记录）
+/// - `1`: 过载缓冲窗已到期、待自然衰减或兜底探活（近期有过载但尚未成功恢复）
+/// - `2`: 处于活跃过载降权窗口内（对齐上游 `retry-after` 300~360s 等软限流恢复期）
+fn overload_demotion_tier_for(
+    entry: Option<&RuntimeHealthEntry>,
+    model_scope: Option<&str>,
+    now: i64,
+) -> u8 {
+    let Some(entry) = entry else {
+        return 0;
+    };
+    if overload_demote_until_for(entry, model_scope, now).is_some() {
+        2
+    } else if effective_overload_strikes_for(entry, model_scope, now) > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn record_overload_demotion_fields(
+    strikes: &mut u8,
+    last_overload_at: &mut Option<i64>,
+    demote_until_ms: &mut Option<i64>,
+    retry_after_ms: Option<i64>,
+    now: i64,
+) {
+    let prev_effective = compute_effective_strikes(*strikes, *last_overload_at, *demote_until_ms, now);
+    let next_strikes = prev_effective.saturating_add(1).min(10);
+    let idx = usize::from(next_strikes.saturating_sub(1).min(3));
+    let mut demote_ms = OVERLOAD_DEMOTE_DELAYS_MS[idx];
+    if let Some(hint) = retry_after_ms.filter(|ms| *ms > 0) {
+        demote_ms = demote_ms.max(hint.clamp(MIN_OVERLOAD_DEMOTE_MS, MAX_OVERLOAD_DEMOTE_MS));
+    }
+    demote_ms = demote_ms.clamp(MIN_OVERLOAD_DEMOTE_MS, MAX_OVERLOAD_DEMOTE_MS);
+    let candidate_until = now.saturating_add(demote_ms);
+    *strikes = next_strikes;
+    *last_overload_at = Some(now);
+    *demote_until_ms = Some(
+        demote_until_ms
+            .filter(|u| *u > now)
+            .map_or(candidate_until, |cur| cur.max(candidate_until)),
+    );
+}
+
+fn record_overload_demotion(entry: &mut RuntimeHealthEntry, retry_after_ms: Option<i64>, now: i64) {
+    record_overload_demotion_fields(
+        &mut entry.overload_strikes,
+        &mut entry.last_overload_at,
+        &mut entry.overload_demote_until_ms,
+        retry_after_ms,
+        now,
+    );
+}
+
+fn clear_model_soft_failure_state(
+    model_entry: &mut ModelSoftHealthEntry,
+    reset_backoff: bool,
+    clear_overload: bool,
+) {
+    model_entry.consecutive_failures = 0;
+    model_entry.cooldown_until_ms = None;
+    model_entry.cooldown_recorded_at_ms = None;
+    model_entry.last_failure_status = None;
+    model_entry.last_failure_category = None;
+    model_entry.last_failure_message = None;
+    if reset_backoff {
+        model_entry.backoff_level = 0;
+    }
+    if clear_overload {
+        model_entry.overload_strikes = 0;
+        model_entry.last_overload_at = None;
+        model_entry.overload_demote_until_ms = None;
+    }
+}
+
+/// 清空条目的活跃冷却与对外失败字段。`reset_backoff` 为 true 时同步清零退避阶梯；
+/// `clear_overload` 为 true 时同步清零过载降权记录（仅用于成功恢复、手动恢复或禁用冷却，自然冷却到期不误清）。
+fn clear_entry_failure_state(
+    entry: &mut RuntimeHealthEntry,
+    reset_backoff: bool,
+    clear_overload: bool,
+) {
     entry.consecutive_failures = 0;
     entry.cooldown_until_ms = None;
     entry.cooldown_recorded_at_ms = None;
     entry.cooldown_kind = None;
+    entry.cooldown_is_transient = false;
     entry.last_failure_status = None;
     entry.last_failure_category = None;
     entry.last_failure_message = None;
@@ -71,15 +265,36 @@ fn clear_entry_failure_state(entry: &mut RuntimeHealthEntry, reset_backoff: bool
         entry.backoff_level = 0;
         entry.non_quota_failures = 0;
     }
+    if clear_overload {
+        clear_entry_overload_state(entry);
+    }
+    for model_entry in entry.model_soft.values_mut() {
+        clear_model_soft_failure_state(model_entry, reset_backoff, clear_overload);
+    }
+    if reset_backoff && clear_overload {
+        entry.model_soft.clear();
+    }
 }
 
-/// 当冷却窗口自然到期时自动清理过期冷却与残留失败标记，避免界面和状态统计永久滞留。
+/// 当冷却窗口自然到期时自动清理过期冷却与残留失败标记，避免界面和状态统计永久滞留；
+/// 同时独立按过载缓冲窗与衰减周期清理已过期的过载降权，避免短冷却结束就把高频过载号重新顶回队列最前。
 fn prune_expired_entry(entry: &mut RuntimeHealthEntry, now: i64) {
     if entry.cooldown_until_ms.is_some_and(|until| until <= now) {
         let reset_backoff = entry
             .last_failure_at
             .is_none_or(|at| now.saturating_sub(at) >= BACKOFF_DECAY_WINDOW_MS);
-        clear_entry_failure_state(entry, reset_backoff);
+        entry.consecutive_failures = 0;
+        entry.cooldown_until_ms = None;
+        entry.cooldown_recorded_at_ms = None;
+        entry.cooldown_kind = None;
+        entry.cooldown_is_transient = false;
+        entry.last_failure_status = None;
+        entry.last_failure_category = None;
+        entry.last_failure_message = None;
+        if reset_backoff {
+            entry.backoff_level = 0;
+            entry.non_quota_failures = 0;
+        }
     } else if entry.cooldown_until_ms.is_none()
         && entry
             .last_failure_at
@@ -88,17 +303,73 @@ fn prune_expired_entry(entry: &mut RuntimeHealthEntry, now: i64) {
         entry.backoff_level = 0;
         entry.non_quota_failures = 0;
     }
+    if entry.overload_demote_until_ms.is_some_and(|until| until <= now) {
+        entry.overload_demote_until_ms = None;
+    }
+    if entry.overload_strikes > 0
+        && compute_effective_strikes(
+            entry.overload_strikes,
+            entry.last_overload_at,
+            entry.overload_demote_until_ms,
+            now,
+        ) == 0
+    {
+        entry.overload_strikes = 0;
+        entry.last_overload_at = None;
+        entry.overload_demote_until_ms = None;
+    }
+
+    entry.model_soft.retain(|_, model_entry| {
+        if model_entry.cooldown_until_ms.is_some_and(|until| until <= now) {
+            let reset_backoff = model_entry
+                .last_failure_at
+                .is_none_or(|at| now.saturating_sub(at) >= BACKOFF_DECAY_WINDOW_MS);
+            clear_model_soft_failure_state(model_entry, reset_backoff, false);
+        } else if model_entry.cooldown_until_ms.is_none()
+            && model_entry
+                .last_failure_at
+                .is_some_and(|at| now.saturating_sub(at) >= BACKOFF_DECAY_WINDOW_MS)
+        {
+            model_entry.backoff_level = 0;
+        }
+        if model_entry
+            .overload_demote_until_ms
+            .is_some_and(|until| until <= now)
+        {
+            model_entry.overload_demote_until_ms = None;
+        }
+        if model_entry.overload_strikes > 0
+            && compute_effective_strikes(
+                model_entry.overload_strikes,
+                model_entry.last_overload_at,
+                model_entry.overload_demote_until_ms,
+                now,
+            ) == 0
+        {
+            model_entry.overload_strikes = 0;
+            model_entry.last_overload_at = None;
+            model_entry.overload_demote_until_ms = None;
+        }
+        model_entry.cooldown_until_ms.is_some()
+            || model_entry.backoff_level > 0
+            || model_entry.overload_strikes > 0
+            || model_entry.overload_demote_until_ms.is_some()
+    });
 }
 
-/// 批量清理过期冷却并返回最新健康快照。
-fn snapshot_health_pruned(now: i64) -> HashMap<String, RuntimeHealthEntry> {
+/// 按账号列表清理过期冷却并返回对应健康快照（仅操作目标范围，避免无关条目被跨时间戳误清理）。
+fn snapshot_health_pruned_for(ids: &[String], now: i64) -> HashMap<String, RuntimeHealthEntry> {
     let Ok(mut map) = health_map().lock() else {
         return HashMap::new();
     };
-    for entry in map.values_mut() {
-        prune_expired_entry(entry, now);
+    let mut snapshot = HashMap::with_capacity(ids.len());
+    for id in ids {
+        if let Some(entry) = map.get_mut(id) {
+            prune_expired_entry(entry, now);
+            snapshot.insert(id.clone(), entry.clone());
+        }
     }
-    map.clone()
+    snapshot
 }
 
 #[derive(Debug, Clone)]
@@ -107,9 +378,18 @@ struct AffinityEntry {
     expires_at_ms: i64,
 }
 
+#[derive(Debug, Clone)]
+struct TurnStateOwnerEntry {
+    account_id: String,
+    expires_at_ms: i64,
+    /// 为 `false` 表示该粘性令牌关联的原账号已过载/限流/鉴权失败或已切号，
+    /// 保留 `account_id` 仅用于跨号剥离检测，不再把会话强行拉回原异常账号。
+    routable: bool,
+}
+
 static HEALTH_STATE: OnceLock<Mutex<HashMap<String, RuntimeHealthEntry>>> = OnceLock::new();
 static AFFINITY_STATE: OnceLock<Mutex<HashMap<String, AffinityEntry>>> = OnceLock::new();
-static TURN_STATE_OWNERS: OnceLock<Mutex<HashMap<String, AffinityEntry>>> = OnceLock::new();
+static TURN_STATE_OWNERS: OnceLock<Mutex<HashMap<String, TurnStateOwnerEntry>>> = OnceLock::new();
 static IMAGE_INFLIGHT: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
 static DISPATCH_LOCK: Mutex<()> = Mutex::new(());
 static DISPATCH_ORDER: AtomicU64 = AtomicU64::new(0);
@@ -125,7 +405,7 @@ fn affinity_map() -> &'static Mutex<HashMap<String, AffinityEntry>> {
     AFFINITY_STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn turn_state_owner_map() -> &'static Mutex<HashMap<String, AffinityEntry>> {
+fn turn_state_owner_map() -> &'static Mutex<HashMap<String, TurnStateOwnerEntry>> {
     TURN_STATE_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -177,26 +457,115 @@ pub(crate) fn acquire_connection(account_id: &str, is_image: bool) -> Connection
     }
 }
 
+#[cfg(test)]
 pub(crate) fn mark_account_success(account_id: &str) {
+    mark_account_model_success(account_id, None);
+}
+
+/// 记录账号（及可选模型）请求成功：清零该模型的软冷却与过载降权，同时释放账号级瞬时软冷却。
+pub(crate) fn mark_account_model_success(account_id: &str, model: Option<&str>) {
     let now = now_ms();
+    let model_scope = normalize_model_scope(model);
     if let Ok(mut map) = health_map().lock() {
         let entry = map.entry(account_id.to_string()).or_default();
         entry.last_success_at = Some(now);
-        clear_entry_failure_state(entry, true);
+        if let Some(scope) = model_scope {
+            entry.model_soft.remove(&scope);
+            entry.non_quota_failures = 0;
+            entry.overload_strikes = 0;
+            entry.last_overload_at = None;
+            entry.overload_demote_until_ms = None;
+            if entry.cooldown_kind != Some(CooldownKind::ConfirmedQuota) {
+                entry.consecutive_failures = 0;
+                entry.backoff_level = 0;
+                entry.cooldown_until_ms = None;
+                entry.cooldown_recorded_at_ms = None;
+                entry.cooldown_kind = None;
+                entry.cooldown_is_transient = false;
+                entry.last_failure_status = None;
+                entry.last_failure_category = None;
+                entry.last_failure_message = None;
+            }
+        } else {
+            clear_entry_failure_state(entry, true, true);
+        }
     }
+}
+
+/// 启动预热单条历史事件（按时间顺序回放，仅恢复 `last_success_at` 与过载降权梯队，不写入 UI 冷却）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RecentHealthEvent {
+    Success(i64),
+    Overload { timestamp: i64, retry_after_ms: Option<i64> },
+}
+
+/// 从近期请求日志按时间顺序预热内存健康状态（不覆盖当前进程已记录的更新事件，不产生任何 UI 冷却）。
+pub(crate) fn hydrate_recent_health_events_at(
+    events: &[(String, RecentHealthEvent)],
+    now: i64,
+) -> usize {
+    let Ok(mut map) = health_map().lock() else {
+        return 0;
+    };
+    let mut touched: HashSet<String> = HashSet::new();
+    for (account_id, event) in events {
+        let id = account_id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let entry = map.entry(id.to_string()).or_default();
+        // 避免回放覆盖本进程启动后已经实时产生的新状态
+        let event_ts = match *event {
+            RecentHealthEvent::Success(ts) => ts,
+            RecentHealthEvent::Overload { timestamp, .. } => timestamp,
+        };
+        let newest_live = entry
+            .last_success_at
+            .into_iter()
+            .chain(entry.last_failure_at)
+            .chain(entry.last_overload_at)
+            .max();
+        if newest_live.is_some_and(|live| live > event_ts) {
+            continue;
+        }
+        match *event {
+            RecentHealthEvent::Success(ts) => {
+                entry.last_success_at = Some(entry.last_success_at.map_or(ts, |cur| cur.max(ts)));
+                clear_entry_overload_state(entry);
+            }
+            RecentHealthEvent::Overload {
+                timestamp,
+                retry_after_ms,
+            } => {
+                record_overload_demotion(entry, retry_after_ms, timestamp);
+            }
+        }
+        touched.insert(id.to_string());
+    }
+    for id in &touched {
+        if let Some(entry) = map.get_mut(id) {
+            prune_expired_entry(entry, now);
+        }
+    }
+    touched.len()
 }
 
 /// 按 cockpit-tools 冷却策略记录上游失败：
 /// - 共享网络抖动、连接/超时、流中断、客户端取消及请求级 4xx（400/普通 404/409/413/422）不冷却账号；
 /// - 仅真实上游状态码（401/402/403/408/429/5xx）或本地凭据解密损坏写入冷却；
 /// - 确认额度耗尽（429 + `confirmed_quota`）记为硬冷却，不受 `disable_cooling` 绕过；
+/// - 上游过载 / 5xx / 瞬时限流属于非账号故障，严格按 `[3s, 8s, 15s, 30s]` 阶梯受 `transient_cooldown_ms` 约束
+///   （不直接套用上游 300s+ `retry-after`），且传了 `model` 时仅冷却当前模型，不牵连同账号其他模型；
 /// - 其余故障记为短时软冷却，池中无健康账号时允许 `soft_fallback` 自动兜底恢复。
-pub(crate) fn mark_account_failure_at(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mark_account_model_failure_at(
     account_id: &str,
+    model: Option<&str>,
     http_status: Option<u16>,
     category: &str,
     message: &str,
     disable_cooling: bool,
+    transient_cooldown_ms: u64,
     options: FailureCooldownOptions,
     now: i64,
 ) -> bool {
@@ -217,6 +586,11 @@ pub(crate) fn mark_account_failure_at(
         return false;
     }
 
+    let is_transient_upstream = matches!(http_status, Some(408 | 500..=599));
+    let is_transient_rate_limit = http_status == Some(429) && options.transient_rate_limit;
+    let transient_cap_ms = transient_cooldown_ms.min(MAX_TRANSIENT_COOLDOWN_MS) as i64;
+    let model_scope = normalize_model_scope(model);
+
     let Ok(mut map) = health_map().lock() else {
         return false;
     };
@@ -227,13 +601,93 @@ pub(crate) fn mark_account_failure_at(
         && entry.cooldown_until_ms.is_some_and(|until| until > now);
     // 已确认额度耗尽的硬冷却不能被非 429 的软错误覆盖或缩短。
     if active_confirmed_quota && !is_confirmed_quota {
-        if !matches!(http_status, Some(408 | 500..=599)) {
+        if !is_transient_upstream {
             entry.non_quota_failures = 0;
         }
         return false;
     }
 
-    let is_transient_upstream = matches!(http_status, Some(408 | 500..=599));
+    // 按模型维度的瞬时上游过载 / 5xx / 瞬时限流（对齐 cockpit-tools `NativeCooldownScope::Model`）
+    if (is_transient_upstream || is_transient_rate_limit)
+        && let Some(scope) = model_scope
+    {
+        if is_transient_upstream {
+            entry.non_quota_failures = entry.non_quota_failures.saturating_add(1);
+        } else {
+            entry.non_quota_failures = 0;
+        }
+        let m_entry = entry.model_soft.entry(scope).or_default();
+        record_overload_demotion_fields(
+            &mut m_entry.overload_strikes,
+            &mut m_entry.last_overload_at,
+            &mut m_entry.overload_demote_until_ms,
+            options.retry_after_ms,
+            now,
+        );
+        if transient_cap_ms <= 0 {
+            return false;
+        }
+        let delay = if is_transient_rate_limit {
+            let min_delay = DEFAULT_TRANSIENT_RATE_LIMIT_MS.min(transient_cap_ms);
+            options
+                .retry_after_ms
+                .filter(|ms| *ms > 0)
+                .unwrap_or(min_delay)
+                .clamp(min_delay, transient_cap_ms)
+        } else {
+            // 对齐 cockpit-tools：503/5xx 严格按 [3s, 8s, 15s, 30s] 阶梯退避，不直接套用上游 300s+ retry-after
+            let prev_was_transient = matches!(m_entry.last_failure_status, Some(408 | 500..=599));
+            let level = if prev_was_transient {
+                m_entry.backoff_level
+            } else {
+                0
+            };
+            let d = TRANSIENT_UPSTREAM_DELAYS_MS[usize::from(level.min(3))];
+            m_entry.backoff_level = level.saturating_add(1).min(3);
+            d.min(transient_cap_ms)
+        };
+        let candidate = now.saturating_add(delay);
+        let prev_until = m_entry
+            .cooldown_until_ms
+            .filter(|u| *u > now)
+            .map(|cur| cur.min(now.saturating_add(transient_cap_ms)));
+        let merged = prev_until.map_or(candidate, |cur| cur.max(candidate));
+        m_entry.consecutive_failures = m_entry.consecutive_failures.saturating_add(1);
+        m_entry.last_failure_at = Some(now);
+        m_entry.last_failure_status = http_status;
+        m_entry.last_failure_category = Some(category.to_string());
+        m_entry.last_failure_message = Some(message.chars().take(240).collect());
+        m_entry.cooldown_recorded_at_ms = Some(now);
+        m_entry.cooldown_until_ms = Some(merged);
+
+        // 连续 >= 3 次 5xx 才施加账号级 15s（受上限约束）UpstreamFailure 保护，对齐 cockpit-tools
+        if is_transient_upstream && entry.non_quota_failures >= 3 {
+            let floor_delay = TRANSIENT_STREAK_FLOOR_MS.min(transient_cap_ms);
+            let acc_until = now.saturating_add(floor_delay);
+            let prev_acc = entry.cooldown_until_ms.filter(|u| *u > now);
+            entry.cooldown_kind = Some(CooldownKind::Soft);
+            entry.cooldown_is_transient = true;
+            entry.cooldown_recorded_at_ms = Some(now);
+            entry.cooldown_until_ms = Some(prev_acc.map_or(acc_until, |cur| cur.max(acc_until)));
+            entry.last_failure_at = Some(now);
+            entry.last_failure_status = http_status;
+            entry.last_failure_category = Some(category.to_string());
+            entry.last_failure_message = Some(message.chars().take(240).collect());
+        }
+        return true;
+    }
+
+    // 上游服务端过载/瞬时限流（账号级调用）：
+    // 即使冷却上限设为 0（不显示冷却、不阻断兜底），仍记录过载降权梯队以优先把新请求路由给健康账号。
+    if (is_transient_upstream || is_transient_rate_limit) && transient_cap_ms <= 0 {
+        record_overload_demotion(entry, options.retry_after_ms, now);
+        return false;
+    }
+
+    if is_transient_upstream || is_transient_rate_limit {
+        record_overload_demotion(entry, options.retry_after_ms, now);
+    }
+
     if is_transient_upstream {
         entry.non_quota_failures = entry.non_quota_failures.saturating_add(1);
     } else {
@@ -253,7 +707,7 @@ pub(crate) fn mark_account_failure_at(
         0
     };
 
-    let (kind, next_until) = if is_confirmed_quota {
+    let (kind, cooldown_is_transient, next_until) = if is_confirmed_quota {
         let candidate = if let Some(hint) = hint_ms {
             now.saturating_add(hint.max(MIN_CONFIRMED_QUOTA_HINT_MS))
         } else if let Some(current) = prev_until.filter(|_| active_confirmed_quota) {
@@ -266,14 +720,20 @@ pub(crate) fn mark_account_failure_at(
             now.saturating_add(delay)
         };
         let merged = prev_until.map_or(candidate, |cur| cur.max(candidate));
-        (CooldownKind::ConfirmedQuota, merged)
-    } else if http_status == Some(429) && options.transient_rate_limit {
+        (CooldownKind::ConfirmedQuota, false, merged)
+    } else if is_transient_rate_limit {
+        let min_delay = DEFAULT_TRANSIENT_RATE_LIMIT_MS.min(transient_cap_ms);
         let delay = hint_ms
-            .unwrap_or(DEFAULT_TRANSIENT_RATE_LIMIT_MS)
-            .clamp(DEFAULT_TRANSIENT_RATE_LIMIT_MS, MAX_TRANSIENT_RATE_LIMIT_MS);
+            .unwrap_or(min_delay)
+            .clamp(min_delay, transient_cap_ms);
         let candidate = now.saturating_add(delay);
-        let merged = prev_until.map_or(candidate, |cur| cur.max(candidate));
-        (CooldownKind::Soft, merged)
+        let effective_prev = if entry.cooldown_is_transient {
+            prev_until.map(|cur| cur.min(now.saturating_add(transient_cap_ms)))
+        } else {
+            prev_until
+        };
+        let merged = effective_prev.map_or(candidate, |cur| cur.max(candidate));
+        (CooldownKind::Soft, true, merged)
     } else if http_status == Some(429) {
         let candidate = if let Some(hint) = hint_ms {
             now.saturating_add(hint.clamp(DEFAULT_TRANSIENT_RATE_LIMIT_MS, MAX_QUOTA_BACKOFF_MS))
@@ -285,25 +745,29 @@ pub(crate) fn mark_account_failure_at(
             now.saturating_add(delay)
         };
         let merged = prev_until.map_or(candidate, |cur| cur.max(candidate));
-        (CooldownKind::Soft, merged)
+        (CooldownKind::Soft, false, merged)
     } else if matches!(http_status, Some(401 | 402 | 403)) || is_local_credential_error {
         backoff_level = 0;
-        (CooldownKind::Soft, now.saturating_add(AUTH_FAILURE_COOLDOWN_MS))
+        (CooldownKind::Soft, false, now.saturating_add(AUTH_FAILURE_COOLDOWN_MS))
     } else {
-        // 408 / 500..=599 瞬时上游故障：默认 3s -> 8s -> 15s -> 30s，连续 3 次非配额失败保底 15s；
-        // 若上游显式给出 retry-after（如 SSE server_is_overloaded 携带 323s~360s），按该提示延长软冷却，避免双号乒乓。
+        // 408 / 500..=599 瞬时上游故障（含 server_is_overloaded）：
+        // 严格对齐 cockpit-tools `[3s, 8s, 15s, 30s]` 阶梯，受用户自定义上限 `transient_cap_ms` 约束，
+        // 不再被上游 300s+ `retry-after` 在首次过载时一击打满上限。
         let idx = usize::from(backoff_level.min(3));
         let mut delay = TRANSIENT_UPSTREAM_DELAYS_MS[idx];
         backoff_level = backoff_level.saturating_add(1).min(3);
         if entry.non_quota_failures >= 3 {
             delay = delay.max(TRANSIENT_STREAK_FLOOR_MS);
         }
-        if let Some(hint) = hint_ms {
-            delay = delay.max(hint.min(MAX_TRANSIENT_RATE_LIMIT_MS));
-        }
+        delay = delay.min(transient_cap_ms);
         let candidate = now.saturating_add(delay);
-        let merged = prev_until.map_or(candidate, |cur| cur.max(candidate));
-        (CooldownKind::Soft, merged)
+        let effective_prev = if entry.cooldown_is_transient {
+            prev_until.map(|cur| cur.min(now.saturating_add(transient_cap_ms)))
+        } else {
+            prev_until
+        };
+        let merged = effective_prev.map_or(candidate, |cur| cur.max(candidate));
+        (CooldownKind::Soft, true, merged)
     };
     entry.backoff_level = backoff_level;
 
@@ -313,56 +777,174 @@ pub(crate) fn mark_account_failure_at(
     entry.last_failure_category = Some(category.to_string());
     entry.last_failure_message = Some(message.chars().take(240).collect());
     entry.cooldown_kind = Some(kind);
+    entry.cooldown_is_transient = cooldown_is_transient;
     entry.cooldown_recorded_at_ms = Some(now);
     entry.cooldown_until_ms = Some(next_until);
     true
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mark_account_failure_at(
+    account_id: &str,
+    http_status: Option<u16>,
+    category: &str,
+    message: &str,
+    disable_cooling: bool,
+    transient_cooldown_ms: u64,
+    options: FailureCooldownOptions,
+    now: i64,
+) -> bool {
+    mark_account_model_failure_at(
+        account_id,
+        None,
+        http_status,
+        category,
+        message,
+        disable_cooling,
+        transient_cooldown_ms,
+        options,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mark_account_model_failure(
+    account_id: &str,
+    model: Option<&str>,
+    http_status: Option<u16>,
+    category: &str,
+    message: &str,
+    disable_cooling: bool,
+    transient_cooldown_ms: u64,
+    options: FailureCooldownOptions,
+) -> bool {
+    mark_account_model_failure_at(
+        account_id,
+        model,
+        http_status,
+        category,
+        message,
+        disable_cooling,
+        transient_cooldown_ms,
+        options,
+        now_ms(),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn mark_account_failure(
     account_id: &str,
     http_status: Option<u16>,
     category: &str,
     message: &str,
     disable_cooling: bool,
+    transient_cooldown_ms: u64,
     options: FailureCooldownOptions,
 ) -> bool {
-    mark_account_failure_at(
+    mark_account_model_failure_at(
         account_id,
+        None,
         http_status,
         category,
         message,
         disable_cooling,
+        transient_cooldown_ms,
         options,
         now_ms(),
     )
 }
 
-/// 清除全部或指定账号的内存冷却与失败残留（含 `last_failure_status`）。
+/// 清除全部或指定账号的内存冷却、过载降权与失败残留（含 `last_failure_status`）。
 pub(crate) fn recover_accounts(account_ids: &[String]) {
     if let Ok(mut map) = health_map().lock() {
         if account_ids.is_empty() {
             for entry in map.values_mut() {
-                clear_entry_failure_state(entry, true);
+                clear_entry_failure_state(entry, true, true);
             }
         } else {
             for id in account_ids {
                 if let Some(entry) = map.get_mut(id) {
-                    clear_entry_failure_state(entry, true);
+                    clear_entry_failure_state(entry, true, true);
                 }
             }
         }
     }
 }
 
-/// 开启 `disable_cooling` 时立即释放所有非确认额度耗尽的软冷却（对齐 cockpit-tools `set_cooling_disabled`）。
+/// 开启 `disable_cooling` 时立即释放所有非确认额度耗尽的软冷却与过载降权（对齐 cockpit-tools `set_cooling_disabled`）。
 pub(crate) fn clear_soft_cooldowns_on_disable_cooling() {
     if let Ok(mut map) = health_map().lock() {
         for entry in map.values_mut() {
             if entry.cooldown_kind != Some(CooldownKind::ConfirmedQuota) {
-                clear_entry_failure_state(entry, true);
+                clear_entry_failure_state(entry, true, true);
             }
         }
     }
+}
+
+/// 调整上游过载/瞬时故障冷却上限后，立即收敛或释放已处于该类软冷却中的账号。
+/// 不影响确认额度耗尽（`ConfirmedQuota`）与 401/402/403 鉴权冷却；同时保留内部过载降权，避免刚释放的受限号再次堵塞重试队列。
+pub(crate) fn clamp_active_transient_cooldowns_at(transient_cooldown_ms: u64, now: i64) -> usize {
+    let cap_ms = transient_cooldown_ms.min(MAX_TRANSIENT_COOLDOWN_MS) as i64;
+    let Ok(mut map) = health_map().lock() else {
+        return 0;
+    };
+    let mut updated = 0usize;
+    for entry in map.values_mut() {
+        let mut entry_changed = false;
+        if entry.cooldown_kind == Some(CooldownKind::Soft)
+            && entry.cooldown_is_transient
+            && let Some(until) = entry.cooldown_until_ms
+            && until > now
+        {
+            if cap_ms <= 0 {
+                entry.consecutive_failures = 0;
+                entry.cooldown_until_ms = None;
+                entry.cooldown_recorded_at_ms = None;
+                entry.cooldown_kind = None;
+                entry.cooldown_is_transient = false;
+                entry.last_failure_status = None;
+                entry.last_failure_category = None;
+                entry.last_failure_message = None;
+                entry.backoff_level = 0;
+                entry.non_quota_failures = 0;
+                entry_changed = true;
+            } else {
+                let max_until = now.saturating_add(cap_ms);
+                if until > max_until {
+                    entry.cooldown_until_ms = Some(max_until);
+                    entry_changed = true;
+                }
+            }
+        }
+        for model_entry in entry.model_soft.values_mut() {
+            let Some(until) = model_entry.cooldown_until_ms else {
+                continue;
+            };
+            if until <= now {
+                continue;
+            }
+            if cap_ms <= 0 {
+                clear_model_soft_failure_state(model_entry, true, false);
+                entry_changed = true;
+            } else {
+                let max_until = now.saturating_add(cap_ms);
+                if until > max_until {
+                    model_entry.cooldown_until_ms = Some(max_until);
+                    entry_changed = true;
+                }
+            }
+        }
+        if entry_changed {
+            updated += 1;
+        }
+    }
+    updated
+}
+
+pub(crate) fn clamp_active_transient_cooldowns(transient_cooldown_ms: u64) -> usize {
+    clamp_active_transient_cooldowns_at(transient_cooldown_ms, now_ms())
 }
 
 /// Token 刷新或重新授权成功后，立即清除该账号的鉴权/凭据软冷却（不误清确认额度硬冷却）。
@@ -379,7 +961,7 @@ pub(crate) fn clear_auth_cooldown(account_id: &str) -> bool {
     let is_auth = matches!(entry.last_failure_status, Some(401 | 402 | 403))
         || entry.last_failure_category.as_deref() == Some("credential_error");
     if is_auth {
-        clear_entry_failure_state(entry, true);
+        clear_entry_failure_state(entry, true, false);
         return true;
     }
     false
@@ -412,7 +994,7 @@ pub(crate) fn clear_cooldown_after_quota_refresh(
     let is_auth = matches!(entry.last_failure_status, Some(401 | 402 | 403))
         || entry.last_failure_category.as_deref() == Some("credential_error");
     if (is_quota && included_usable) || is_auth {
-        clear_entry_failure_state(entry, true);
+        clear_entry_failure_state(entry, true, false);
         return true;
     }
     false
@@ -502,16 +1084,23 @@ pub(crate) fn record_turn_state_owner(turn_state: &str, account_id: &str) {
         }
         map.insert(
             digest,
-            AffinityEntry {
+            TurnStateOwnerEntry {
                 account_id: account_id.to_string(),
                 expires_at_ms: now.saturating_add(TURN_STATE_OWNER_TTL_MS),
+                routable: true,
             },
         );
     }
 }
 
-/// 查询 `x-codex-turn-state` 令牌对应的上游账号 ID。
+/// 查询 `x-codex-turn-state` 令牌对应的上游账号 ID（含已降级不可路由的历史归属，供测试与跨号剥离检测使用）。
+#[cfg(test)]
 pub(crate) fn lookup_turn_state_owner(turn_state: &str) -> Option<String> {
+    lookup_turn_state_owner_status(turn_state).map(|(account_id, _)| account_id)
+}
+
+/// 查询 `x-codex-turn-state` 令牌归属与是否仍允许参与粘性路由：`(account_id, routable)`。
+pub(crate) fn lookup_turn_state_owner_status(turn_state: &str) -> Option<(String, bool)> {
     let token = turn_state.trim();
     if token.is_empty() {
         return None;
@@ -520,12 +1109,58 @@ pub(crate) fn lookup_turn_state_owner(turn_state: &str) -> Option<String> {
     let digest = turn_state_digest(token);
     let mut map = turn_state_owner_map().lock().ok()?;
     match map.get(&digest) {
-        Some(entry) if entry.expires_at_ms > now => Some(entry.account_id.clone()),
+        Some(entry) if entry.expires_at_ms > now => Some((entry.account_id.clone(), entry.routable)),
         Some(_) => {
             map.remove(&digest);
             None
         }
         None => None,
+    }
+}
+
+/// 当原账号触发过载/限流/额度耗尽/鉴权失败时，将入站 `x-codex-turn-state` 标记为不可路由（保留归属用于剥离），
+/// 防止原异常账号冷却到期后借旧令牌把已切到健康账号的会话强行拉回过载节点。
+pub(crate) fn demote_turn_state_owners_for_account(tokens: &[String], failed_account_id: &str) {
+    if tokens.is_empty() || failed_account_id.trim().is_empty() {
+        return;
+    }
+    let Ok(mut map) = turn_state_owner_map().lock() else {
+        return;
+    };
+    for raw in tokens {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let digest = turn_state_digest(token);
+        if let Some(entry) = map.get_mut(&digest)
+            && entry.account_id == failed_account_id
+        {
+            entry.routable = false;
+        }
+    }
+}
+
+/// 当请求在 `active_account_id` 上成功建立响应后，将仍归属其他旧账号的入站 `x-codex-turn-state` 降级为不可路由，
+/// 确保客户端在同轮次后续子请求继续携带旧令牌时不会反向跳回旧账号。
+pub(crate) fn demote_turn_state_owners_other_than(tokens: &[String], active_account_id: &str) {
+    if tokens.is_empty() || active_account_id.trim().is_empty() {
+        return;
+    }
+    let Ok(mut map) = turn_state_owner_map().lock() else {
+        return;
+    };
+    for raw in tokens {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let digest = turn_state_digest(token);
+        if let Some(entry) = map.get_mut(&digest)
+            && entry.account_id != active_account_id
+        {
+            entry.routable = false;
+        }
     }
 }
 
@@ -1017,15 +1652,35 @@ fn evaluate_account_eligibility(
     }
 
     // 软冷却：瞬时上游 408/5xx、瞬时 429、401/402/403（池中有健康号时跳过，无健康号时由 soft_fallback 放行）
+    // 指定 `upstream_model` 时仅检查账号级软冷却与该模型专属软冷却，使单模型过载绝不阻断其他模型。
     if !collection.disable_cooling
-        && let Some(until_ms) = health
-            .and_then(|h| h.cooldown_until_ms)
-            .filter(|until| *until > now)
+        && let Some(h) = health
     {
-        return AccountEligibility::SoftCooling {
-            reason: "cooling",
-            until_ms,
+        let account_soft = h.cooldown_until_ms.filter(|until| *until > now);
+        let model_soft = match normalize_model_scope(upstream_model) {
+            Some(scope) => h
+                .model_soft
+                .get(&scope)
+                .and_then(|m| m.cooldown_until_ms)
+                .filter(|until| *until > now),
+            None => h
+                .model_soft
+                .values()
+                .filter_map(|m| m.cooldown_until_ms.filter(|until| *until > now))
+                .max(),
         };
+        let active_soft = match (account_soft, model_soft) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(until_ms) = active_soft {
+            return AccountEligibility::SoftCooling {
+                reason: "cooling",
+                until_ms,
+            };
+        }
     }
 
     AccountEligibility::Ready
@@ -1044,7 +1699,7 @@ pub(crate) fn build_account_health_list_at(
     profiles: &[AccountProfile],
     now: i64,
 ) -> Vec<AccountHealthState> {
-    let health_snapshot = snapshot_health_pruned(now);
+    let health_snapshot = snapshot_health_pruned_for(&collection.account_ids, now);
     let profile_map: HashMap<&str, &AccountProfile> =
         profiles.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut seen_ids: HashSet<&str> = HashSet::new();
@@ -1066,13 +1721,30 @@ pub(crate) fn build_account_health_list_at(
                 entry,
                 now,
             );
-            let memory_cooldown_until = entry
+            let account_memory_cooldown_until = entry
                 .filter(|e| {
                     !collection.disable_cooling
                         || e.cooldown_kind == Some(CooldownKind::ConfirmedQuota)
                 })
                 .and_then(|e| e.cooldown_until_ms)
                 .filter(|u| *u > now);
+            let active_model_soft = entry
+                .filter(|_| !collection.disable_cooling)
+                .and_then(|e| {
+                    e.model_soft
+                        .values()
+                        .filter(|m| m.cooldown_until_ms.is_some_and(|u| u > now))
+                        .max_by_key(|m| m.cooldown_until_ms.unwrap_or(0))
+                });
+            let memory_cooldown_until = match (
+                account_memory_cooldown_until,
+                active_model_soft.and_then(|m| m.cooldown_until_ms),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             let cooldown_until = match (memory_cooldown_until, eligibility.retry_until_ms()) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (Some(a), None) => Some(a),
@@ -1084,6 +1756,8 @@ pub(crate) fn build_account_health_list_at(
                 .map(|until| (until - now).max(0) as u64)
                 .unwrap_or(0);
             let show_failure_meta = memory_cooldown_until.is_some();
+            let prefer_model_meta =
+                account_memory_cooldown_until.is_none() && active_model_soft.is_some();
             let scheduler_reason = match eligibility.reason() {
                 Some(reason @ ("disabled" | "paused" | "free_restricted" | "subscription_expired")) => {
                     Some(reason)
@@ -1118,20 +1792,46 @@ pub(crate) fn build_account_health_list_at(
                 paused,
                 active_connections: entry.map(|e| e.active_connections).unwrap_or(0),
                 consecutive_failures: if show_failure_meta {
-                    entry.map(|e| e.consecutive_failures).unwrap_or(0)
+                    if prefer_model_meta {
+                        active_model_soft.map(|m| m.consecutive_failures).unwrap_or(0)
+                    } else {
+                        entry.map(|e| e.consecutive_failures).unwrap_or(0)
+                    }
                 } else {
                     0
                 },
                 last_success_at: entry.and_then(|e| e.last_success_at),
-                last_failure_at: entry.and_then(|e| e.last_failure_at),
+                last_failure_at: entry
+                    .and_then(|e| e.last_failure_at)
+                    .into_iter()
+                    .chain(active_model_soft.and_then(|m| m.last_failure_at))
+                    .max(),
                 last_failure_status: show_failure_meta
-                    .then(|| entry.and_then(|e| e.last_failure_status))
+                    .then(|| {
+                        if prefer_model_meta {
+                            active_model_soft.and_then(|m| m.last_failure_status)
+                        } else {
+                            entry.and_then(|e| e.last_failure_status)
+                        }
+                    })
                     .flatten(),
                 last_failure_category: show_failure_meta
-                    .then(|| entry.and_then(|e| e.last_failure_category.clone()))
+                    .then(|| {
+                        if prefer_model_meta {
+                            active_model_soft.and_then(|m| m.last_failure_category.clone())
+                        } else {
+                            entry.and_then(|e| e.last_failure_category.clone())
+                        }
+                    })
                     .flatten(),
                 last_failure_message: show_failure_meta
-                    .then(|| entry.and_then(|e| e.last_failure_message.clone()))
+                    .then(|| {
+                        if prefer_model_meta {
+                            active_model_soft.and_then(|m| m.last_failure_message.clone())
+                        } else {
+                            entry.and_then(|e| e.last_failure_message.clone())
+                        }
+                    })
                     .flatten(),
                 cooldown_until,
                 cooldown_remaining_ms,
@@ -1294,7 +1994,7 @@ pub(crate) fn closest_hard_cooldown_wait_ms(
 ) -> Option<u64> {
     let now = now_ms();
     let scoped_ids = scoped_account_ids_for_key(collection, api_key);
-    let health_snapshot = snapshot_health_pruned(now);
+    let health_snapshot = snapshot_health_pruned_for(scoped_ids, now);
     let profile_map: HashMap<&str, &AccountProfile> =
         profiles.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut closest: Option<u64> = None;
@@ -1401,7 +2101,7 @@ pub(crate) fn select_upstream_account_at(
         return Err("API 账号池为空，请先在「账号池」或账号卡片中加入至少一个账号".to_string());
     }
 
-    let health_snapshot = snapshot_health_pruned(now);
+    let health_snapshot = snapshot_health_pruned_for(scoped_ids, now);
     let profile_map: HashMap<&str, &AccountProfile> =
         profiles.iter().map(|p| (p.id.as_str(), p)).collect();
 
@@ -1465,6 +2165,24 @@ pub(crate) fn select_upstream_account_at(
         return Err(hint);
     }
 
+    // 0. 按当前模型做过载降权梯队过滤（单账号固定模式除外）：
+    // 只要池中存在更健康的梯队（Tier 0 无近期过载 > Tier 1 缓冲已到期 > Tier 2 处于上游 retry-after 降权期），
+    // 优先只在最健康梯队内做亲和与策略调度，且不同模型互不牵连。
+    let model_scope = normalize_model_scope(Some(upstream_model));
+    let model_scope_ref = model_scope.as_deref();
+    let strategy = collection.routing_strategy;
+    if strategy != RoutingStrategy::SingleAccount {
+        let min_demote_tier = eligible
+            .iter()
+            .map(|(p, _)| overload_demotion_tier_for(health_snapshot.get(&p.id), model_scope_ref, now))
+            .min()
+            .unwrap_or(0);
+        eligible.retain(|(p, _)| {
+            overload_demotion_tier_for(health_snapshot.get(&p.id), model_scope_ref, now)
+                == min_demote_tier
+        });
+    }
+
     // 1. 非生图请求优先命中 x-codex-turn-state 签发账号，再回退会话亲和绑定（最大化 KV 缓存命中）
     if !is_image {
         if let Some(owner_id) = preferred_turn_state_account_id
@@ -1514,7 +2232,7 @@ pub(crate) fn select_upstream_account_at(
     };
 
     // 4. 策略只在通过共同准入的账号中排序或抽样。
-    let strategy = collection.routing_strategy;
+    let is_failover = !attempted.is_empty();
     let selected = match strategy {
         RoutingStrategy::Random => eligible.choose(&mut rand::thread_rng()),
         RoutingStrategy::SingleAccount => eligible
@@ -1538,9 +2256,23 @@ pub(crate) fn select_upstream_account_at(
             let health = health_snapshot.get(&p.id);
             let quota =
                 RoutingQuota::new(*windows, collection.account_quota_floors.get(&p.id), now);
+            let strikes =
+                health.map_or(0, |h| effective_overload_strikes_for(h, model_scope_ref, now));
+            let demote_until = health
+                .and_then(|h| overload_demote_until_for(h, model_scope_ref, now))
+                .unwrap_or(0);
+            // 故障转移时优先挑近期已验证成功且在当前模型上无过载的健康账号，避免继续逐个撞进受限高额度号队列。
+            let unproven_on_failover = is_failover
+                && !health.is_some_and(|h| {
+                    h.last_success_at.is_some()
+                        && overload_demotion_tier_for(Some(h), model_scope_ref, now) == 0
+                });
             (
                 !primary,
                 !preferred,
+                strikes,
+                demote_until,
+                unproven_on_failover,
                 health.map_or(0, |h| h.active_connections),
                 Reverse(quota.balance_band()),
                 health.map_or(0, |h| h.consecutive_failures),
@@ -1554,6 +2286,12 @@ pub(crate) fn select_upstream_account_at(
         | RoutingStrategy::PlanLowFirst
         | RoutingStrategy::ExpirySoonFirst
         | RoutingStrategy::FiveHourResetSoonFirst => eligible.iter().min_by_key(|(p, windows)| {
+            let health = health_snapshot.get(&p.id);
+            let strikes =
+                health.map_or(0, |h| effective_overload_strikes_for(h, model_scope_ref, now));
+            let demote_until = health
+                .and_then(|h| overload_demote_until_for(h, model_scope_ref, now))
+                .unwrap_or(0);
             let quota =
                 RoutingQuota::new(*windows, collection.account_quota_floors.get(&p.id), now);
             let (primary, missing_five_hour) = match strategy {
@@ -1577,10 +2315,15 @@ pub(crate) fn select_upstream_account_at(
                     }
                 })
                 .unwrap_or(i64::MAX);
-            let last_dispatch = health_snapshot
-                .get(&p.id)
-                .map_or(0, |h| h.last_dispatch_order);
-            (primary, missing_five_hour, headroom, last_dispatch)
+            let last_dispatch = health.map_or(0, |h| h.last_dispatch_order);
+            (
+                strikes,
+                demote_until,
+                primary,
+                missing_five_hour,
+                headroom,
+                last_dispatch,
+            )
         }),
     };
     selected

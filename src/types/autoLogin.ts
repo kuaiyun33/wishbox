@@ -78,10 +78,9 @@ export interface SavedLoginRow {
   lastScreenshotPath?: string | null;
 }
 
-/** 批量解析失败行 */
+/** 批量解析失败行，后端原始字段仅包含行号和错误原因 */
 export interface BatchParseError {
   index: number;
-  line: string;
   error: string;
 }
 
@@ -91,8 +90,10 @@ export interface BatchDuplicate {
   email: string;
 }
 
-/** 批量提交结果统计 */
+/** 批量提交结果统计，后端原始字段 */
 export interface AutoLoginBatchResult {
+  /** 本次加密新增或更新的账号数 */
+  saved: number;
   queued: number;
   errors: BatchParseError[];
   duplicates: BatchDuplicate[];

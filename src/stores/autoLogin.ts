@@ -4,6 +4,7 @@ import { acceptHMRUpdate, defineStore } from "pinia";
 import { ref, shallowRef } from "vue";
 import type {
   AutoLoginBatchResult,
+  AutoLoginJob,
   AutoLoginSettings,
   AutoLoginSettingsPatch,
   AutoLoginState,
@@ -38,10 +39,35 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
   let stateUnlisten: UnlistenFn | null = null;
   let pendingUnlisten: UnlistenFn | null = null;
   let pendingCallback: ((request: PendingEmailRequest) => void) | null = null;
+  let finishedCallback: ((job: AutoLoginJob) => void) | null = null;
   let listenersStarted = false;
   let listenGeneration = 0;
   let lastSuccessCount = 0;
   let lastFailedCount = 0;
+  const knownJobStatuses = new Map<string, AutoLoginJob["status"]>();
+
+  function syncJobStatuses(jobs: readonly AutoLoginJob[], notifyTransitions: boolean): void {
+    const activeIds = new Set<string>();
+    for (const job of jobs) {
+      activeIds.add(job.id);
+      const prev = knownJobStatuses.get(job.id);
+      if (
+        notifyTransitions &&
+        prev &&
+        prev !== "success" &&
+        prev !== "failed" &&
+        (job.status === "success" || job.status === "failed")
+      ) {
+        finishedCallback?.(job);
+      }
+      knownJobStatuses.set(job.id, job.status);
+    }
+    for (const id of knownJobStatuses.keys()) {
+      if (!activeIds.has(id)) {
+        knownJobStatuses.delete(id);
+      }
+    }
+  }
 
   async function reload(silent = false): Promise<void> {
     if (!silent) loading.value = true;
@@ -53,6 +79,7 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
       ]);
       state.value = nextState;
       saved.value = nextSaved;
+      syncJobStatuses(nextState.jobs, false);
       lastSuccessCount = nextState.jobs.filter((job) => job.status === "success").length;
       lastFailedCount = nextState.jobs.filter((job) => job.status === "failed").length;
       loaded.value = true;
@@ -66,6 +93,18 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
 
   async function reloadSaved(): Promise<void> {
     saved.value = await invoke<SavedLoginRow[]>("accounts_auto_login_saved_list");
+  }
+
+  /**
+   * 批量加密保存并刷新本机密钥串列表
+   *
+   * @param text 多行密钥账号串
+   * @returns 保存数量、重复项和解析错误
+   */
+  async function saveBatch(text: string): Promise<AutoLoginBatchResult> {
+    const result = await invoke<AutoLoginBatchResult>("accounts_auto_login_save_batch", { text });
+    await reloadSaved();
+    return result;
   }
 
   async function startBatch(
@@ -88,12 +127,14 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
       joinApiPool: joinApiPool ?? null,
     });
     state.value = next;
+    syncJobStatuses(next.jobs, false);
     return next;
   }
 
   async function reauth(email: string): Promise<AutoLoginState> {
     const next = await invoke<AutoLoginState>("accounts_auto_login_reauth", { email });
     state.value = next;
+    syncJobStatuses(next.jobs, false);
     return next;
   }
 
@@ -155,10 +196,14 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
   /** 启动全局事件监听，实时同步后端登录进度与验证码补录提示 */
   async function ensureListening(
     onPending?: (request: PendingEmailRequest) => void,
+    onJobFinished?: (job: AutoLoginJob) => void,
   ): Promise<void> {
     // 即使监听已启动，后续传入的新回调也必须更新，避免子页面先无参调用吞掉全局回调
     if (onPending) {
       pendingCallback = onPending;
+    }
+    if (onJobFinished) {
+      finishedCallback = onJobFinished;
     }
     if (listenersStarted) return;
     listenersStarted = true;
@@ -168,6 +213,7 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
         const next = event.payload;
         state.value = next;
         loaded.value = true;
+        syncJobStatuses(next.jobs, true);
         const successCount = next.jobs.filter((job) => job.status === "success").length;
         const failedCount = next.jobs.filter((job) => job.status === "failed").length;
         if (successCount !== lastSuccessCount || failedCount !== lastFailedCount) {
@@ -208,6 +254,7 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
     stateUnlisten = null;
     pendingUnlisten = null;
     pendingCallback = null;
+    finishedCallback = null;
     listenersStarted = false;
   }
 
@@ -219,6 +266,7 @@ export const useAutoLoginStore = defineStore("autoLogin", () => {
     error,
     reload,
     reloadSaved,
+    saveBatch,
     startBatch,
     startSaved,
     reauth,

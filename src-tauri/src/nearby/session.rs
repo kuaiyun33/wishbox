@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::{
     discovery,
+    preview_store::PreviewStore,
     store::{MISSING_TOKEN_ERROR, Store, display},
     wire::{Api, Events, Invitation, PAGE, Page, PairResult, Profile, Sync},
 };
@@ -39,6 +40,8 @@ struct Pending {
 pub struct Nearby {
     connection: Arc<Mutex<Option<Session>>>,
     pending: Arc<Mutex<Option<Pending>>>,
+    /// 公开网页预览在同一本机应用内跨会话复用。
+    pub(super) previews: PreviewStore,
     pub running: Arc<std::sync::Mutex<HashMap<Uuid, Arc<AtomicBool>>>>,
 }
 

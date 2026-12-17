@@ -88,12 +88,23 @@ export default defineComponent({
         void nearby.start();
         window.addEventListener("focus", handleWindowFocus);
         void doubaoMedia.ensureAlertListening();
-        void autoLogin.ensureListening((request) => {
-          notify.warning(`自动登录需要邮箱验证码：${request.email}`);
-          if (router.currentRoute.value.path !== autoLoginPath) {
-            void router.push(autoLoginPath);
-          }
-        });
+        void autoLogin.ensureListening(
+          (request) => {
+            notify.warning(`自动登录需要邮箱验证码：${request.email}`);
+            if (router.currentRoute.value.path !== autoLoginPath) {
+              void router.push(autoLoginPath);
+            }
+          },
+          (job) => {
+            if (router.currentRoute.value.path === autoLoginPath) return;
+            if (job.status === "success") {
+              notify.success(`${job.email} 重新登录成功，账号凭据已更新`);
+            } else if (job.status === "failed" && job.errorCode !== "cancelled") {
+              notify.error(`${job.email} 重新登录失败：${job.error || job.message}`);
+            }
+          },
+        );
+        void autoLogin.reload(true).catch(() => {});
       });
       onBeforeUnmount(() => {
         window.removeEventListener("focus", handleWindowFocus);

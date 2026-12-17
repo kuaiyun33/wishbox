@@ -3,6 +3,8 @@
 pub mod commands;
 mod discovery;
 mod files;
+mod link_preview;
+mod preview_store;
 pub mod session;
 mod store;
 mod thumbnail;

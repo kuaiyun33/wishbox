@@ -646,9 +646,13 @@ pub(crate) struct UpdateRoutingInput {
     pub(crate) routing_strategy: RoutingStrategy,
     pub(crate) session_affinity: bool,
     pub(crate) session_affinity_ttl_ms: u64,
+    #[serde(default)]
+    pub(crate) session_identity_mapping: Option<bool>,
     pub(crate) max_retry_credentials: u32,
     pub(crate) max_retry_interval_ms: u64,
     pub(crate) disable_cooling: bool,
+    #[serde(default = "default_transient_cooldown_ms")]
+    pub(crate) transient_cooldown_ms: u64,
     pub(crate) restrict_free_accounts: bool,
     pub(crate) immediate_sse_response: bool,
     pub(crate) max_concurrent_image_requests: u32,
@@ -669,9 +673,13 @@ pub(crate) async fn codex_service_update_routing(
             col.routing_strategy = input.routing_strategy;
             col.session_affinity = input.session_affinity;
             col.session_affinity_ttl_ms = input.session_affinity_ttl_ms;
+            if let Some(enabled) = input.session_identity_mapping {
+                col.session_identity_mapping = enabled;
+            }
             col.max_retry_credentials = input.max_retry_credentials;
             col.max_retry_interval_ms = input.max_retry_interval_ms;
             col.disable_cooling = input.disable_cooling;
+            col.transient_cooldown_ms = input.transient_cooldown_ms;
             col.restrict_free_accounts = input.restrict_free_accounts;
             col.immediate_sse_response = input.immediate_sse_response;
             col.max_concurrent_image_requests = input.max_concurrent_image_requests;
@@ -684,6 +692,8 @@ pub(crate) async fn codex_service_update_routing(
         })?;
         if input.disable_cooling {
             routing::clear_soft_cooldowns_on_disable_cooling();
+        } else {
+            routing::clamp_active_transient_cooldowns(input.transient_cooldown_ms);
         }
         let _ = app.emit("codex-service://updated", ());
         build_state(&app)

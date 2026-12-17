@@ -171,10 +171,10 @@ async function handleOpenDir(target: "accounts" | "usage"): Promise<void> {
               :max="80"
               style="width: 160px"
             />
+            <template #extra>
+              剩余额度低于或等于该阈值时，进度条将以警示色高亮，并可通过工具栏「低配额预警」快速筛出。
+            </template>
           </FormItem>
-          <p class="ag-muted-xs">
-            剩余额度低于或等于该阈值时，进度条将以警示色高亮，并可通过工具栏「低配额预警」快速筛出。
-          </p>
         </div>
 
         <!-- 数据目录与快捷维护 -->

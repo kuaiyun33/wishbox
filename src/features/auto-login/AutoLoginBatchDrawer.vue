@@ -13,13 +13,16 @@ import { useAutoLoginStore } from "../../stores/autoLogin";
 
 const props = defineProps<{ defaultJoinApiPool: boolean }>();
 const visible = defineModel<boolean>("visible", { required: true });
-const emit = defineEmits<{ started: [] }>();
+const emit = defineEmits<{ started: []; saved: [] }>();
 
 const autoLogin = useAutoLoginStore();
 const batchText = ref("");
 const saveCredentials = ref(true);
 const joinApiPool = ref(props.defaultJoinApiPool);
-const busy = ref(false);
+/** 当前提交的操作，登录与保存共用互斥状态 */
+const submitting = ref<"login" | "save" | null>(null);
+/** 是否正在提交 */
+const busy = computed(() => submitting.value !== null);
 const error = ref("");
 const notice = ref("");
 
@@ -39,21 +42,22 @@ const linePreviewCount = computed(() =>
     .filter((line) => line.length > 0 && !line.startsWith("#")).length,
 );
 
-async function handleSubmit(): Promise<void> {
-  const value = batchText.value.trim();
-  if (!value) {
-    error.value = "请粘贴至少一行密钥账号串";
-    return;
-  }
-  busy.value = true;
+async function handleSubmit(action: "login" | "save"): Promise<void> {
+  if (busy.value || !linePreviewCount.value) return;
+  submitting.value = action;
   error.value = "";
   notice.value = "";
   try {
-    const result = await autoLogin.startBatch(value, saveCredentials.value, joinApiPool.value);
-    const parts = [`已加入 ${result.queued} 个账号`];
+    const saveOnly = action === "save";
+    const result = saveOnly
+      ? await autoLogin.saveBatch(batchText.value)
+      : await autoLogin.startBatch(batchText.value, saveCredentials.value, joinApiPool.value);
+    const parts = [saveOnly ? `已加密保存 ${result.saved} 个账号` : `已加入 ${result.queued} 个账号`];
     if (result.duplicates.length) parts.push(`跳过重复 ${result.duplicates.length} 个`);
     if (result.errors.length) parts.push(`无法识别 ${result.errors.length} 行`);
     const summary = parts.join("，");
+    if (saveOnly) emit("saved");
+    else if (result.queued || !result.errors.length) emit("started");
     if (result.errors.length) {
       notice.value = summary;
       error.value = result.errors
@@ -61,18 +65,16 @@ async function handleSubmit(): Promise<void> {
         .map((item) => `第 ${item.index + 1} 行：${item.error}`)
         .join("；");
       Message.warning(summary);
-      if (result.queued > 0) emit("started");
     } else {
       batchText.value = "";
       Message.success(summary);
-      emit("started");
       visible.value = false;
     }
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
     Message.error(error.value);
   } finally {
-    busy.value = false;
+    submitting.value = null;
   }
 }
 </script>
@@ -83,6 +85,8 @@ async function handleSubmit(): Promise<void> {
     title="批量自动登录"
     :width="'min(640px, 100vw)'"
     :mask-closable="false"
+    :closable="!busy"
+    :esc-to-close="!busy"
     unmount-on-close
   >
     <div class="al-drawer-body">
@@ -100,12 +104,11 @@ async function handleSubmit(): Promise<void> {
           <Textarea
             v-model:value="batchText"
             class="al-batch-input"
-            style="width: 100%"
             :rows="7"
             placeholder="user1@example.com----password----JBSWY3DPEHPK3PXP----https://mail.example/show/token/user1@example.com&#10;user2@example.com----password----KRSXG5CTMVRXEZLU"
             aria-label="批量密钥账号串输入框"
             :disabled="busy"
-            @update:value="error = ''"
+            @update:value="error = ''; notice = ''"
           />
         </FormItem>
       </Form>
@@ -113,10 +116,10 @@ async function handleSubmit(): Promise<void> {
       <div class="al-toggle-stack">
         <label class="al-toggle-row">
           <div>
-            <strong>加密保存到本机</strong>
-            <small>使用本机 AES-256-GCM 加密写入随心百宝数据库，供自动重授权与一键重登使用</small>
+            <strong>批量登录时加密保存到本机</strong>
+            <small>「只保存信息」始终使用 AES-256-GCM 加密保存，同一邮箱会更新，新账号默认仅手动登录</small>
           </div>
-          <Switch v-model:checked="saveCredentials" aria-label="加密保存到本机" :disabled="busy" />
+          <Switch v-model:checked="saveCredentials" aria-label="批量登录时加密保存到本机" :disabled="busy" />
         </label>
         <label class="al-toggle-row">
           <div>
@@ -135,15 +138,26 @@ async function handleSubmit(): Promise<void> {
     <template #footer>
       <Button
         type="primary"
-        :loading="busy"
-        :disabled="busy || !batchText.trim()"
+        :loading="submitting === 'login'"
+        :disabled="busy || !linePreviewCount"
         data-testid="auto-login-start-btn"
-        @click="handleSubmit"
+        @click="handleSubmit('login')"
       >
         开始批量登录
       </Button>
       <Button :disabled="busy || !batchText" @click="batchText = ''; error = ''; notice = ''">清空</Button>
       <Button :disabled="busy" @click="visible = false">取消</Button>
+      <Button
+        class="al-batch-save"
+        variant="soft"
+        tone="brand"
+        :loading="submitting === 'save'"
+        :disabled="busy || !linePreviewCount"
+        data-testid="auto-login-save-only-btn"
+        @click="handleSubmit('save')"
+      >
+        只保存信息
+      </Button>
     </template>
   </Drawer>
 </template>

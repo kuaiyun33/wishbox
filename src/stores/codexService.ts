@@ -279,9 +279,11 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     routingStrategy: RoutingStrategy;
     sessionAffinity: boolean;
     sessionAffinityTtlMs: number;
+    sessionIdentityMapping?: boolean;
     maxRetryCredentials: number;
     maxRetryIntervalMs: number;
     disableCooling: boolean;
+    transientCooldownMs: number;
     restrictFreeAccounts: boolean;
     immediateSseResponse: boolean;
     maxConcurrentImageRequests: number;
@@ -294,6 +296,33 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     const next = await invoke<CodexServiceState>("codex_service_update_routing", { input });
     state.value = next;
     return next;
+  }
+
+  /** 仅更新上游过载/瞬时故障软冷却上限（毫秒），其余调度选项保持不变。 */
+  async function updateTransientCooldown(transientCooldownMs: number): Promise<CodexServiceState> {
+    const col = state.value?.collection;
+    if (!col) {
+      throw new Error("Codex 服务配置尚未加载");
+    }
+    const clampedMs = Math.max(0, Math.min(3_600_000, Math.round(transientCooldownMs)));
+    return await updateRouting({
+      routingStrategy: col.routingStrategy,
+      sessionAffinity: col.sessionAffinity,
+      sessionAffinityTtlMs: col.sessionAffinityTtlMs,
+      sessionIdentityMapping: col.sessionIdentityMapping ?? true,
+      maxRetryCredentials: col.maxRetryCredentials,
+      maxRetryIntervalMs: col.maxRetryIntervalMs,
+      disableCooling: col.disableCooling,
+      transientCooldownMs: clampedMs,
+      restrictFreeAccounts: col.restrictFreeAccounts,
+      immediateSseResponse: col.immediateSseResponse,
+      maxConcurrentImageRequests: col.maxConcurrentImageRequests,
+      maxAccountConcurrency: col.maxAccountConcurrency,
+      accountConcurrencyWaitMs: col.accountConcurrencyWaitMs,
+      debugLogs: col.debugLogs,
+      requestPayloadLogging: col.requestPayloadLogging,
+      logRetentionDays: col.logRetentionDays,
+    });
   }
 
   async function saveNamedPool(
@@ -490,6 +519,7 @@ export const useCodexServiceStore = defineStore("codexService", () => {
     updateMemberPolicy,
     getAccountApiDetail,
     updateRouting,
+    updateTransientCooldown,
     saveNamedPool,
     deleteNamedPool,
     createApiKey,

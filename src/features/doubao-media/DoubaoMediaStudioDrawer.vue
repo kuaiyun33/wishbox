@@ -678,36 +678,37 @@ async function handleFetchExistingVideo(): Promise<void> {
             v-else-if="imgForm.conversationId.trim() && (resolvedBoundAccount || poolAccounts.length > 1)"
             label="会话绑定账号"
             class="dm-form-grid--full"
+            :content-flex="false"
           >
-            <div class="dm-toolbar__group">
-              <Tag v-if="resolvedBoundAccount" size="small" color="blue">
-                已绑定：{{ resolvedBoundAccount }}
-              </Tag>
-              <span class="dm-hint">
-                {{
-                  resolvedBoundAccount
-                    ? "续接将强绑定路由回原账号，不跨号串话"
-                    : "续接时将按本地会话账本或在线侧栏自动路由回原绑定账号"
-                }}
-              </span>
-            </div>
+            <Tag v-if="resolvedBoundAccount" size="small" color="blue">
+              已绑定：{{ resolvedBoundAccount }}
+            </Tag>
+            <template #extra>
+              {{
+                resolvedBoundAccount
+                  ? "续接将强绑定路由回原账号，不跨号串话"
+                  : "续接时将按本地会话账本或在线侧栏自动路由回原绑定账号"
+              }}
+            </template>
           </FormItem>
         </div>
 
-        <FormItem label="参考图（可选，支持图生图 / 风格迁移）">
+        <FormItem label="参考图（可选，支持图生图 / 风格迁移）" :content-flex="false">
           <div class="dm-panel__actions">
             <Button size="small" variant="soft" tone="neutral" @click="pickRefImages('image')">
               <template #icon-before><ImagePlus :size="13" /></template>
               选择参考图
             </Button>
-            <span class="dm-hint">小于 64px 自动放大至 ≥128px 防拒收，丢失自动重传 1 次</span>
           </div>
-          <div v-if="imgForm.refs.length" class="dm-ref-chips">
+          <div v-if="imgForm.refs.length" class="dm-ref-chips" style="margin-top: 8px;">
             <Tag v-for="r in imgForm.refs" :key="r" size="small" color="blue">
               {{ baseName(r) }}
               <X :size="11" style="cursor: pointer; margin-left: 4px;" @click="removeRef(r)" />
             </Tag>
           </div>
+          <template #extra>
+            小于 64px 自动放大至 ≥128px 防拒收，丢失自动重传 1 次
+          </template>
         </FormItem>
 
         <div class="dm-toolbar">
@@ -761,36 +762,37 @@ async function handleFetchExistingVideo(): Promise<void> {
             v-else-if="videoForm.conversationId.trim() && (resolvedBoundAccount || poolAccounts.length > 1)"
             label="会话绑定账号"
             class="dm-form-grid--full"
+            :content-flex="false"
           >
-            <div class="dm-toolbar__group">
-              <Tag v-if="resolvedBoundAccount" size="small" color="blue">
-                已绑定：{{ resolvedBoundAccount }}
-              </Tag>
-              <span class="dm-hint">
-                {{
-                  resolvedBoundAccount
-                    ? "续接与零扣费回捞将强绑定路由回原账号，不跨号串话"
-                    : "续接与回捞时将按本地会话账本或在线侧栏自动路由回原绑定账号"
-                }}
-              </span>
-            </div>
+            <Tag v-if="resolvedBoundAccount" size="small" color="blue">
+              已绑定：{{ resolvedBoundAccount }}
+            </Tag>
+            <template #extra>
+              {{
+                resolvedBoundAccount
+                  ? "续接与零扣费回捞将强绑定路由回原账号，不跨号串话"
+                  : "续接与回捞时将按本地会话账本或在线侧栏自动路由回原绑定账号"
+              }}
+            </template>
           </FormItem>
         </div>
 
-        <FormItem label="参考图 / 首尾帧（可选，支持图生视频）">
+        <FormItem label="参考图 / 首尾帧（可选，支持图生视频）" :content-flex="false">
           <div class="dm-panel__actions">
             <Button size="small" variant="soft" tone="neutral" @click="pickRefImages('video')">
               <template #icon-before><ImagePlus :size="13" /></template>
               选择参考图
             </Button>
-            <span class="dm-hint">云端渲染通常耗时 1–4 分钟，优先提取无水印 MP4</span>
           </div>
-          <div v-if="videoForm.refs.length" class="dm-ref-chips">
+          <div v-if="videoForm.refs.length" class="dm-ref-chips" style="margin-top: 8px;">
             <Tag v-for="r in videoForm.refs" :key="r" size="small" color="blue">
               {{ baseName(r) }}
               <X :size="11" style="cursor: pointer; margin-left: 4px;" @click="removeRef(r, 'video')" />
             </Tag>
           </div>
+          <template #extra>
+            云端渲染通常耗时 1–4 分钟，优先提取无水印 MP4
+          </template>
         </FormItem>
 
         <div class="dm-toolbar">

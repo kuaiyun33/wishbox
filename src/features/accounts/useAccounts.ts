@@ -3,11 +3,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { storeToRefs } from "pinia";
 import { computed, onMounted, onScopeDispose, shallowRef, ref, watch, type UnwrapNestedRefs } from "vue";
+import { useRouter } from "vue-router";
 import { useAccountsStore } from "../../stores/accounts";
+import { useAutoLoginStore } from "../../stores/autoLogin";
 import { useCodexServiceStore } from "../../stores/codexService";
 import { confirmAction } from "../../components/app-dialog-state";
+import { autoLoginPath } from "../registry";
+import {
+  describeAutoLoginButtonState,
+  findActiveAutoLoginJob,
+  findSavedAutoLogin,
+  type AutoLoginButtonState,
+} from "./auto-login-match";
 import { accountState, authSummariesMatch, formatSubscriptionValidity, isCooling, labels, profileNeedsReauthorization, profileScore, quotaSummary, subscriptionExpiryState, tokenState } from "./profile-format";
 import type { OAuthPendingSession, AccountProfileView, StoreView } from "../../types/accounts";
+import type { AutoLoginJob, SavedLoginRow } from "../../types/autoLogin";
 
 /** 登录状态筛选 */
 export const statusOptions = [
@@ -22,7 +32,9 @@ export const statusOptions = [
  * @returns 页面控制器
  */
 export function useAccounts() {
+  const router = useRouter();
   const accounts = useAccountsStore();
+  const autoLogin = useAutoLoginStore();
   const codexService = useCodexServiceStore();
   const { store, scan } = storeToRefs(accounts);
   const now = ref(Date.now());
@@ -33,12 +45,14 @@ export function useAccounts() {
   const expiry = ref("all");
   const status = ref("all");
   const page = ref(1);
-  const pageSize = 12;
+  /** 每页账号数，另为固定的 API 服务卡片预留一格 */
+  const pageSize = 9;
   const addVisible = ref(false);
   const editProfile = shallowRef<AccountProfileView | null>(null);
   const detailProfile = shallowRef<AccountProfileView | null>(null);
   const apiDetailProfile = shallowRef<AccountProfileView | null>(null);
   const addingApiProfileId = ref<string | null>(null);
+  const reloginProfileId = ref<string | null>(null);
   const reauthProfile = shallowRef<AccountProfileView | null>(null);
   const settingsVisible = ref(false);
   const configVisible = ref(false);
@@ -46,6 +60,15 @@ export function useAccounts() {
   const eventsVisible = ref(false);
   const apiServiceRunning = computed(() => Boolean(codexService.state?.running));
   const apiServiceAttached = computed(() => Boolean(codexService.state?.defaultProfile.attached));
+  const apiUnauthorizedIdSet = computed(() => {
+    const set = new Set<string>();
+    for (const item of codexService.state?.accountHealth ?? []) {
+      if (item.schedulerReason === "unauthorized" || item.lastFailureStatus === 401) {
+        set.add(item.accountId);
+      }
+    }
+    return set;
+  });
 
   function isInApiPool(profileId: string): boolean {
     return codexService.isAccountInPool(profileId);
@@ -53,6 +76,64 @@ export function useAccounts() {
 
   function isApiPaused(profileId: string): boolean {
     return codexService.isAccountPaused(profileId);
+  }
+
+  function needsReauthorization(profile: AccountProfileView): boolean {
+    if (profile.apiConfig) return false;
+    return profileNeedsReauthorization(profile) || apiUnauthorizedIdSet.value.has(profile.id);
+  }
+
+  function findSavedLogin(profile: AccountProfileView): SavedLoginRow | null {
+    return findSavedAutoLogin(
+      {
+        accountId: profile.id,
+        email: profile.summary.email,
+        isApiKey: Boolean(profile.apiConfig),
+      },
+      autoLogin.saved,
+    );
+  }
+
+  function findActiveLoginJob(profile: AccountProfileView): AutoLoginJob | null {
+    const saved = findSavedLogin(profile);
+    if (!saved) return null;
+    return findActiveAutoLoginJob(saved.email, autoLogin.state.jobs);
+  }
+
+  function quickReloginState(profile: AccountProfileView): AutoLoginButtonState | null {
+    const saved = findSavedLogin(profile);
+    if (!saved) return null;
+    const activeJob = findActiveAutoLoginJob(saved.email, autoLogin.state.jobs);
+    return describeAutoLoginButtonState(activeJob, saved);
+  }
+
+  function openAutoLoginQueue(): void {
+    void router.push(autoLoginPath);
+  }
+
+  async function quickRelogin(profile: AccountProfileView): Promise<boolean> {
+    const saved = findSavedLogin(profile);
+    if (!saved) {
+      reauthorize(profile);
+      return false;
+    }
+    const activeJob = findActiveAutoLoginJob(saved.email, autoLogin.state.jobs);
+    if (activeJob) {
+      openAutoLoginQueue();
+      return true;
+    }
+    if (reloginProfileId.value) return false;
+    reloginProfileId.value = profile.id;
+    try {
+      await autoLogin.reauth(saved.email);
+      Message.info(`已发起后台重新登录：${saved.email}，完成后将自动更新账号状态`);
+      return true;
+    } catch (cause) {
+      Message.error(cause instanceof Error ? cause.message : String(cause));
+      return false;
+    } finally {
+      reloginProfileId.value = null;
+    }
   }
 
   async function addToApiPool(profile: AccountProfileView): Promise<void> {
@@ -129,7 +210,7 @@ export function useAccounts() {
         const token = tokenState(p);
         const matches = status.value === "all" ||
           status.value === "available" && usable(p) ||
-          status.value === "relogin" && (profileNeedsReauthorization(p) || token === labels.reloginRequired || token === labels.authInvalid) ||
+          status.value === "relogin" && (needsReauthorization(p) || token === labels.reloginRequired || token === labels.authInvalid) ||
           status.value === "disabled" && !p.enabled || status.value === "cooling" && isCooling(p) ||
           status.value === "expired" && expired(p) || status.value === "error" && (!!p.usage.lastError || token === labels.keepaliveFailed || state === labels.probeFailed);
         if (!matches) return false;
@@ -140,7 +221,11 @@ export function useAccounts() {
   const paged = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize));
 
   async function reload(): Promise<void> {
-    await Promise.all([accounts.reload(), codexService.reload(true)]);
+    const tasks: Array<Promise<unknown>> = [accounts.reload(), codexService.reload(true)];
+    if (!autoLogin.loaded) {
+      tasks.push(autoLogin.reload(true).catch(() => {}));
+    }
+    await Promise.all(tasks);
     loaded.value = true;
   }
 
@@ -347,8 +432,8 @@ export function useAccounts() {
   });
   onScopeDispose(() => { disposed = true; removeVisibilityListener?.(); unlisten?.(); unlistenService?.(); clearInterval(clock); });
 
-  return { store, scan, now, busy, loaded, error, search, expiry, status, page, pageSize, addVisible, editProfile, detailProfile, apiDetailProfile, addingApiProfileId, reauthProfile,
-    settingsVisible, configVisible, transferVisible, eventsVisible, currentId, apiServiceRunning, apiServiceAttached, isInApiPool, isApiPaused, addToApiPool, snapshotProfileVersions, appendImportedToApiPool, openApiDetail, openProfileDetail,
+  return { store, scan, now, busy, loaded, error, search, expiry, status, page, pageSize, addVisible, editProfile, detailProfile, apiDetailProfile, addingApiProfileId, reloginProfileId, reauthProfile,
+    settingsVisible, configVisible, transferVisible, eventsVisible, currentId, apiServiceRunning, apiServiceAttached, isInApiPool, isApiPaused, needsReauthorization, findSavedLogin, findActiveLoginJob, quickReloginState, quickRelogin, openAutoLoginQueue, addToApiPool, snapshotProfileVersions, appendImportedToApiPool, openApiDetail, openProfileDetail,
     filtered, paged, reload, execute, refresh, probe, probeAll, switchProfile, fixToRouting, autoSelect, remove, resetUsage, copyIdentity, reauthorize };
 }
 

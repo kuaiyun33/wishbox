@@ -132,9 +132,9 @@ pub(crate) fn import_current_auth_as_profile(
 pub(crate) fn add_auth_json_profile(
     app: AppHandle,
     alias: Option<String>,
-    auth_json: String,
+    documents: Vec<String>,
 ) -> Result<AuthImportResult, String> {
-    let entries = auth_import::parse_auth_import(&auth_json, alias)?;
+    let entries = auth_import::parse_auth_import(&documents, alias)?;
     let key = load_master_key(&app)?;
     let mut store = load_store(&app)?;
     let mut result = AuthImportResult {

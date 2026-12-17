@@ -5,6 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Check, Copy, Monitor, Server } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useAccountsStore } from "../../stores/accounts";
+import { useAutoLoginStore } from "../../stores/autoLogin";
 import { useCodexServiceStore, type CodexServiceTab } from "../../stores/codexService";
 import { confirmAction } from "../../components/app-dialog-state";
 import CodexServiceOverviewTab from "./CodexServiceOverviewTab.vue";
@@ -21,6 +22,7 @@ import "./codex-service.less";
 
 const serviceStore = useCodexServiceStore();
 const accountsStore = useAccountsStore();
+const autoLoginStore = useAutoLoginStore();
 
 const busy = ref(false);
 const copiedBaseUrl = ref(false);
@@ -222,7 +224,11 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let disposed = false;
 
 onMounted(async () => {
-  await Promise.all([serviceStore.reload(), accountsStore.reload()]);
+  await Promise.all([
+    serviceStore.reload(),
+    accountsStore.reload(),
+    autoLoginStore.loaded ? Promise.resolve() : autoLoginStore.reload(true).catch(() => {}),
+  ]);
   if (disposed) return;
   try {
     const off = await listen("codex-service://updated", () => {

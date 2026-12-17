@@ -21,7 +21,9 @@ tauri-build = { version = "2", features = [] }
 aes-gcm = "0.10"
 argon2 = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
+dom_query = { version = "0.28", default-features = false }
 fs2 = "0.4"
+infer = "0.22"
 keyring = "2.3"
 rand = "0.8"
 rusqlite = { version = "0.31", features = ["backup", "bundled"] }

@@ -64,7 +64,7 @@ onMounted(() => { if (!draft.codexHome) draft.codexHome = props.controller.scan?
 <template>
   <Drawer v-model:visible="visible" title="Codex 账号设置" :mask-closable="false" :width="'min(660px, 100vw)'" unmount-on-close>
     <Form layout="vertical" :model="draft">
-      <FormItem label="Codex 目录"><Input v-model:value="draft.codexHome" /><Space><Button :disabled="controller.busy" @click="scan">扫描</Button><Button :disabled="controller.busy" @click="controller.execute(() => invoke('accounts_open_codex_home', { codexHome: draft.codexHome || null }))">打开目录</Button></Space></FormItem>
+      <FormItem label="Codex 目录"><div class="accounts-inline"><Input v-model:value="draft.codexHome" /><Button :disabled="controller.busy" @click="scan">扫描</Button><Button :disabled="controller.busy" @click="controller.execute(() => invoke('accounts_open_codex_home', { codexHome: draft.codexHome || null }))">打开目录</Button></div></FormItem>
       <Space v-if="controller.scan" class="accounts-block"><Tag :color="controller.scan.exists ? 'green' : 'orange'">{{ controller.scan.exists ? '目录已找到' : '目录不存在' }}</Tag><Tag :color="controller.scan.hasAuth ? 'green' : 'gray'">{{ controller.scan.hasAuth ? '已检测到登录凭据' : '没有登录凭据' }}</Tag></Space>
       <FormItem label="探测与 Token 更新使用代理"><Switch v-model:checked="draft.enabled" /></FormItem><FormItem label="HTTP / SOCKS 代理地址"><Input v-model:value="draft.url" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" /></FormItem>
       <Space><Button :disabled="controller.busy" @click="saveProxy">保存代理</Button><Button :disabled="controller.busy" @click="testProxy">测试代理</Button></Space>

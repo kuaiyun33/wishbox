@@ -17,6 +17,15 @@
   flex: 1 1 auto;
   min-inline-size: 0;
 }
+/* 表单说明（#extra）统一在表单控件下方展示，避免被局部 --vui-form-item-margin 压扁行高。 */
+:root .vui-form-item__extra {
+  margin-top: 6px;
+  line-height: 1.5;
+}
+/* 垂直表单内直接放置的输入类控件默认占满可用宽度，避免在 flex 行内被压缩。 */
+:root .vui-form-item--vertical .vui-form-item__content > :is(.vui-input, .vui-input-password, .vui-input-number, .vui-select, .vui-textarea) {
+  width: 100%;
+}
 html, body, #app { height: 100%; margin: 0; }
 html, body { overflow: hidden; }
 *, *::before, *::after { box-sizing: border-box; }

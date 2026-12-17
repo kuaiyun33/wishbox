@@ -49,6 +49,7 @@ import {
   VuiSkeleton,
   VuiSwitch,
   VuiTag,
+  type SelectValue,
 } from "vueui";
 import { useNearbyStore } from "../../stores/nearby";
 import { useThemeStore } from "../../stores/theme";
@@ -72,11 +73,13 @@ import {
   type NearbyTransferFilter,
 } from "./format";
 import NearbyActivityDrawer from "./NearbyActivityDrawer.vue";
+import NearbyFileThumb from "./NearbyFileThumb.vue";
 import NearbyJoinDrawer from "./NearbyJoinDrawer.vue";
 import NearbyMessageRow from "./NearbyMessageRow.vue";
 import NearbyNavPanel from "./NearbyNavPanel.vue";
 import NearbyPreviewLightbox, { type NearbyPreviewState } from "./NearbyPreviewLightbox.vue";
 import { timeDivider } from "./nearby-message";
+import { provideNearbyPreviews } from "./useNearbyPreview";
 
 const receivePreferences = [
   { id: "autoReceive", title: "自动接收所有文件", detail: "收到群组中的新文件时自动开始下载" },
@@ -113,7 +116,8 @@ const emojis = [
 
 type PendingFile = { id: string; name: string; path?: string; image?: Blob };
 type FileAction = "accept" | "pause" | "resume" | "retry" | "cancel";
-type LocalAction = "open" | "reveal" | "save";
+/** 已传输到本机的附件操作 */
+type LocalAction = "open" | "reveal" | "save" | "preview";
 
 const messageMenuId = "nearby-message-menu";
 const transferActionLabels: Record<FileAction, string> = {
@@ -168,6 +172,7 @@ export default defineComponent({
     Trash2,
     X,
     NearbyActivityDrawer,
+    NearbyFileThumb,
     NearbyJoinDrawer,
     NearbyMessageRow,
     NearbyNavPanel,
@@ -246,6 +251,8 @@ export default defineComponent({
 
     const connected = computed(() => store.status === "online");
     const profile = computed(() => store.settings.profile);
+    /** 当前群组内的附件缩略图读取方法 */
+    const loadThumbnail = provideNearbyPreviews(() => profile.value?.serverId);
     const selfMemberName = computed(() => store.members.find((member) => member.isSelf)?.name ?? "");
     const currentSectionTitle = computed(() => sectionTitles[section.value]);
 
@@ -359,7 +366,7 @@ export default defineComponent({
       void nextTick(() => root.value?.querySelector<HTMLInputElement>(".nb-history-bar__search input")?.focus());
     }
 
-    function onSenderFilterChange(value: string | string[] | undefined) {
+    function onSenderFilterChange(value: SelectValue) {
       if (typeof value !== "string") return;
       historySender.value = value === "__all__" ? "" : value;
     }
@@ -704,7 +711,9 @@ export default defineComponent({
 
     function localAction(id: string, action: LocalAction) {
       return report(async () => {
-        if (action === "save") {
+        if (action === "preview") {
+          await invoke("nearby_quick_look", { id });
+        } else if (action === "save") {
           if (await invoke<boolean>("nearby_save_file", { id })) notify.success("附件已另存");
         } else {
           await invoke("nearby_open_file", { id, reveal: action === "reveal" });
@@ -742,7 +751,7 @@ export default defineComponent({
       await report(async () => {
         const args = { id: message.id };
         const current = () => request === previewRequest && store.messages.some((item) => item.id === message.id);
-        const initialThumb = thumbnail ?? await invoke<NearbyThumbnail | null>("nearby_thumbnail", { ...args, name: message.name ?? "" });
+        const initialThumb = thumbnail ?? await loadThumbnail(message);
         if (!current()) return;
         if (initialThumb) {
           preview.value = {

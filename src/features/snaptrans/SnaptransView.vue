@@ -21,7 +21,7 @@
 
     <SettingsPanel v-if="desktop" :id="snaptransSettingsAnchor">
       <template #hotkeyActions>
-        <VuiButton size="small" tone="primary" :loading="starting" @click="beginCapture">
+        <VuiButton size="small" type="primary" :loading="starting" @click="beginCapture">
           开始截图
         </VuiButton>
         <VuiButton

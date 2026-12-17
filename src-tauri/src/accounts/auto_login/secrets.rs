@@ -1,6 +1,6 @@
 //! 自动登录密钥串与设置的本地 SQLite 加密存储（复用 Wishbox AES-256-GCM 主密钥）。
 
-use super::core::{parse_credential, with_pickup_url};
+use super::core::{BatchItem, ParsedCredential, parse_credential, with_pickup_url};
 use crate::accounts::{SecretEnvelope, decrypt_secret, display_err, encrypt_secret};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -285,7 +285,6 @@ impl LoginSecretsStore {
     }
 
     /// 检查是否已存在指定邮箱的密钥串
-    #[allow(dead_code)]
     pub(crate) fn has(&self, email: &str) -> Result<bool, String> {
         let key = email.trim();
         if key.is_empty() {
@@ -323,47 +322,64 @@ impl LoginSecretsStore {
         String::from_utf8(plaintext).map_err(|_| "密钥账号串编码无效，请重新填写".to_string())
     }
 
+    /// 只保存时新账号限手动登录，已有账号保留自动重授权设置和失败记录
+    pub(crate) fn save_batch(&self, items: &[BatchItem], now_ms: i64) -> Result<(), String> {
+        let transaction = self.conn.unchecked_transaction().map_err(display_err)?;
+        for item in items {
+            self.write_credential(&item.parsed, &item.text, now_ms, false)?;
+        }
+        transaction.commit().map_err(display_err)
+    }
+
     /// 加密写入或更新单条密钥账号串，并重置历史失败状态
     pub(crate) fn upsert(&self, text: &str, now_ms: i64) -> Result<UpsertSecretResult, String> {
         let parsed = parse_credential(text)?;
-        let existing_created: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT created_at FROM auto_login_accounts WHERE email = ?1",
-                params![&parsed.email],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(display_err)?;
-        let envelope = encrypt_secret(text.as_bytes(), &self.master_key)?;
-        let encrypted_blob = serde_json::to_vec(&envelope).map_err(display_err)?;
-        let has_pickup = if parsed.pickup_url.is_empty() { 0 } else { 1 };
-        let created_at = existing_created.unwrap_or(now_ms);
-        self.conn
-            .execute(
-                "INSERT INTO auto_login_accounts(
-                    email, value, enabled, has_pickup_url, created_at, updated_at,
-                    last_error, last_error_code, fail_count, next_attempt_at, last_screenshot_path
-                 )
-                 VALUES(?1, ?2, 1, ?3, ?4, ?5, NULL, NULL, 0, NULL, NULL)
-                 ON CONFLICT(email) DO UPDATE SET
-                    value = excluded.value,
-                    enabled = 1,
-                    has_pickup_url = excluded.has_pickup_url,
-                    updated_at = excluded.updated_at,
-                    last_error = NULL,
-                    last_error_code = NULL,
-                    fail_count = 0,
-                    next_attempt_at = NULL,
-                    last_screenshot_path = NULL",
-                params![&parsed.email, encrypted_blob, has_pickup, created_at, now_ms],
-            )
-            .map_err(display_err)?;
+        let created = !self.has(&parsed.email)?;
+        self.write_credential(&parsed, text, now_ms, true)?;
         Ok(UpsertSecretResult {
             email: parsed.email,
-            created: existing_created.is_none(),
-            has_pickup_url: has_pickup != 0,
+            created,
+            has_pickup_url: !parsed.pickup_url.is_empty(),
         })
+    }
+
+    /// 仅登录流程允许重新启用自动重授权并重置历史失败状态
+    fn write_credential(
+        &self,
+        parsed: &ParsedCredential,
+        text: &str,
+        now_ms: i64,
+        enable: bool,
+    ) -> Result<(), String> {
+        let envelope = encrypt_secret(text.as_bytes(), &self.master_key)?;
+        let encrypted_blob = serde_json::to_vec(&envelope).map_err(display_err)?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO auto_login_accounts(
+                    email, value, enabled, has_pickup_url, created_at, updated_at
+                 )
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(email) DO UPDATE SET
+                    value = excluded.value,
+                    has_pickup_url = excluded.has_pickup_url,
+                    updated_at = excluded.updated_at,
+                    enabled = iif(excluded.enabled, 1, enabled),
+                    last_error = iif(excluded.enabled, NULL, last_error),
+                    last_error_code = iif(excluded.enabled, NULL, last_error_code),
+                    fail_count = iif(excluded.enabled, 0, fail_count),
+                    next_attempt_at = iif(excluded.enabled, NULL, next_attempt_at),
+                    last_screenshot_path = iif(excluded.enabled, NULL, last_screenshot_path)",
+            )
+            .map_err(display_err)?
+            .execute(params![
+                &parsed.email,
+                encrypted_blob,
+                enable,
+                !parsed.pickup_url.is_empty(),
+                now_ms
+            ])
+            .map_err(display_err)?;
+        Ok(())
     }
 
     /// 更新已存密钥串的接码网址

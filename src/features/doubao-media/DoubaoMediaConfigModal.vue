@@ -150,14 +150,13 @@ async function handleSave(): Promise<void> {
 
         <FormItem label="隔离浏览器引擎（默认复用内置 WKWebView，零体积不碰 Chrome）">
           <Select v-model:value="draft.browserBin" :options="browserOptions" />
-          <div class="dm-hint" style="margin-top: 4px;">
-            <template v-if="!draft.browserBin">
-              使用随心百宝原生独立 WKWebsiteDataStore 持久隔离，后台隐藏运行不产生 Dock 图标；需保持随心百宝在后台/菜单栏常驻。
-            </template>
-            <template v-else>
-              提示：macOS 下外部系统浏览器无头启动后可能抢占其程序坞图标（点击无窗口），如无特殊需要建议切回默认的「内置浏览器」。
-            </template>
-          </div>
+          <template #extra>
+            {{
+              !draft.browserBin
+                ? "使用随心百宝原生独立 WKWebsiteDataStore 持久隔离，后台隐藏运行不产生 Dock 图标；需保持随心百宝在后台/菜单栏常驻。"
+                : "提示：macOS 下外部系统浏览器无头启动后可能抢占其程序坞图标（点击无窗口），如无特殊需要建议切回默认的「内置浏览器」。"
+            }}
+          </template>
         </FormItem>
 
         <FormItem label="默认跨工程工作区目录（DEFAULT_PROJECT_ROOT，可选）">
