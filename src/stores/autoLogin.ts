@@ -18,6 +18,7 @@ export const DEFAULT_AUTO_LOGIN_SETTINGS: AutoLoginSettings = {
   cooldownMinutes: 30,
   retryLimit: 5,
   joinApiPool: true,
+  remindTwofaOnFirstLogin: true,
 };
 
 function createEmptyState(): AutoLoginState {

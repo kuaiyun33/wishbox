@@ -11,6 +11,8 @@ export interface AutoLoginSettings {
   cooldownMinutes: number;
   retryLimit: number;
   joinApiPool: boolean;
+  /** 本机首次登录成功后提醒手动更换 2FA。 */
+  remindTwofaOnFirstLogin: boolean;
 }
 
 /** 自动登录设置的局部更新参数 */
@@ -39,6 +41,8 @@ export interface AutoLoginJob {
   screenshotPath?: string | null;
   diagnosticSummary?: string | null;
   account: AutoLoginAccountSummary | null;
+  /** 后端在任务成功时确定的单次提醒，历史任务不补发。 */
+  twofaReminder?: boolean;
   /** 任务入队时间（Unix 毫秒）。 */
   queuedAt: number;
   startedAt: number | null;

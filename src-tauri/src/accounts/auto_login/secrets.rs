@@ -25,6 +25,9 @@ pub(crate) struct AutoLoginSettings {
     pub(crate) retry_limit: u32,
     #[serde(default = "default_true")]
     pub(crate) join_api_pool: bool,
+    /// 本机首次登录成功时提醒手动更换 2FA。旧配置缺少此项时默认开启。
+    #[serde(default = "default_true")]
+    pub(crate) remind_twofa_on_first_login: bool,
 }
 
 /// 前端局部更新自动登录设置的入参
@@ -36,6 +39,7 @@ pub(crate) struct AutoLoginSettingsPatch {
     pub(crate) cooldown_minutes: Option<u32>,
     pub(crate) retry_limit: Option<u32>,
     pub(crate) join_api_pool: Option<bool>,
+    pub(crate) remind_twofa_on_first_login: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -62,6 +66,7 @@ impl Default for AutoLoginSettings {
             cooldown_minutes: default_cooldown_minutes(),
             retry_limit: default_retry_limit(),
             join_api_pool: true,
+            remind_twofa_on_first_login: true,
         }
     }
 }
@@ -432,14 +437,25 @@ impl LoginSecretsStore {
         Ok(())
     }
 
-    /// 记录登录成功并关联 Wishbox 账号 ID
+    /// 记录成功并返回该邮箱是否没有历史成功记录。未保存密钥时由账号库判定是否首次登录。
     pub(crate) fn record_success(
         &self,
         email: &str,
         profile_id: Option<&str>,
         now_ms: i64,
-    ) -> Result<(), String> {
-        self.conn
+    ) -> Result<bool, String> {
+        let transaction = self.conn.unchecked_transaction().map_err(display_err)?;
+        let first_login = transaction
+            .query_row(
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM auto_login_accounts
+                    WHERE email = ?1 AND (last_login_at IS NOT NULL OR profile_id IS NOT NULL)
+                 )",
+                params![email.trim()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(display_err)?;
+        transaction
             .execute(
                 "UPDATE auto_login_accounts
                  SET profile_id = COALESCE(?1, profile_id),
@@ -454,7 +470,8 @@ impl LoginSecretsStore {
                 params![profile_id, now_ms, email.trim()],
             )
             .map_err(display_err)?;
-        Ok(())
+        transaction.commit().map_err(display_err)?;
+        Ok(first_login)
     }
 
     /// 记录登录失败、可选错误截图路径并计算指数退避时间；封禁账号自动停用

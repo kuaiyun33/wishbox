@@ -354,9 +354,11 @@ fn encrypted_secrets_store_persists_credentials_backoff_and_settings() {
     );
     assert!(failed.next_attempt_at.unwrap() >= 62_000);
 
-    store
-        .record_success("a@example.com", Some("profile-1"), 3_000)
-        .unwrap();
+    assert!(store.record_success("a@example.com", Some("profile-1"), 3_000).unwrap());
+    // 更新密钥、重启和邮箱大小写变化均不重置首次登录记录。
+    store.upsert(&first_cred, 3_100).unwrap();
+    let reopened = LoginSecretsStore::open(&db_path, key).unwrap();
+    assert!(!reopened.record_success("A@example.com", Some("profile-1"), 3_200).unwrap());
     let ok = store
         .list()
         .unwrap()
@@ -414,9 +416,13 @@ fn encrypted_secrets_store_persists_credentials_backoff_and_settings() {
             cooldown_minutes: 15,
             retry_limit: 4,
             join_api_pool: false,
+            remind_twofa_on_first_login: false,
         })
         .unwrap();
     assert_eq!(store.load_settings(), saved_settings);
+    assert_eq!(reopened.load_settings(), saved_settings);
+    let legacy: AutoLoginSettings = serde_json::from_str(r#"{"joinApiPool":false}"#).unwrap();
+    assert!(legacy.remind_twofa_on_first_login && !legacy.join_api_pool);
 
     store.remove("a@example.com").unwrap();
     assert_eq!(store.list().unwrap().len(), 1);
@@ -619,9 +625,14 @@ impl AutoLoginHost for MockHost {
     ) -> Pin<Box<dyn Future<Output = Result<AutoLoginAccountSummary, String>> + Send>> {
         let saved = Arc::clone(&self.saved_emails);
         Box::pin(async move {
-            saved.lock().unwrap().push((tokens.email.clone(), join_api_pool));
+            let mut saved = saved.lock().unwrap();
+            let is_new_account = !saved
+                .iter()
+                .any(|(email, _)| email.eq_ignore_ascii_case(&tokens.email));
+            saved.push((tokens.email.clone(), join_api_pool));
             Ok(AutoLoginAccountSummary {
                 profile_id: format!("pid-{}", tokens.email),
+                is_new_account,
                 email: tokens.email,
                 plan: "plus".to_string(),
                 hourly_remaining: Some(100),
@@ -803,6 +814,73 @@ async fn manager_runs_batch_with_configured_concurrency() {
     assert_eq!(host.saved_emails.lock().unwrap().len(), 4);
     assert!(host.saved_emails.lock().unwrap().iter().all(|(_, joined)| *joined));
     assert_eq!(manager.saved_list().unwrap().len(), 4);
+    assert!(manager.state().jobs.iter().all(|job| job.twofa_reminder));
+    manager.shutdown();
+}
+
+/// 只在开启提醒后的首次成功展示提示，模拟宿主与浏览器，不访问线上账号。
+#[tokio::test]
+async fn twofa_reminder_only_on_first_success_per_account() {
+    let store = LoginSecretsStore::open_in_memory([0x58; 32]).unwrap();
+    let host = Arc::new(MockHost::new());
+    let browser = Arc::new(FnBrowser {
+        handler: Arc::new(|req| {
+            Box::pin(async move {
+                let state = extract_state_from_auth_url(&req.auth_url);
+                Ok(format!(
+                    "http://localhost:{}/auth/callback?state={state}&code=code:{}",
+                    req.broker.port(),
+                    req.email
+                ))
+            })
+        }),
+    });
+    let manager = AutoLoginManager::new(Arc::new(Mutex::new(store)), host.clone(), browser);
+    assert!(manager.state().settings.remind_twofa_on_first_login);
+    manager
+        .save_settings(AutoLoginSettingsPatch {
+            remind_twofa_on_first_login: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    manager.start_batch(FIRST, true, None).unwrap();
+    wait_until(|| !manager.state().running).await;
+    manager
+        .save_settings(AutoLoginSettingsPatch {
+            remind_twofa_on_first_login: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!manager.state().jobs[0].twofa_reminder);
+    manager.save_batch(SECOND).unwrap();
+    manager.start_saved("demo.two@example.com", None).unwrap();
+    wait_until(|| !manager.state().running).await;
+    assert!(manager.state().jobs[0].twofa_reminder);
+
+    // 即使 OAuth 账号被删除，历史成功的邮箱也不再提醒。
+    host.saved_emails.lock().unwrap().clear();
+    manager.start_batch(&format!("{FIRST}\n{SECOND}"), true, None).unwrap();
+    wait_until(|| !manager.state().running).await;
+    let no_save = cred("unsaved@example.com", None);
+    for _ in 0..2 {
+        manager.start_batch(&no_save, false, None).unwrap();
+        wait_until(|| !manager.state().running).await;
+    }
+    assert_eq!(manager.saved_list().unwrap().len(), 2);
+    let reauth = cred("reauth@example.com", None);
+    manager.save_batch(&reauth).unwrap();
+    manager.reauth("reauth@example.com").unwrap();
+    wait_until(|| !manager.state().running).await;
+    let jobs = manager.state().jobs;
+    assert_eq!(jobs.len(), 7);
+    assert!(jobs.iter().all(|job| job.status == "success"));
+    let mut reminded: Vec<_> = jobs
+        .iter()
+        .filter(|job| job.twofa_reminder)
+        .map(|job| job.email.as_str())
+        .collect();
+    reminded.sort();
+    assert_eq!(reminded, ["demo.two@example.com", "unsaved@example.com"]);
     manager.shutdown();
 }
 

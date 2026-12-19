@@ -341,6 +341,7 @@ const mock = () => {
       cooldownMinutes: 30,
       retryLimit: 5,
       joinApiPool: true,
+      remindTwofaOnFirstLogin: true,
     },
     jobs: [],
     pending: [],
@@ -1084,9 +1085,13 @@ const mock = () => {
               });
             }
             if (saveOnly) continue;
+            const savedRow = autoLoginSaved.find((row) => row.email === email);
+            const twofaReminder = autoLoginState.settings.remindTwofaOnFirstLogin && !savedRow?.lastLoginAt;
+            if (savedRow) savedRow.lastLoginAt = Date.now();
             autoLoginState.jobs.push({
               id: `job-${Date.now()}-${email}`,
               email,
+              twofaReminder,
               reason: "manual",
               status: "success",
               phase: "done",
@@ -3156,6 +3161,12 @@ try {
     await waitFor('document.querySelector(".al-hero h1")?.textContent.trim() === "Codex 登录"');
     await waitFor('document.querySelector(\'[data-testid="auto-login-saved-list"]\')?.innerText.includes("saved-demo@example.invalid")');
     const savedRow = 'document.querySelector(\'[data-testid="auto-login-saved-list"] li\')';
+    /** 按邮箱打开对应行的菜单，等待 VueUI 将可选项挂载到浮层。 */
+    async function openSavedMenu(email) {
+      const trigger = `[data-testid="auto-login-saved-list"] .vui-menu-trigger-text[aria-label="更多操作，${email}"]`;
+      await ev(`document.querySelector(${JSON.stringify(trigger)}).click()`);
+      await waitFor(`!!document.querySelector(${JSON.stringify(dropdownItems)})`);
+    }
     await waitFor(`${savedRow}.querySelectorAll(".al-row-card__meta .vui-tag__icon svg use").length === 2`);
     const tagColors = await ev(`[...${savedRow}.querySelectorAll(".al-row-card__meta .vui-tag")].map(tag => getComputedStyle(tag).color)`);
     assert.equal(new Set(tagColors).size, 2);
@@ -3181,29 +3192,63 @@ try {
       await resize(width, 720);
       await wait(40);
       assert.ok(await ev(`[...document.querySelectorAll('[data-testid="auto-login-saved-list"] li')].every(row => {
-        const actions = row.querySelector(".al-row-card__actions");
+        const actions = row.querySelector(".al-row-card__actions .vui-menu-trigger-text");
         const time = row.querySelector(".al-row-card__time");
-        const buttons = actions.getBoundingClientRect();
+        const trigger = actions.getBoundingClientRect();
         const stamp = time.getBoundingClientRect();
         const style = getComputedStyle(actions);
-        return style.position === "absolute" && style.opacity === "1" && style.pointerEvents === "auto"
+        return row.querySelectorAll(".al-row-card__actions button").length === 1
+          && actions.textContent.trim() === "更多操作" && style.opacity === "1" && style.pointerEvents === "auto"
           && getComputedStyle(time).position === "absolute" && !time.closest(".vui-tag")
-          && Math.abs(buttons.right - stamp.right) < 1 && buttons.bottom <= stamp.top
-          && row.querySelector("strong").getBoundingClientRect().right < buttons.left
+          && Math.abs(trigger.right - stamp.right) < 1 && trigger.bottom <= stamp.top
+          && row.querySelector("strong").getBoundingClientRect().right < trigger.left
           && [...row.querySelectorAll(".al-row-card__meta .vui-tag")].every(tag => tag.getBoundingClientRect().right < stamp.left);
-      })`), `已存密钥串的常显操作与时间应靠右对齐且不遮挡正文（${width}px）`);
+      })`), `已存密钥串应仅显示更多操作入口，与时间靠右对齐且不遮挡正文（${width}px）`);
       assert.equal(
         await ev('document.querySelector(".wishbox-content").scrollWidth - document.querySelector(".wishbox-content").clientWidth'),
         0,
         `Auto-login page must not overflow horizontally at ${width}px`,
       );
     }
+    await openSavedMenu("saved-demo@example.invalid");
+    await assertMenuIcons(dropdownItems, [
+      ["重新授权", "#v-refresh-cw"],
+      ["更换 2FA", "#v-key-round"],
+      ["停用", "#v-power"],
+      ["删除", "#v-trash"],
+    ]);
+    await captureTheme("auto-login-saved-menu");
+    await clickText(dropdownItems, "更换 2FA");
+    const twofaModal = '.vui-modal[aria-label="更换 ChatGPT 2FA"]';
+    await waitFor(`document.querySelector(${JSON.stringify(twofaModal)})?.innerText.includes("saved-demo@example.invalid")`);
+    await clickText(twofaModal + " button", "取消");
+    await waitFor(`!document.querySelector(${JSON.stringify(twofaModal)})`);
+    await openSavedMenu("banned-saved@example.invalid");
+    await assertMenuIcons(dropdownItems, [
+      ["错误截图", "#v-image"],
+      ["立即登录", "#v-play"],
+      ["更换 2FA", "#v-key-round"],
+      ["启用", "#v-power"],
+      ["删除", "#v-trash"],
+    ]);
+    await clickText(dropdownItems, "错误截图");
+    await waitFor(`document.querySelector('[data-testid="auto-login-screenshot-drawer"]')?.innerText.includes("banned-saved@example.invalid")`);
+    await clickText('[role="dialog"] button', "关闭");
+    await waitFor('!document.querySelector("[role=dialog]")');
     await resize(1040, 720);
     // 批量自动登录抽屉
     await ev(`document.querySelector('[data-testid="auto-login-open-batch-btn"]').click()`);
     await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '批量自动登录'`);
     await wait(350);
     await captureTheme("auto-login-batch-drawer");
+    const reminderSwitch = `document.querySelector('[aria-label="首次登录成功后提醒更换 2FA"]')`;
+    assert.equal(await ev(`${reminderSwitch}.getAttribute("aria-checked")`), "true");
+    await resize(840, 560);
+    await wait(120);
+    assert.ok(await ev(`${reminderSwitch}.getBoundingClientRect().bottom <=
+      document.querySelector(".vui-drawer-footer").getBoundingClientRect().top`), "小窗口中首次登录提醒开关应完整可见");
+    await captureTheme("auto-login-batch-compact");
+    await resize(1040, 720);
     await assertDrawerFooter(["开始批量登录", "清空", "取消", "只保存信息"]);
     assert.ok(await ev(`(() => {
       const button = document.querySelector('[data-testid="auto-login-save-only-btn"]');
@@ -3211,7 +3256,7 @@ try {
       const right = footer.getBoundingClientRect().right - parseFloat(getComputedStyle(footer).paddingRight);
       return button.disabled && Math.abs(button.getBoundingClientRect().right - right) < 1;
     })()`), "无输入时只保存信息按钮应禁用并靠右对齐");
-    await input('[aria-label="批量密钥账号串输入框"]', 'batch-one@example.invalid----Pass#1----JBSWY3DPEHPK3PXP\nbatch-two@example.invalid----Pass#2----KRSXG5CTMVRXEZLU');
+    await input('[aria-label="批量密钥账号串输入框"]', 'batch-one@example.invalid----Pass#1----JBSWY3DPEHPK3PXP\nsaved-demo@example.invalid----Pass#2----KRSXG5CTMVRXEZLU');
     await ev(`document.querySelector('[data-testid="auto-login-start-btn"]').click()`);
     await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_batch")');
     await waitFor('!document.querySelector("[role=dialog]")');
@@ -3219,9 +3264,27 @@ try {
     await assertMemberBadgeIcon('[data-testid="auto-login-job-list"] [data-testid="al-job-plan-badge"]');
     await wait(200);
     await captureTheme("auto-login-queue-tab");
+    assert.deepEqual(await ev(`[...document.querySelectorAll(".al-job-reminder")].map(el =>
+      el.closest("li").querySelector("strong").innerText)`), ["batch-one@example.invalid"]);
+    const securityCalls = `__fixture.calls.filter(([cmd, args]) => cmd === "antigravity_open_url"
+      && args.url === "https://chatgpt.com/settings/security")`;
+    assert.equal(await ev(`${securityCalls}.length`), 0);
+    await clickText(".al-job-reminder button", "打开安全设置");
+    await waitFor(`${securityCalls}.length === 1`);
+    assert.deepEqual(await ev(`${securityCalls}[0][1]`), { url: "https://chatgpt.com/settings/security" });
+    assert.equal(await ev(`__fixture.calls.some(([cmd]) => cmd === "accounts_auto_login_change_twofa")`), false);
     // 从登录队列打开抽屉，关闭随登录保存的选项后仍可单独保存
     await ev(`document.querySelector('[data-testid="auto-login-open-batch-btn"]').click()`);
     await waitFor(`!!document.querySelector('[data-testid="auto-login-save-only-btn"]')`);
+    assert.equal(await ev(`${reminderSwitch}.getAttribute("aria-checked")`), "true");
+    await ev(`${reminderSwitch}.click()`);
+    await waitFor(`${reminderSwitch}?.getAttribute("aria-checked") === "false" && !${reminderSwitch}.disabled`);
+    assert.deepEqual(await ev(`__fixture.calls.findLast(([cmd]) => cmd === "accounts_auto_login_save_settings")[1]`),
+      { settings: { remindTwofaOnFirstLogin: false } });
+    await clickText('[role="dialog"] button', "取消");
+    await waitFor('!document.querySelector("[role=dialog]")');
+    await ev(`document.querySelector('[data-testid="auto-login-open-batch-btn"]').click()`);
+    await waitFor(`${reminderSwitch}?.getAttribute("aria-checked") === "false"`);
     await ev(`document.querySelector('[aria-label="批量登录时加密保存到本机"]').click()`);
     await input('[aria-label="批量密钥账号串输入框"]', "save-only@example.invalid----fixture----JBSWY3DPEHPK3PXP");
     await ev(`document.querySelector('[data-testid="auto-login-save-only-btn"]').click()`);
@@ -3234,8 +3297,10 @@ try {
       ["accounts_auto_login_save_batch", ["text"]],
     ]);
     assert.ok(await ev(`[...document.querySelectorAll('.al-row-card')].some(row =>
-      row.innerText.includes('save-only@example.invalid') && row.innerText.includes('仅手动登录') &&
-      row.innerText.includes('立即登录'))`));
+      row.innerText.includes('save-only@example.invalid') && row.innerText.includes('仅手动登录'))`));
+    await openSavedMenu("save-only@example.invalid");
+    await clickText(dropdownItems, "立即登录");
+    await waitFor('__fixture.calls.some(([c, a]) => c === "accounts_auto_login_start_saved" && a.email === "save-only@example.invalid")');
     // 邮箱验证码补录抽屉
     await ev('__fixture.triggerAutoLoginPending("batch-need@example.invalid")');
     await waitFor(`document.querySelector('[role="dialog"]')?.getAttribute('aria-label') === '补录邮箱验证码'`);
@@ -3270,18 +3335,28 @@ try {
     await wait(350);
     await captureTheme("auto-login-settings-drawer");
     await ev(`document.querySelector('[data-testid="auto-login-save-settings-btn"]').click()`);
-    await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_save_settings")');
+    await waitFor('__fixture.calls.some(([c, args]) => c === "accounts_auto_login_save_settings" && "autoReauth" in args.settings)');
     await waitFor('!document.querySelector("[role=dialog]")');
-    // 已存密钥串：停用、重授权与删除确认
+    // 已存密钥串的重授权、启停与删除均应作用于所选账号。
     await ev(`[...document.querySelectorAll('.vui-tabs__item, [role="tab"]')].find(el => el.innerText.includes('已存密钥串')).click()`);
     await waitFor('!!document.querySelector(\'[data-testid="auto-login-saved-list"]\')');
-    await clickText('[data-testid="auto-login-saved-list"] button', '停用');
-    await waitFor('__fixture.calls.some(([c, a]) => c === "accounts_auto_login_set_enabled" && a.enabled === false)');
-    await clickText('[data-testid="auto-login-saved-list"] button', '删除');
+    await openSavedMenu("saved-demo@example.invalid");
+    await clickText(dropdownItems, "重新授权");
+    await waitFor('__fixture.calls.some(([c, a]) => c === "accounts_auto_login_reauth" && a.email === "saved-demo@example.invalid")');
+    await waitFor('!!document.querySelector(\'[data-testid="auto-login-job-list"]\')');
+    await ev(`[...document.querySelectorAll('.vui-tabs__item, [role="tab"]')].find(el => el.innerText.includes('已存密钥串')).click()`);
+    await waitFor('!!document.querySelector(\'[data-testid="auto-login-saved-list"]\')');
+    for (const enabled of [false, true]) {
+      await openSavedMenu("saved-demo@example.invalid");
+      await clickText(dropdownItems, enabled ? "启用" : "停用");
+      await waitFor(`__fixture.calls.some(([c, a]) => c === "accounts_auto_login_set_enabled" && a.email === "saved-demo@example.invalid" && a.enabled === ${enabled})`);
+    }
+    await openSavedMenu("saved-demo@example.invalid");
+    await clickText(dropdownItems, "删除");
     const delModal = '.vui-modal[aria-label="删除本地密钥串"]';
     await waitFor(`!!document.querySelector(${JSON.stringify(delModal)})`);
     await clickText(delModal + ' button', '删除');
-    await waitFor('__fixture.calls.some(([c]) => c === "accounts_auto_login_remove")');
+    await waitFor('__fixture.calls.some(([c, a]) => c === "accounts_auto_login_remove" && a.email === "saved-demo@example.invalid")');
     await waitFor(`!document.querySelector(${JSON.stringify(delModal)})`);
     console.log("Auto-login standalone menu, tabs, batch/settings/code drawers and saved credential management PASS");
   } catch (e) {

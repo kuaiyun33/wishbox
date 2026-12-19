@@ -19,8 +19,8 @@ const autoLogin = useAutoLoginStore();
 const batchText = ref("");
 const saveCredentials = ref(true);
 const joinApiPool = ref(props.defaultJoinApiPool);
-/** 当前提交的操作，登录与保存共用互斥状态 */
-const submitting = ref<"login" | "save" | null>(null);
+/** 登录、保存密钥和更改全局提醒设置互斥，避免按旧设置提交。 */
+const submitting = ref<"login" | "save" | "reminder" | null>(null);
 /** 是否正在提交 */
 const busy = computed(() => submitting.value !== null);
 const error = ref("");
@@ -41,6 +41,24 @@ const linePreviewCount = computed(() =>
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith("#")).length,
 );
+
+/**
+ * 立即保存本机的首次登录提醒偏好，写入失败时保留原值。
+ *
+ * @param enabled 是否提醒手动更换 2FA
+ * @returns 偏好保存完成后结束
+ */
+async function handleReminderChange(enabled: boolean): Promise<void> {
+  if (busy.value) return;
+  submitting.value = "reminder";
+  try {
+    await autoLogin.saveSettings({ remindTwofaOnFirstLogin: enabled });
+  } catch (cause) {
+    Message.error(`保存 2FA 提醒设置失败：${cause instanceof Error ? cause.message : String(cause)}`);
+  } finally {
+    submitting.value = null;
+  }
+}
 
 async function handleSubmit(action: "login" | "save"): Promise<void> {
   if (busy.value || !linePreviewCount.value) return;
@@ -94,7 +112,7 @@ async function handleSubmit(action: "login" | "save"): Promise<void> {
       <Alert v-else-if="notice" type="info" closable @close="notice = ''">{{ notice }}</Alert>
 
       <Form layout="vertical" :model="{ batchText }">
-        <FormItem label="密钥账号串">
+        <FormItem class="al-batch-field" label="密钥账号串">
           <template #extra>
             <div class="al-drawer-hint">
               <span>每行一个：<code>邮箱----密码----2FA密钥[----接码网址]</code>（3 个以上短横线分隔，<code>#</code> 开头忽略）</span>
@@ -127,6 +145,18 @@ async function handleSubmit(action: "login" | "save"): Promise<void> {
             <small>授权成功写入随心百宝账号库后，自动纳入本地 API 网关参与调度</small>
           </div>
           <Switch v-model:checked="joinApiPool" aria-label="登录后自动加入 API 账号池" :disabled="busy" />
+        </label>
+        <label class="al-toggle-row">
+          <div>
+            <strong>首次登录成功后提醒更换 2FA</strong>
+            <small>每个账号在本机只提醒一次，需前往 ChatGPT 手动更换。此设置对后续批次也生效。</small>
+          </div>
+          <Switch
+            :checked="autoLogin.state.settings.remindTwofaOnFirstLogin"
+            aria-label="首次登录成功后提醒更换 2FA"
+            :disabled="busy || !autoLogin.loaded"
+            @update:checked="handleReminderChange"
+          />
         </label>
       </div>
 

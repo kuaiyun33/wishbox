@@ -60,7 +60,15 @@
   mask: url("../../assets/wishbox-mark.svg") center / contain no-repeat;
 }
 .wishbox-brand__name { font-weight: var(--vui-font-weight-medium); white-space: nowrap; }
-.wishbox-nav { display: grid; gap: 3px; min-height: 0; overflow: auto; align-content: start; }
+.wishbox-nav {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
 .wishbox-nav__divider { width: auto; margin: 3px 3px; border: 0; border-top: 1px solid var(--app-divider); }
 .wishbox-nav__pending { display: grid; gap: 2px; margin: 0; padding-top: 10px; border-top: 1px solid var(--app-divider); }
 .wishbox-nav__heading { padding: 0 9px 4px; color: var(--app-muted); font-size: var(--vui-font-size-s); }

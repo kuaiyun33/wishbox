@@ -6,6 +6,7 @@ mod backup;
 mod browser;
 mod codex_service;
 mod doubao_media;
+mod doubao_pojia;
 mod embedded_browser;
 #[cfg(target_os = "macos")]
 mod macos_titlebar;
@@ -659,6 +660,14 @@ pub fn run() {
                 doubao_media::commands::doubao_media_dismiss_alert,
                 doubao_media::commands::doubao_media_preview_alert_sound,
                 doubao_media::commands::doubao_media_stop_alert_sound,
+                doubao_pojia::doubao_pojia_get_prompt,
+                doubao_pojia::doubao_pojia_save_prompt,
+                doubao_pojia::doubao_pojia_reset_prompt,
+                doubao_pojia::doubao_pojia_import_prompt,
+                doubao_pojia::doubao_pojia_status,
+                doubao_pojia::doubao_pojia_read,
+                doubao_pojia::doubao_pojia_install,
+                doubao_pojia::doubao_pojia_restore,
                 embedded_browser::commands::embedded_browser_list,
                 embedded_browser::commands::embedded_browser_open,
                 embedded_browser::commands::embedded_browser_show,
@@ -672,6 +681,7 @@ pub fn run() {
                     || cmd.starts_with("backup_")
                     || cmd.starts_with("codex_service_")
                     || cmd.starts_with("doubao_media_")
+                    || cmd.starts_with("doubao_pojia_")
                     || cmd.starts_with("embedded_browser_")
                     || cmd.starts_with("model_pricing_")
                     || cmd.starts_with("memo_")

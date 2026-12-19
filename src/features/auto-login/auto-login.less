@@ -512,33 +512,24 @@
 }
 
 .al-row-card--saved {
-  position: relative;
-
   .al-row-card__body {
     gap: var(--app-space-2);
   }
 
+  .al-row-card__top {
+    justify-content: space-between;
+    flex-wrap: nowrap;
+  }
+
   .al-row-card__top strong {
-    max-width: calc(100% - 220px);
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  &:has(.al-row-card__actions > :nth-child(4)) .al-row-card__top strong {
-    max-width: calc(100% - 308px);
-  }
-
   .al-row-card__actions {
-    position: absolute;
-    top: 9px;
-    right: 14px;
-    flex-wrap: nowrap;
-
-    .vui-button {
-      --vui-button-padding-inline: 8px;
-      font-size: var(--app-font-xs);
-    }
+    font-size: var(--app-font-sm);
   }
 }
 
@@ -556,6 +547,15 @@
   gap: var(--app-space-2);
   font-size: var(--app-font-xs);
   color: var(--app-text-3);
+}
+
+.al-job-reminder {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-1);
+  font-size: var(--app-font-xs);
+  color: var(--app-text-2);
 }
 
 .al-job-diag {
@@ -696,13 +696,21 @@
   }
 }
 
+// 抽屉已设置行间距，紧凑窗口下为三个开关和隐私说明保留空间。
+.al-batch-field.vui-form-item {
+  margin-bottom: 0;
+}
+
 .al-batch-input.vui-textarea {
   // VueUI 在可调整大小的文本框上写入固定像素宽度
   width: 100% !important;
+  max-height: max(90px, 100vh - 480px);
 
   .vui-textarea__field,
   textarea {
     width: 100%;
+    max-height: inherit;
+    overflow-y: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 12px;
     line-height: 1.55;

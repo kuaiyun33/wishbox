@@ -28,7 +28,7 @@
         </template>
       </VuiButton>
 
-      <nav class="wishbox-nav" aria-label="工具">
+      <nav class="wishbox-nav vui-scrollbar" aria-label="工具">
         <template v-for="tool in tools" :key="tool.path">
           <hr v-if="tool.dividerBefore" class="wishbox-nav__divider" />
           <RouterLink :to="tool.path" class="wishbox-nav__item" :aria-label="tool.title" :title="tool.title">

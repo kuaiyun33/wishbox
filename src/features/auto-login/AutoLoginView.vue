@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import {
   VuiButton as Button,
+  VuiDropdownMenu as DropdownMenu,
   VuiEmpty as Empty,
   VuiInput as Input,
+  VuiMenuTriggerText as MenuTriggerText,
   VuiSelect as Select,
   VuiStatus as Status,
   VuiTabs as Tabs,
   VuiTag as Tag,
   VuiTooltip as Tooltip,
   VuiTypographyParagraph as TypographyParagraph,
+  type DropdownMenuItem,
   type TypographyEllipsis,
 } from "vueui";
 import { Alert, Message, Skeleton, SkeletonLine } from "../shared/account-controls";
@@ -20,11 +23,7 @@ import {
   KeyRound,
   LoaderCircle,
   Mail,
-  Play,
-  Power,
-  RefreshCw,
   Search,
-  Trash2,
 } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -104,7 +103,7 @@ const statusOptions = [
 const filteredSaved = computed(() => {
   const query = search.value.trim().toLowerCase();
   return saved.value
-    .map((row) => ({ row, status: savedRowStatus(row) }))
+    .map((row) => ({ row, status: savedRowStatus(row), menus: savedRowMenus(row) }))
     .filter(({ row, status }) => {
       if (statusFilter.value !== "all" && status.kind !== statusFilter.value) return false;
       if (!query) return true;
@@ -179,6 +178,46 @@ function savedRowStatus(row: SavedLoginRow): {
   return { kind: "pending", label: "未登录", color: "purple", icon: "v-hourglass" };
 }
 
+/**
+ * 根据账号的登录记录和自动重授权状态生成更多操作菜单。
+ *
+ * @param row 已存密钥串摘要
+ * @returns 当前账号可用的操作，有失败截图时将查看入口放在首项
+ */
+function savedRowMenus(row: SavedLoginRow): DropdownMenuItem[] {
+  const menus: DropdownMenuItem[] = [
+    {
+      value: "run",
+      label: row.lastLoginAt ? "重新授权" : "立即登录",
+      icon: row.lastLoginAt ? "v-refresh-cw" : "v-play",
+    },
+    { value: "twofa", label: "更换 2FA", icon: "v-key-round" },
+    { value: "toggle", label: row.enabled ? "停用" : "启用", icon: "v-power" },
+    { value: "remove", label: "删除", icon: "v-trash", tone: "danger", divider: true },
+  ];
+  if (row.lastScreenshotPath) {
+    menus.unshift({ value: "screenshot", label: "错误截图", icon: "v-image" });
+  }
+  return menus;
+}
+
+/**
+ * 将所选菜单项交给当前账号的操作处理函数。
+ *
+ * @param row 触发菜单的已存密钥串摘要
+ * @param action 菜单项标识
+ * @returns 操作完成后结束
+ */
+async function handleSavedAction(row: SavedLoginRow, action: string): Promise<void> {
+  switch (action) {
+    case "screenshot": return openSavedScreenshot(row);
+    case "run": return handleRunSaved(row);
+    case "twofa": return handleChangeTwofa(row);
+    case "toggle": return handleToggleSaved(row);
+    case "remove": return handleRemoveSaved(row);
+  }
+}
+
 function handleTabChange(next: string): void {
   activeTab.value = next === "queue" ? "queue" : "saved";
 }
@@ -205,6 +244,19 @@ async function handleCancelAll(): Promise<void> {
     Message.info("已取消所有排队和进行中的登录任务");
   } catch (cause) {
     pageError.value = cause instanceof Error ? cause.message : String(cause);
+  }
+}
+
+/**
+ * 由用户主动打开官网核对账号。系统浏览器不继承登录窗口的会话。
+ *
+ * @returns 浏览器接收请求后结束
+ */
+async function openSecuritySettings(): Promise<void> {
+  try {
+    await invoke("antigravity_open_url", { url: "https://chatgpt.com/settings/security" });
+  } catch (cause) {
+    Message.error(`无法打开 ChatGPT 安全设置：${cause instanceof Error ? cause.message : String(cause)}`);
   }
 }
 
@@ -541,7 +593,7 @@ onBeforeUnmount(() => {
 
         <ul v-else class="al-list" data-testid="auto-login-saved-list">
           <li
-            v-for="{ row, status } in filteredSaved"
+            v-for="{ row, status, menus } in filteredSaved"
             :key="row.email"
             class="al-row-card al-row-card--saved"
             :class="{
@@ -552,6 +604,15 @@ onBeforeUnmount(() => {
             <div class="al-row-card__body">
               <div class="al-row-card__top">
                 <strong :title="row.email">{{ row.email }}</strong>
+                <DropdownMenu
+                  class="al-row-card__actions"
+                  :menus="menus"
+                  @select="handleSavedAction(row, $event)"
+                >
+                  <template #label="{ isOpen }">
+                    <MenuTriggerText :is-open="isOpen" text="更多操作" :aria-label="`更多操作，${row.email}`" />
+                  </template>
+                </DropdownMenu>
               </div>
               <div class="al-row-card__meta">
                 <Tag size="small" :color="status.color" :icon="status.icon">{{ status.label }}</Tag>
@@ -580,50 +641,6 @@ onBeforeUnmount(() => {
               >
                 {{ row.lastError }}
               </TypographyParagraph>
-            </div>
-            <div class="al-row-card__actions">
-              <Button
-                v-if="row.lastScreenshotPath"
-                size="small"
-                variant="soft"
-                tone="neutral"
-                data-testid="auto-login-saved-screenshot-btn"
-                @click="openSavedScreenshot(row)"
-              >
-                <template #icon-before><ImageIcon :size="13" /></template>
-                错误截图
-              </Button>
-              <Button size="small" @click="handleRunSaved(row)">
-                <template #icon-before>
-                  <RefreshCw v-if="row.lastLoginAt" :size="13" />
-                  <Play v-else :size="13" />
-                </template>
-                {{ row.lastLoginAt ? "重新授权" : "立即登录" }}
-              </Button>
-              <Button
-                size="small"
-                variant="soft"
-                tone="brand"
-                data-testid="auto-login-change-2fa-btn"
-                @click="handleChangeTwofa(row)"
-              >
-                <template #icon-before><KeyRound :size="13" /></template>
-                更换 2FA
-              </Button>
-              <Button
-                size="small"
-                variant="soft"
-                tone="neutral"
-                :title="row.enabled ? '停用自动重授权' : '启用自动重授权'"
-                @click="handleToggleSaved(row)"
-              >
-                <template #icon-before><Power :size="13" /></template>
-                {{ row.enabled ? "停用" : "启用" }}
-              </Button>
-              <Button size="small" variant="soft" type="danger" @click="handleRemoveSaved(row)">
-                <template #icon-before><Trash2 :size="13" /></template>
-                删除
-              </Button>
             </div>
           </li>
         </ul>
@@ -680,6 +697,14 @@ onBeforeUnmount(() => {
                 <span>5h 剩余 {{ formatPercent(job.account.hourlyRemaining) }}</span>
                 <span>每周剩余 {{ formatPercent(job.account.weeklyRemaining) }}</span>
                 <Tag v-if="job.account.joinedApiPool" size="small" color="green">已加入 API 池</Tag>
+              </div>
+              <div v-if="job.twofaReminder" class="al-job-reminder" role="status">
+                <KeyRound :size="13" aria-hidden="true" />
+                <span>首次登录成功，请在浏览器中核对账号后手动更换 2FA。</span>
+                <Button size="small" variant="text" tone="brand" @click="openSecuritySettings">
+                  打开安全设置
+                  <template #icon-after><ArrowUpRight :size="13" /></template>
+                </Button>
               </div>
             </div>
             <div class="al-row-card__actions">

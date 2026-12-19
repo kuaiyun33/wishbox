@@ -1,7 +1,7 @@
 import { AlertTriangle, ChevronLeft, ChevronRight, Moon, Settings2, ShieldAlert, Sun, Volume2, VolumeX, X } from "@lucide/vue";
 import { computed, defineComponent, onBeforeUnmount, onMounted, ref } from "vue";
 import { RouterLink, RouterView, useRouter } from "vue-router";
-import { VuiButton, VuiSwitch } from "vueui";
+import { installOverlayScrollbars, uninstallOverlayScrollbars, VuiButton, VuiSwitch } from "vueui";
 import { useSnaptransEvents } from "../composables/useSnaptransEvents";
 import { autoLoginPath, doubaoMediaPath, tools } from "../features/registry";
 import { useAutoLoginStore } from "../stores/autoLogin";
@@ -59,6 +59,10 @@ export default defineComponent({
       activeDoubaoAlert.value ? alertActionLabel(activeDoubaoAlert.value) : "前往处理",
     );
 
+    // 只在主窗口启用 VueUI 悬浮滚动条，离开时释放浮层与监听。
+    onMounted(installOverlayScrollbars);
+    onBeforeUnmount(uninstallOverlayScrollbars);
+
     if (desktop) {
       useSnaptransEvents();
       const nearby = useNearbyStore();
@@ -98,7 +102,9 @@ export default defineComponent({
           (job) => {
             if (router.currentRoute.value.path === autoLoginPath) return;
             if (job.status === "success") {
-              notify.success(`${job.email} 重新登录成功，账号凭据已更新`);
+              notify.success(job.twofaReminder
+                ? `${job.email} 首次登录成功，请前往 ChatGPT 安全设置手动更换 2FA`
+                : `${job.email} 重新登录成功，账号凭据已更新`);
             } else if (job.status === "failed" && job.errorCode !== "cancelled") {
               notify.error(`${job.email} 重新登录失败：${job.error || job.message}`);
             }

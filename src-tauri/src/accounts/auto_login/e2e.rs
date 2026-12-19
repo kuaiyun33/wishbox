@@ -391,7 +391,7 @@ pub fn run_e2e_acceptance() -> Result<(), String> {
             Box::pin(async move {
                 let auth_json = build_auth_json_from_tokens(&tokens)?;
                 let mut store = store_arc.lock().unwrap();
-                crate::accounts::profiles::upsert_auth_profile_in_store(
+                let updated = crate::accounts::profiles::upsert_auth_profile_in_store(
                     &mut store, auth_json, None, &key,
                 )?;
                 let text = serde_json::to_string_pretty(&*store).map_err(|e| e.to_string())?;
@@ -399,6 +399,7 @@ pub fn run_e2e_acceptance() -> Result<(), String> {
                 let saved = store.profiles.last().unwrap().clone();
                 Ok(AutoLoginAccountSummary {
                     profile_id: saved.id,
+                    is_new_account: !updated,
                     email: saved.summary.email.unwrap_or(tokens.email),
                     plan: saved.summary.plan.unwrap_or_default(),
                     hourly_remaining: Some(100),

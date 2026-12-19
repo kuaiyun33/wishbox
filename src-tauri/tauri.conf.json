@@ -39,7 +39,8 @@
       "app"
     ],
     "resources": [
-      "resources/doubao-media/**/*"
+      "resources/doubao-media/**/*",
+      "resources/doubao-pojia/**/*"
     ],
     "macOS": {
       "minimumSystemVersion": "14.0"

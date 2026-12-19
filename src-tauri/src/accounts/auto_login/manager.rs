@@ -39,6 +39,9 @@ const SNAPSHOT_JOB_LIMIT: usize = 40;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AutoLoginAccountSummary {
     pub(crate) profile_id: String,
+    /// 本次是否在本机首次写入该 OAuth 账号，仅供后端判断首次登录。
+    #[serde(skip)]
+    pub(crate) is_new_account: bool,
     pub(crate) email: String,
     pub(crate) plan: String,
     pub(crate) hourly_remaining: Option<u32>,
@@ -63,6 +66,9 @@ pub(crate) struct AutoLoginJob {
     #[serde(default)]
     pub(crate) diagnostic_summary: Option<String>,
     pub(crate) account: Option<AutoLoginAccountSummary>,
+    /// 成功时确定是否展示手动更换 2FA 的提醒，之后切换设置不回溯历史任务。
+    #[serde(default)]
+    pub(crate) twofa_reminder: bool,
     /// 任务入队时间（Unix 毫秒）。
     pub(crate) queued_at: i64,
     pub(crate) started_at: Option<i64>,
@@ -241,6 +247,9 @@ impl AutoLoginManager {
                     .unwrap_or(guard.settings.cooldown_minutes),
                 retry_limit: patch.retry_limit.unwrap_or(guard.settings.retry_limit),
                 join_api_pool: patch.join_api_pool.unwrap_or(guard.settings.join_api_pool),
+                remind_twofa_on_first_login: patch
+                    .remind_twofa_on_first_login
+                    .unwrap_or(guard.settings.remind_twofa_on_first_login),
             }
         };
         let validated = validate_settings(merged)?;
@@ -599,6 +608,7 @@ impl AutoLoginManager {
                 screenshot_path: None,
                 diagnostic_summary: None,
                 account: None,
+                twofa_reminder: false,
                 queued_at: Utc::now().timestamp_millis(),
                 started_at: None,
                 finished_at: None,
@@ -787,17 +797,26 @@ impl AutoLoginManager {
         let now_ms = Utc::now().timestamp_millis();
         match outcome {
             Ok(account) => {
-                if let Ok(store) = self.secrets.lock() {
-                    let _ = store.record_success(&task.email, Some(&account.profile_id), now_ms);
-                }
+                // 密钥库与账号库可分别删除，任一处已有成功记录时均不重复提醒。
+                let first_login = self.secrets.lock().is_ok_and(|store| {
+                    store
+                        .record_success(&task.email, Some(&account.profile_id), now_ms)
+                        .unwrap_or(false)
+                });
                 let done_message = if account.joined_api_pool {
                     format!("已保存到随心百宝并加入 API 池：{}", account.email)
                 } else {
                     format!("已保存到随心百宝：{}", account.email)
                 };
                 if let Ok(mut guard) = self.inner.lock() {
+                    let remind = guard.settings.remind_twofa_on_first_login
+                        && task.reason == "manual"
+                        && first_login
+                        && account.is_new_account
+                        && task.email.eq_ignore_ascii_case(&account.email);
                     if let Some(job) = guard.jobs.iter_mut().find(|j| j.id == task.job_id) {
                         job.status = "success".to_string();
+                        job.twofa_reminder = remind;
                         job.phase = "done".to_string();
                         job.message = done_message;
                         job.error = None;

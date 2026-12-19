@@ -151,16 +151,24 @@ async fn save_tokens_to_wishbox(
         format!("已通过自动登录添加 Codex 账号：{fallback_email}")
     };
 
-    let (profile_id, email, plan) = {
+    let (profile_id, email, plan, is_new_account) = {
         let _guard = crate::accounts::runtime::OPERATIONS.lock().await;
         let app_for_write = app.clone();
         let auth_for_write = auth_json.clone();
         let event_for_write = event_message.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<(String, String, String), String> {
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let summary = crate::accounts::summarize_auth(&auth_for_write)?;
             let key = crate::accounts::load_master_key(&app_for_write)?;
             let mut store = crate::accounts::load_store(&app_for_write)?;
-            crate::accounts::profiles::upsert_auth_profile_in_store(
+            // 同一邮箱加入不同工作区也只提醒一次，关闭密钥保存时仍可依据 OAuth 账号去重。
+            let email = summary.email.as_deref().unwrap_or(&fallback_email);
+            let known_email = store.profiles.iter().any(|profile| {
+                profile.api_config.is_none()
+                    && profile.summary.email.as_deref().is_some_and(|saved| {
+                        saved.trim().eq_ignore_ascii_case(email.trim())
+                    })
+            });
+            let updated = crate::accounts::profiles::upsert_auth_profile_in_store(
                 &mut store,
                 auth_for_write,
                 None,
@@ -184,7 +192,7 @@ async fn save_tokens_to_wishbox(
             let resolved_plan = saved.summary.plan.clone().unwrap_or_default();
             crate::accounts::push_event(&mut store, "info", &event_for_write);
             crate::accounts::save_store(&app_for_write, &store)?;
-            Ok((id, resolved_email, resolved_plan))
+            Ok((id, resolved_email, resolved_plan, !updated && !known_email))
         })
         .await
         .map_err(crate::accounts::display_err)??
@@ -248,6 +256,7 @@ async fn save_tokens_to_wishbox(
 
     Ok(AutoLoginAccountSummary {
         profile_id,
+        is_new_account,
         email,
         plan: final_plan,
         hourly_remaining,
@@ -359,6 +368,7 @@ pub(crate) fn cmd_start_saved(
     ensure_manager(app)?.start_saved(&email, join_api_pool)
 }
 
+/// 「一键更换 2FA」等待中的手动邮箱验证码回传通道（email -> oneshot）。
 pub(crate) fn cmd_reauth(app: &AppHandle, email: String) -> Result<AutoLoginState, String> {
     ensure_manager(app)?.reauth(&email)
 }
@@ -390,6 +400,7 @@ pub(crate) async fn cmd_change_twofa(app: AppHandle, email: String) -> Result<St
                 }),
             );
         });
+    // 遇到邮箱验证码立即取消：2FA 更换只支持 2FA 登录的账号。
     let request_email_code: Arc<
         dyn Fn(
                 browser::EmailCodePrompt,
@@ -397,7 +408,7 @@ pub(crate) async fn cmd_change_twofa(app: AppHandle, email: String) -> Result<St
             + Send
             + Sync,
     > = Arc::new(|_prompt| {
-        Box::pin(async { Err("更换 2FA 暂不支持邮箱验证码".to_string()) })
+        Box::pin(async { Err("更换 2FA 暂不支持邮箱验证码，已取消".to_string()) })
     });
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let request = twofa_rotation::TwofaRotateRequest {
@@ -447,7 +458,7 @@ pub(crate) fn cmd_provide_code(
     url: Option<String>,
     code: Option<String>,
 ) -> Result<AutoLoginState, String> {
-    ensure_manager(app)?.provide_email_code(&email, url.as_deref(), code.as_deref())
+ensure_manager(app)?.provide_email_code(&email, url.as_deref(), code.as_deref())
 }
 
 pub(crate) fn cmd_cancel(app: &AppHandle) -> Result<AutoLoginState, String> {

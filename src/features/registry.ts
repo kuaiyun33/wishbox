@@ -22,6 +22,7 @@ export const codexServicePath = "/codex-service";
 export const autoLoginPath = "/auto-login";
 export const antigravityPath = "/antigravity";
 export const doubaoMediaPath = "/doubao-media";
+export const doubaoPojiaPath = "/doubao-pojia";
 export const twofaPath = "/twofa";
 
 /** 主窗口支持的工具入口。 */
@@ -33,6 +34,7 @@ export const tools: readonly SidebarTool[] = [
   { title: "Codex 登录", icon: KeyRound, path: autoLoginPath },
   { title: "Antigravity", icon: geminiGlyph, path: antigravityPath, dividerBefore: true },
   { title: "豆包媒体网关", icon: doubaoGlyph, path: doubaoMediaPath },
+  { title: "豆包破甲", icon: doubaoGlyph, path: doubaoPojiaPath },
   { title: "截图翻译", icon: Languages, path: capturePath, dividerBefore: true },
   { title: "2FA 验证", icon: Fingerprint, path: twofaPath },
   { title: "默认浏览器", icon: browserGlyph, path: browserPath },
